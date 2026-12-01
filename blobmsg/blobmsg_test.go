@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -97,8 +98,6 @@ func TestGoMapping(t *testing.T) {
 		{int(5), int32(5)},
 		{int(math.MaxInt32), int32(math.MaxInt32)},
 		{int(math.MinInt32), int32(math.MinInt32)},
-		{int(math.MaxInt32 + 1), int64(math.MaxInt32 + 1)},
-		{int(math.MinInt32 - 1), int64(math.MinInt32 - 1)},
 		{int64(5), int64(5)},
 		{uint8(200), int32(200)},
 		{uint32(math.MaxUint32), int64(math.MaxUint32)},
@@ -106,11 +105,23 @@ func TestGoMapping(t *testing.T) {
 		{false, int8(0)},
 		{float32(0.5), 0.5},
 		{[]string{"a", "b"}, Array{"a", "b"}},
-		{[]int{1, 1 << 40}, Array{int32(1), int64(1 << 40)}},
+		{[]int{1, -1}, Array{int32(1), int32(-1)}},
 		{[]bool{true}, Array{int8(1)}},
 		{map[string]any{"z": 1, "a": "x"}, Table{{"a", "x"}, {"z", int32(1)}}},
 		{map[string]string{"k": "v"}, Table{{"k", "v"}}},
 		{[]any{nil, 1.0}, Array{nil, 1.0}},
+	}
+	if strconv.IntSize == 64 {
+		big := int64(math.MaxInt32) + 1
+		small := int64(math.MinInt32) - 1
+		cases = append(cases, []struct {
+			in   any
+			want any
+		}{
+			{int(big), big},
+			{int(small), small},
+			{[]int{1, int(big)}, Array{int32(1), big}},
+		}...)
 	}
 	for _, c := range cases {
 		b, err := Marshal(Table{{"v", c.in}})
