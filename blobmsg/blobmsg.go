@@ -24,17 +24,26 @@
 //	TypeInt8   -> int8   (also used on the wire for booleans)
 //	TypeDouble -> float64
 //
-// A Table keeps the field order and any duplicate names found on the
-// wire. [Table.Map] converts it to plain map[string]any using the
-// conventions of the ubus command line tool (INT8 becomes bool, the last
-// duplicate wins).
+// A Table keeps the field order, the exact wire type of every value and
+// any duplicate names found on the wire, so decoding is lossless (except
+// for the payload of UNSPEC values, which carries no meaning).
+//
+// Higher-level views are strict by default: [Table.Map] converts to
+// map[string]any (INT8 becomes bool) and [Decode] fills Go structs; both
+// reject duplicate names unless last-wins is requested explicitly.
+// [Decode] never maps to Go int: destinations use explicit widths and
+// values that do not fit are errors.
 //
 // When encoding, Go values are mapped as follows: bool -> INT8, int8 ->
 // INT8, int16 -> INT16, int32 -> INT32, int64 -> INT64, other integer
 // types -> INT32 if the value fits, else INT64; float32/float64 -> DOUBLE;
 // string -> STRING; nil -> UNSPEC; Table, map[string]any and other maps
 // with string keys -> TABLE (maps are encoded in sorted key order);
-// Array, []any and slices of the supported scalar types -> ARRAY.
+// structs -> TABLE (see [Encode]); Array, []any and slices of the
+// supported scalar types -> ARRAY.
+//
+// All multi-byte values are read and written with encoding/binary, so
+// alignment of the input buffer does not matter on any architecture.
 package blobmsg
 
 import "fmt"
@@ -148,36 +157,4 @@ func asInt(v any) (int64, bool) {
 		return n, true
 	}
 	return 0, false
-}
-
-// Map converts the table to map[string]any recursively: nested tables
-// become map[string]any, arrays []any, INT8 values bool. For duplicate
-// names the last value wins.
-func (t Table) Map() map[string]any {
-	m := make(map[string]any, len(t))
-	for _, f := range t {
-		m[f.Name] = plain(f.Value)
-	}
-	return m
-}
-
-// Slice converts the array to []any recursively, like [Table.Map].
-func (a Array) Slice() []any {
-	s := make([]any, len(a))
-	for i, v := range a {
-		s[i] = plain(v)
-	}
-	return s
-}
-
-func plain(v any) any {
-	switch x := v.(type) {
-	case Table:
-		return x.Map()
-	case Array:
-		return x.Slice()
-	case int8:
-		return x != 0
-	}
-	return v
 }

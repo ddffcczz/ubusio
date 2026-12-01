@@ -176,7 +176,7 @@ func TestEncodeErrors(t *testing.T) {
 		{"uint64", Table{{"u", uint64(math.MaxUint64)}}, ErrIntRange},
 		{"chan", Table{{"c", make(chan int)}}, ErrUnsupportedType},
 		{"bytes", Table{{"c", []byte("x")}}, ErrUnsupportedType},
-		{"nested-unsupported", map[string]any{"a": []any{struct{}{}}}, ErrUnsupportedType},
+		{"nested-unsupported", map[string]any{"a": []any{complex64(1)}}, ErrUnsupportedType},
 		{"too-deep", deep, ErrTooDeep},
 		{"too-large", Table{{"s", strings.Repeat("x", 1<<24)}}, ErrTooLarge},
 	}
@@ -372,7 +372,10 @@ func TestTableAccessors(t *testing.T) {
 	if _, ok := tb.Get("missing"); ok {
 		t.Errorf("Get missing")
 	}
-	m := tb.Map()
+	if _, err := tb.Map(); !errors.Is(err, ErrDuplicateKey) {
+		t.Errorf("strict Map accepted duplicate: %v", err)
+	}
+	m := tb.MapLastWins()
 	want := map[string]any{
 		"s": "b", "i8": true, "i16": int16(-3), "i64": int64(1 << 40), "f": 2.5,
 		"t": map[string]any{"x": "y"}, "l": []any{false},

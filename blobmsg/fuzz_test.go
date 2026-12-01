@@ -27,7 +27,8 @@ func FuzzBlobmsgDecode(f *testing.F) {
 		var d Decoder
 		_, _ = d.DecodeArray(in)
 		_, _, _ = d.DecodeValue(in)
-		_ = v1.Map()
+		_, _ = v1.Map()
+		_ = v1.MapLastWins()
 
 		enc1, err := Marshal(v1)
 		if err != nil {

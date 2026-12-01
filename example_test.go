@@ -27,9 +27,18 @@ func Example_call() {
 	model, _ := info.String("model")
 	fmt.Println("model:", model)
 
-	// Nested values and the plain map view.
-	release, _ := info.Table("release")
-	fmt.Println(release.Map()["version"])
+	// Decoding into a struct: strict (duplicate keys are errors) and with
+	// explicit integer widths.
+	var board struct {
+		Model   string `blobmsg:"model"`
+		Release struct {
+			Version string `blobmsg:"version"`
+		} `blobmsg:"release"`
+	}
+	if err := blobmsg.Decode(info, &board, blobmsg.MapOptions{}); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(board.Release.Version)
 }
 
 func Example_objects() {
@@ -101,7 +110,8 @@ func Example_events() {
 	defer conn.Close()
 
 	l, err := conn.Listen(ctx, func(ev ubusio.Event) {
-		fmt.Println(ev.Type, ev.Data.Map())
+		m, err := ev.Data.Map()
+		fmt.Println(ev.Type, m, err)
 	}, "network.interface", "demo.*")
 	if err != nil {
 		log.Fatal(err)
@@ -122,7 +132,7 @@ func Example_subscribe() {
 	defer conn.Close()
 
 	sub, err := conn.NewSubscriber(ctx, func(ctx context.Context, n *ubusio.Request) error {
-		fmt.Println("notification", n.Method, n.Args.Map())
+		fmt.Println("notification", n.Method, n.Args.MapLastWins())
 		return nil
 	}, ubusio.OnTargetRemoved(func(id uint32, path string) {
 		fmt.Println("gone:", path)

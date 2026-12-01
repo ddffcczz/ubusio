@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -86,7 +87,22 @@ func appendFields(dst []byte, v any, depth int) ([]byte, error) {
 	case map[string]Table:
 		return appendMap(dst, t, func(k string) any { return t[k] }, depth)
 	}
+	if isStruct(v) {
+		t, err := Encode(v)
+		if err != nil {
+			return nil, err
+		}
+		return appendFields(dst, t, depth)
+	}
 	return nil, fmt.Errorf("%w %T for table", ErrUnsupportedType, v)
+}
+
+func isStruct(v any) bool {
+	rv := reflect.ValueOf(v)
+	for rv.Kind() == reflect.Pointer && !rv.IsNil() {
+		rv = rv.Elem()
+	}
+	return rv.Kind() == reflect.Struct
 }
 
 func appendMap[V any](dst []byte, m map[string]V, get func(string) any, depth int) ([]byte, error) {
@@ -238,7 +254,14 @@ func appendValue(dst []byte, name string, v any, depth int) ([]byte, error) {
 	case []map[string]any:
 		nested(TypeArray, func(b []byte, d int) ([]byte, error) { return appendElems(b, x, d) })
 	default:
-		return nil, fmt.Errorf("%w %T", ErrUnsupportedType, v)
+		if !isStruct(v) {
+			return nil, fmt.Errorf("%w %T", ErrUnsupportedType, v)
+		}
+		t, err := Encode(v)
+		if err != nil {
+			return nil, err
+		}
+		nested(TypeTable, func(b []byte, d int) ([]byte, error) { return appendFields(b, t, d) })
 	}
 
 	dst, off, err := beginAttr(dst, name)
