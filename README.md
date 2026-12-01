@@ -42,7 +42,10 @@ Target ubusd releases (to be verified by the compatibility bench):
 | OpenWrt release | Default socket path | State |
 |---|---|---|
 | 25.12 | `/var/run/ubus/ubus.sock` | planned |
-| 21.02 | to be confirmed (`/var/run/ubus/ubus.sock` or `/var/run/ubus.sock`) | planned |
+| 21.02 | `/var/run/ubus/ubus.sock` | planned |
+| 19.07 and older | `/var/run/ubus.sock` (fallback) | not targeted |
+
+Details per feature: [docs/compatibility.md](docs/compatibility.md).
 
 Go: the module declares `go 1.23`. Binaries are meant to be cross-compiled
 on a build host with `CGO_ENABLED=0`; the Go version shipped in a router
