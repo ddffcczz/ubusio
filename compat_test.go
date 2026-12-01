@@ -254,7 +254,7 @@ func TestCompatLargeMessages(t *testing.T) {
 	if _, err := c.Call(cx, "compat.c", "echo", map[string]any{"p": big}); !errors.Is(err, ubusio.ErrMessageTooLarge) {
 		t.Fatalf("oversized request: %v", err)
 	}
-	if _, err := c.Call(cx, "compat.c", "multi", nil); err != nil {
+	if _, err := c.CallMany(cx, "compat.c", "multi", nil); err != nil {
 		t.Fatal(err)
 	}
 

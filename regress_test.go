@@ -68,8 +68,32 @@ func TestTooManyReplies(t *testing.T) {
 		}
 		peer.replyStatus(inv, StatusOK)
 	}()
+	// Release the consumer only once the reader has hit the limit, so the
+	// test does not depend on timing (it also runs under qemu).
 	release := make(chan struct{})
-	time.AfterFunc(300*time.Millisecond, func() { close(release) })
+	go func() {
+		defer close(release)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) && !func() bool {
+			s, _ := c.liveSession()
+			if s == nil {
+				return false
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			for _, r := range s.reqs {
+				r.mu.Lock()
+				failed := r.err != nil
+				r.mu.Unlock()
+				if failed {
+					return true
+				}
+			}
+			return false
+		}() {
+			time.Sleep(time.Millisecond)
+		}
+	}()
 	n := 0
 	err := c.CallIDEach(ctxT(t), objID, "m", nil, func(blobmsg.Table) error {
 		if n == 0 {

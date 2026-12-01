@@ -65,13 +65,48 @@ mkdir -p "$bindir"
 	goarch=${a%%/*}
 	goarm=
 	[ "$goarch" = arm ] && goarm=${a#*/}
-	out=$bindir/ubusio-compat-$goarch$goarm.test
-	echo "== build test binary $a"
+	echo "== build test binaries $a"
 	(cd "$root" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch GOARM=$goarm \
-		go test -tags compat -c -o "$out" .)
+		go test -tags compat -c -o "$bindir/ubusio-compat-$goarch$goarm.test" . &&
+		for pkg in . ./blobmsg ./internal/blob; do
+			name=$(basename "$(cd "$pkg" && pwd)")
+			CGO_ENABLED=0 GOOS=linux GOARCH=$goarch GOARM=$goarm \
+				go test -c -o "$bindir/unit-$name-$goarch$goarm.test" "$pkg"
+		done)
 done
 
+runner_for() { # goarch -> command prefix ("" = native or binfmt)
+	if [ "$1" = "$native" ]; then
+		return
+	fi
+	r=$(qemu_for "$1")
+	if command -v "$r" >/dev/null 2>&1; then
+		echo "$r"
+	fi
+}
+
 fail=0
+
+# Unit tests (no ubusd needed) on every architecture, so that e.g. 32-bit
+# ARM decoding is exercised exactly like 64-bit.
+for a in $ARCHS; do
+	goarch=${a%%/*}
+	goarm=
+	[ "$goarch" = arm ] && goarm=${a#*/}
+	runner=$(runner_for "$goarch")
+	for bin in "$bindir"/unit-*-"$goarch$goarm".test; do
+		[ -f "$bin" ] || continue
+		chmod 755 "$bin"
+		echo "== unit $(basename "$bin")"
+		if (cd /tmp && $runner "$bin" -test.count 1 $TEST_FLAGS); then
+			echo "PASS unit $(basename "$bin")"
+		else
+			echo "FAIL unit $(basename "$bin")"
+			fail=1
+		fi
+	done
+done
+
 for v in $VERSIONS; do
 	name=${v%%:*}
 	prefix=$WORK/$name/prefix

@@ -38,13 +38,13 @@ conn, err := ubusio.Dial(ctx)                    // /var/run/ubus/ubus.sock
 info, err := conn.Call(ctx, "system", "board", nil)
 model, _ := info.String("model")
 
-var board struct {
-	Model string `blobmsg:"model"`
-	Root  struct {
-		Total int64 `blobmsg:"total"`
-	} `blobmsg:"root"`
+var sysinfo struct {
+	Uptime int64 `blobmsg:"uptime"`
+	Memory struct {
+		Free int64 `blobmsg:"free"`
+	} `blobmsg:"memory"`
 }
-err = conn.CallInto(ctx, "system", "info", nil, &board)
+err = conn.CallInto(ctx, "system", "info", nil, &sysinfo)
 
 objs, err := conn.Objects(ctx, "network.interface.*")
 
