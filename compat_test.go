@@ -234,11 +234,6 @@ func TestCompatLargeMessages(t *testing.T) {
 	if s, _ := r.String("s"); len(s) != n {
 		t.Fatalf("big reply: %d bytes", len(s))
 	}
-	// Too big for libubus to send: the peer reports an error status.
-	if _, err := c.Call(cx, "compat.c", "big", map[string]any{"size": ubusio.DefaultMaxMessageSize + 16}); err == nil {
-		t.Fatal("oversized reply succeeded")
-	}
-
 	// Requests close to the limit pass through ubusd and the peer.
 	payload := strings.Repeat("p", ubusio.DefaultMaxMessageSize-1024)
 	r, err = c.Call(cx, "compat.c", "echo", map[string]any{"p": payload})
@@ -254,6 +249,18 @@ func TestCompatLargeMessages(t *testing.T) {
 		t.Fatalf("oversized request: %v", err)
 	}
 	if _, err := c.Call(cx, "compat.c", "multi", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// A reply too big for libubus never arrives (observed: the C peer
+	// drops off the bus). The caller must end with an error, not hang.
+	short, cancel := context.WithTimeout(cx, 3*time.Second)
+	defer cancel()
+	if _, err := c.Call(short, "compat.c", "big", map[string]any{"size": ubusio.DefaultMaxMessageSize + 16}); err == nil {
+		t.Fatal("oversized reply succeeded")
+	}
+	// The Go connection is unaffected.
+	if _, err := c.Objects(cx, ""); err != nil {
 		t.Fatal(err)
 	}
 }

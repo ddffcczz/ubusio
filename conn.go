@@ -93,8 +93,10 @@ func (c *Conn) ID() uint32 {
 	return c.sess.id
 }
 
-// Close closes the connection. Pending requests fail with ErrClosed and
-// handler workers are stopped after the running handlers return.
+// Close closes the connection. Pending requests fail with ErrClosed,
+// the context passed to handlers is cancelled and queued handler work is
+// discarded. Close does not wait for handlers that are still running (so
+// it may be called from a handler); their replies fail.
 func (c *Conn) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -248,12 +250,13 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	defer c.release()
 	var seq uint16
 	var req *request
+	clean := false
 	if x.handle != nil {
 		var err error
 		if req, err = s.newRequest(x.match, x.onReader); err != nil {
 			return err
 		}
-		defer s.removeRequest(req)
+		defer func() { s.removeRequest(req, clean) }()
 		seq = req.seq
 	} else {
 		seq = s.allocSeq()
@@ -280,6 +283,9 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 		}
 		done, err := x.handle(s, msg)
 		if done || err != nil {
+			// Unless the final status arrived, more replies may still
+			// come for this sequence number.
+			clean = done && msg.typ == msgStatus
 			return err
 		}
 	}
@@ -317,8 +323,12 @@ type session struct {
 	mu      sync.Mutex
 	reqs    map[uint16]*request
 	nextSeq uint16
-	dead    bool
-	err     error
+	// stale holds sequence numbers of requests abandoned before their
+	// final status, with the time they may be reused: a late reply must
+	// not reach a new request.
+	stale map[uint16]time.Time
+	dead  bool
+	err   error
 
 	readerDone chan struct{}
 }
@@ -329,6 +339,7 @@ func newSession(c *Conn, nc *net.UnixConn) *session {
 		nc:         nc,
 		wlock:      make(chan struct{}, 1),
 		reqs:       make(map[uint16]*request),
+		stale:      make(map[uint16]time.Time),
 		readerDone: make(chan struct{}),
 	}
 }
@@ -391,7 +402,7 @@ func (s *session) newRequest(match peerMatch, onReader func(*session, *message))
 	}
 	for i := 0; i <= 0xffff; i++ {
 		s.nextSeq++
-		if _, busy := s.reqs[s.nextSeq]; !busy {
+		if !s.busy(s.nextSeq) {
 			r := &request{seq: s.nextSeq, match: match, onReader: onReader, signal: make(chan struct{}, 1)}
 			s.reqs[r.seq] = r
 			return r, nil
@@ -407,20 +418,42 @@ func (s *session) allocSeq() uint16 {
 	defer s.mu.Unlock()
 	for i := 0; i <= 0xffff; i++ {
 		s.nextSeq++
-		if _, busy := s.reqs[s.nextSeq]; !busy {
+		if !s.busy(s.nextSeq) {
 			break
 		}
 	}
 	return s.nextSeq
 }
 
-func (s *session) removeRequest(r *request) {
+// busy reports whether seq is taken by a pending or recently abandoned
+// request; s.mu must be held.
+func (s *session) busy(seq uint16) bool {
+	if _, ok := s.reqs[seq]; ok {
+		return true
+	}
+	if until, ok := s.stale[seq]; ok {
+		if time.Now().Before(until) {
+			return true
+		}
+		delete(s.stale, seq)
+	}
+	return false
+}
+
+func (s *session) removeRequest(r *request, clean bool) {
 	s.mu.Lock()
 	if s.reqs[r.seq] == r {
 		delete(s.reqs, r.seq)
+		if !clean {
+			s.stale[r.seq] = time.Now().Add(staleSeqTTL)
+		}
 	}
 	s.mu.Unlock()
 }
+
+// staleSeqTTL is how long the sequence number of an abandoned request is
+// kept out of use.
+const staleSeqTTL = 2 * time.Minute
 
 // write sends one complete frame. A write interrupted after part of the
 // frame went out desynchronises the stream, so the session is closed.
@@ -474,7 +507,7 @@ func (s *session) readLoop() {
 			return
 		}
 		attrs, perr := parseAttrs(body)
-		m := &message{header: h, attrs: attrs}
+		m := &message{header: h, attrs: attrs, size: len(body)}
 		switch h.typ {
 		case msgStatus, msgData:
 			s.deliver(m, perr)
@@ -512,12 +545,32 @@ type request struct {
 
 	mu    sync.Mutex
 	queue []*message
+	bytes int
 	err   error
 }
 
+// Limits on replies queued for one request that its caller has not
+// consumed yet. A peer streaming replies faster than they are consumed
+// fails the request instead of growing memory without bound.
+const (
+	maxQueuedReplies    = 4096
+	maxQueuedReplyBytes = 16 << 20
+)
+
+// ErrTooManyReplies is returned when a peer sends more replies to one
+// request than can be buffered.
+var ErrTooManyReplies = errors.New("ubusio: too many unconsumed replies")
+
 func (r *request) push(m *message) {
 	r.mu.Lock()
-	r.queue = append(r.queue, m)
+	if len(r.queue) >= maxQueuedReplies || r.bytes+m.size > maxQueuedReplyBytes {
+		if r.err == nil {
+			r.err = ErrTooManyReplies
+		}
+	} else if r.err == nil {
+		r.queue = append(r.queue, m)
+		r.bytes += m.size
+	}
 	r.mu.Unlock()
 	select {
 	case r.signal <- struct{}{}:
@@ -546,6 +599,7 @@ func (r *request) next(ctx context.Context, closed <-chan struct{}) (*message, e
 			m := r.queue[0]
 			r.queue[0] = nil
 			r.queue = r.queue[1:]
+			r.bytes -= m.size
 			r.mu.Unlock()
 			return m, nil
 		}

@@ -219,7 +219,8 @@ func TestHandlerOverload(t *testing.T) {
 
 func TestEvents(t *testing.T) {
 	srv := startServer(t)
-	a := dialT(t, srv)
+	// The queue must hold the whole burst: overflow drops events by design.
+	a := dialT(t, srv, WithHandlerWorkers(4, 1024))
 	b := dialT(t, srv)
 	ctx := ctxT(t)
 

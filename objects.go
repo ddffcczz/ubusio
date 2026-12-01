@@ -63,10 +63,11 @@ func (r *Request) Reply(data any) error {
 	if r.NoReply {
 		return nil
 	}
+	// Hold the lock while sending so that a concurrent Complete cannot
+	// put the final status on the wire before this data.
 	r.mu.Lock()
-	done := r.done
-	r.mu.Unlock()
-	if done {
+	defer r.mu.Unlock()
+	if r.done {
 		return ErrAlreadyCompleted
 	}
 	m := newMsg(msgData, r.seq, r.CallerID)
@@ -89,12 +90,11 @@ func (r *Request) Defer() {
 // mapping of err).
 func (r *Request) Complete(err error) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.done {
-		r.mu.Unlock()
 		return ErrAlreadyCompleted
 	}
 	r.done = true
-	r.mu.Unlock()
 	if r.NoReply {
 		return nil
 	}
@@ -224,8 +224,8 @@ func (o *Object) Remove(ctx context.Context) error {
 		return nil
 	}
 	c := o.c
-	c.forget(func() { delete(c.reg.objects, o) })
-	err := c.removal(func(s *session) error { return c.removeObject(ctx, s, o.id.Load()) })
+	err := c.removal(func() { delete(c.reg.objects, o) },
+		func(s *session) error { return c.removeObject(ctx, s, o.id.Load()) })
 	return opError("remove object", o.path, "", err)
 }
 
@@ -370,8 +370,8 @@ func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byt
 	if err == nil && !got {
 		err = fmt.Errorf("%w: no object id in reply", ErrProtocol)
 	}
-	if err != nil && got {
-		c.reg.unbind(id)
+	if err != nil && got && s != nil {
+		c.reg.unbind(s, id)
 	}
 	return id, err
 }
@@ -388,21 +388,11 @@ func (c *Conn) removeObject(ctx context.Context, s *session, id uint32) error {
 		}
 		return true, replyStatus(m)
 	}})
-	c.reg.unbind(id)
+	c.reg.unbind(s, id)
 	if errors.Is(err, StatusNotFound) {
 		err = nil
 	}
 	return err
-}
-
-// forget removes an entry from the registry, excluding concurrent
-// restores.
-func (c *Conn) forget(fn func()) {
-	c.regLock.RLock()
-	c.reg.mu.Lock()
-	fn()
-	c.reg.mu.Unlock()
-	c.regLock.RUnlock()
 }
 
 // registry tracks everything that must survive a reconnect and maps
@@ -424,6 +414,11 @@ func (r *registry) init() {
 }
 
 func (r *registry) bind(s *session, id uint32, recv any) {
+	// A reply still being delivered by the reader of a dead session must
+	// not reset the routing table of its successor.
+	if s.isDead() {
+		return
+	}
 	r.mu.Lock()
 	if r.sess != s {
 		r.sess = s
@@ -433,9 +428,11 @@ func (r *registry) bind(s *session, id uint32, recv any) {
 	r.mu.Unlock()
 }
 
-func (r *registry) unbind(id uint32) {
+func (r *registry) unbind(s *session, id uint32) {
 	r.mu.Lock()
-	delete(r.byID, id)
+	if r.sess == s {
+		delete(r.byID, id)
+	}
 	r.mu.Unlock()
 }
 

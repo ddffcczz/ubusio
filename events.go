@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -28,7 +27,6 @@ type Listener struct {
 	id      atomic.Uint32
 	dropped atomic.Uint64
 	closed  atomic.Bool
-	mu      sync.Mutex // serialises Close with restoration
 }
 
 // Listen registers handler for events whose type matches one of the
@@ -96,14 +94,15 @@ func (l *Listener) register(ctx context.Context, s *session) error {
 // could not keep up.
 func (l *Listener) Dropped() uint64 { return l.dropped.Load() }
 
-// Close stops event delivery. Events already queued are still delivered.
+// Close stops event delivery. Events queued but not yet passed to the
+// handler are discarded; a handler call in progress is not interrupted.
 func (l *Listener) Close() error {
 	if l.closed.Swap(true) {
 		return nil
 	}
 	c := l.c
-	c.forget(func() { delete(c.reg.listeners, l) })
-	err := c.removal(func(s *session) error { return c.removeObject(context.Background(), s, l.id.Load()) })
+	err := c.removal(func() { delete(c.reg.listeners, l) },
+		func(s *session) error { return c.removeObject(context.Background(), s, l.id.Load()) })
 	return opError("listen close", "", "", err)
 }
 

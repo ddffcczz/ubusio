@@ -49,12 +49,15 @@ func (p *workerPool) trySubmit(job func()) bool {
 	}
 }
 
-// stop stops the workers after the jobs currently running return.
-// Queued jobs are discarded.
+// stop makes the workers exit once their current job returns. It does
+// not wait for them, so it may be called from a job. Queued jobs are
+// discarded.
 func (p *workerPool) stop() {
 	p.stopOnce.Do(func() { close(p.stopCh) })
-	p.wg.Wait()
 }
+
+// wait blocks until all workers have exited (tests only).
+func (p *workerPool) wait() { p.wg.Wait() }
 
 // orderedQueue serialises the jobs of one receiver (an event listener or
 // a subscriber) on the shared pool: at most one of its jobs runs at a

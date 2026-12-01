@@ -78,7 +78,14 @@ type reconnector struct {
 	wg      sync.WaitGroup
 }
 
-func (r *reconnector) wait() { r.wg.Wait() }
+// wait returns once no connection attempt or reconnect loop is running.
+// It must be called after closeCh was closed: the barrier on r.mu
+// guarantees that no new attempt registers with wg afterwards.
+func (r *reconnector) wait() {
+	r.mu.Lock()
+	r.mu.Unlock()
+	r.wg.Wait()
+}
 
 // broadcast wakes everybody waiting for a connection state change;
 // r.mu must be held.
@@ -112,7 +119,12 @@ func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error)
 				return nil, ErrClosed
 			}
 		}
+		if c.isClosed() {
+			r.mu.Unlock()
+			return nil, ErrClosed
+		}
 		r.running = true
+		r.wg.Add(1)
 		r.mu.Unlock()
 
 		err := c.attempt(ctx)
@@ -121,6 +133,7 @@ func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error)
 		r.running = false
 		r.broadcast()
 		r.mu.Unlock()
+		r.wg.Done()
 		if err != nil {
 			if c.isClosed() {
 				return nil, ErrClosed
@@ -156,8 +169,8 @@ func (r *reconnector) kick(c *Conn) {
 func (r *reconnector) loop(c *Conn) {
 	defer r.wg.Done()
 	for attempt := 1; ; attempt++ {
-		if s, _ := c.liveSession(); s != nil || c.isClosed() {
-			break
+		if r.done(c) {
+			return
 		}
 		t := time.NewTimer(c.opts.reconnect(attempt))
 		select {
@@ -177,7 +190,20 @@ func (r *reconnector) loop(c *Conn) {
 			attempt = 0
 		}
 	}
-	r.finish()
+}
+
+// done ends the loop when a live session exists or the connection is
+// closed. The check runs under r.mu, so a session dying right after it
+// finds running == false and kick starts a new loop.
+func (r *reconnector) done(c *Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s, _ := c.liveSession(); s == nil && !c.isClosed() {
+		return false
+	}
+	r.running = false
+	r.broadcast()
+	return true
 }
 
 func (r *reconnector) finish() {
@@ -320,11 +346,19 @@ func (c *Conn) registration(ctx context.Context, fn func(s *session) error) erro
 	return fn(s)
 }
 
-// removal runs fn on the current session if there is one. Without a live
-// connection there is nothing to remove on the daemon side.
-func (c *Conn) removal(fn func(s *session) error) error {
+// removal drops an entry from the registry (forget, may be nil) and runs
+// fn on the current session if there is one, both under the shared
+// registration lock so that no restore can re-create the entry in
+// between. Without a live connection there is nothing to remove on the
+// daemon side.
+func (c *Conn) removal(forget func(), fn func(s *session) error) error {
 	c.regLock.RLock()
 	defer c.regLock.RUnlock()
+	if forget != nil {
+		c.reg.mu.Lock()
+		forget()
+		c.reg.mu.Unlock()
+	}
 	s, err := c.liveSession()
 	if s == nil {
 		if errors.Is(err, ErrClosed) {

@@ -30,8 +30,21 @@ ARCHS=amd64 compat/run.sh          # native only
 SKIP_BUILD=1 TEST_FLAGS=-test.v compat/run.sh
 ```
 
-Run as root to include the ACL test (it drops to `ACL_USER`, default
-`nobody`).
+Run as root: ubusd always creates the directory of its compiled-in
+default socket path (`/var/run/ubus`) and, without ACL files, refuses to
+let unprivileged clients publish objects. The ACL test drops to
+`ACL_USER` (default `nobody`).
+
+Go is not needed on the bench host when the test binaries are built
+elsewhere:
+
+```sh
+for a in arm64: arm:7 amd64:; do
+	CGO_ENABLED=0 GOOS=linux GOARCH=${a%%:*} GOARM=${a#*:} \
+		go test -tags compat -c -o tests/ubusio-compat-${a%%:*}${a#*:}.test .
+done
+sudo TESTBIN_DIR=$PWD/tests compat/run.sh
+```
 
 With Docker instead:
 

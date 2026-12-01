@@ -63,6 +63,10 @@ const DefaultMaxMessageSize = 1 << 20
 
 var errProtocol = errors.New("ubusio: protocol error")
 
+// readSlack is the headroom above the configured maximum message size
+// accepted for incoming messages.
+const readSlack = 64 << 10
+
 type header struct {
 	typ  uint8
 	seq  uint16
@@ -74,6 +78,7 @@ type header struct {
 type message struct {
 	header
 	attrs msgAttrs
+	size  int // body length in bytes
 }
 
 // msgAttrs holds the parsed top-level attributes of a message. has records
@@ -164,7 +169,10 @@ func readFrame(r io.Reader, hdrBuf []byte, maxSize int) (header, []byte, error) 
 	if n < blob.HeaderLen {
 		return h, nil, fmt.Errorf("%w: invalid message length", errProtocol)
 	}
-	if n > maxSize {
+	// ubusd adds a few attributes (object id, caller user and group)
+	// when forwarding a request that was just under its limit, so
+	// incoming messages get some headroom.
+	if n > maxSize+readSlack {
 		return h, nil, fmt.Errorf("%w: incoming message exceeds size limit", errProtocol)
 	}
 	body := make([]byte, n-blob.HeaderLen)

@@ -286,15 +286,15 @@ func (s *Subscriber) Close() error {
 		return nil
 	}
 	c := s.c
-	c.forget(func() { delete(c.reg.subscribers, s) })
-	err := c.removal(func(sess *session) error { return c.removeObject(context.Background(), sess, s.id.Load()) })
+	err := c.removal(func() { delete(c.reg.subscribers, s) },
+		func(sess *session) error { return c.removeObject(context.Background(), sess, s.id.Load()) })
 	return opError("subscriber close", "", "", err)
 }
 
 // unsubscribeRaw ends a subscription on the daemon side; a target that is
 // already gone counts as unsubscribed.
 func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
-	err := s.c.removal(func(sess *session) error { return s.watchMsg(ctx, sess, msgUnsubscribe, target) })
+	err := s.c.removal(nil, func(sess *session) error { return s.watchMsg(ctx, sess, msgUnsubscribe, target) })
 	if errors.Is(err, StatusNotFound) {
 		err = nil
 	}

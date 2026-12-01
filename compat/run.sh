@@ -16,6 +16,10 @@
 #                  default: nobody when running as root)
 #   SKIP_BUILD=1   reuse an existing build
 #   TEST_FLAGS     extra flags for the test binaries (e.g. -test.v)
+#   TESTBIN_DIR    directory with prebuilt test binaries named
+#                  ubusio-compat-<goarch><goarm>.test (Go is then not
+#                  needed on this host; build them elsewhere with
+#                  CGO_ENABLED=0 GOOS=linux go test -tags compat -c)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -48,10 +52,16 @@ qemu_for() { # goarch
 	esac
 }
 
-native=$(go env GOHOSTARCH)
-bindir=$WORK/tests
+case $(uname -m) in
+x86_64) native=amd64 ;;
+aarch64 | arm64) native=arm64 ;;
+armv7* | armv6*) native=arm ;;
+i?86) native=386 ;;
+*) native=$(uname -m) ;;
+esac
+bindir=${TESTBIN_DIR:-$WORK/tests}
 mkdir -p "$bindir"
-for a in $ARCHS; do
+[ -n "${TESTBIN_DIR:-}" ] || for a in $ARCHS; do
 	goarch=${a%%/*}
 	goarm=
 	[ "$goarch" = arm ] && goarm=${a#*/}
