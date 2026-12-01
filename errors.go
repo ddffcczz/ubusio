@@ -68,6 +68,9 @@ var (
 	// ErrMessageTooLarge is returned when an outgoing message exceeds
 	// the configured maximum message size. Nothing was sent.
 	ErrMessageTooLarge = errors.New("ubusio: message too large")
+	// ErrWriteTimeout is returned when ubusd did not accept a message
+	// within the write timeout (see WithWriteTimeout). Nothing was sent.
+	ErrWriteTimeout = errors.New("ubusio: write timeout")
 	// ErrInvalidName is returned for empty names or names containing
 	// NUL bytes (object paths, methods, event types and patterns).
 	ErrInvalidName = errors.New("ubusio: invalid name")

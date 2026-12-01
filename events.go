@@ -94,7 +94,13 @@ func (l *Listener) register(ctx context.Context, s *session) error {
 // could not keep up.
 func (l *Listener) Dropped() uint64 { return l.dropped.Load() }
 
-// Close stops event delivery. Events queued but not yet passed to the
+// CloseOnDone closes the listener when ctx is done.
+func (l *Listener) CloseOnDone(ctx context.Context) {
+	context.AfterFunc(ctx, func() { l.Close() })
+}
+
+// Close stops event delivery. It is idempotent; a closed listener is not
+// restored after a reconnect. Events queued but not yet passed to the
 // handler are discarded; a handler call in progress is not interrupted.
 func (l *Listener) Close() error {
 	if l.closed.Swap(true) {
@@ -125,6 +131,7 @@ func (l *Listener) deliver(s *session, m *message) {
 	}
 	if !l.queue.submit(run) {
 		l.dropped.Add(1)
+		l.c.stats.droppedEvents.Add(1)
 	}
 }
 

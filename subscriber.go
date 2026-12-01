@@ -280,7 +280,28 @@ func (s *Subscriber) UnsubscribeID(ctx context.Context, id uint32) error {
 	return opError("unsubscribe", "", "", err)
 }
 
-// Close removes the subscriber and all its subscriptions.
+// CloseOnDone closes the subscriber when ctx is done.
+func (s *Subscriber) CloseOnDone(ctx context.Context) {
+	context.AfterFunc(ctx, func() { s.Close() })
+}
+
+// Subscribe is a shortcut that creates a Subscriber with handler h and
+// subscribes it to the object at path (which must exist). Close the
+// returned subscriber to end the subscription.
+func (c *Conn) Subscribe(ctx context.Context, path string, h Handler, opts ...SubscriberOption) (*Subscriber, error) {
+	s, err := c.NewSubscriber(ctx, h, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Subscribe(ctx, path); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close removes the subscriber and all its subscriptions. It is
+// idempotent; a closed subscriber is not restored after a reconnect.
 func (s *Subscriber) Close() error {
 	if s.closed.Swap(true) {
 		return nil
@@ -368,6 +389,7 @@ func (s *Subscriber) deliver(sess *session, m *message) {
 	}
 	if !s.queue.submit(func() { s.c.runHandler(s.handler, req, data) }) {
 		s.dropped.Add(1)
+		s.c.stats.droppedNotifications.Add(1)
 		s.c.replyAsync(sess, m, s.c.opts.overloadStatus)
 	}
 }

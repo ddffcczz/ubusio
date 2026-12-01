@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,6 +43,12 @@ type Conn struct {
 
 	watcherMu sync.Mutex
 	watcher   *Listener
+
+	stats struct {
+		droppedEvents        atomic.Uint64
+		droppedNotifications atomic.Uint64
+		overloadedCalls      atomic.Uint64
+	}
 
 	// regLock is held shared by registration changes and exclusively
 	// while registrations are restored on a new session.
@@ -80,6 +87,34 @@ func newConn(opts []Option) *Conn {
 	c.handlerCtx, c.handlerCancel = context.WithCancel(context.Background())
 	c.statusSem = make(chan struct{}, 32)
 	return c
+}
+
+// Stats are counters of messages this connection had to drop.
+//
+// ubusd itself drops messages silently when a client's output queue
+// exceeds its limit (1 MiB by default) and the protocol has no sequence
+// numbers to detect that, so these counters only cover local drops.
+// Treat events and notifications as best-effort and resynchronise state
+// by querying periodically.
+type Stats struct {
+	// DroppedEvents counts events not delivered because a listener's
+	// queue was full.
+	DroppedEvents uint64
+	// DroppedNotifications counts notifications not delivered because a
+	// subscriber's queue was full.
+	DroppedNotifications uint64
+	// OverloadedCalls counts incoming method calls answered with the
+	// overload status because the handler queue was full.
+	OverloadedCalls uint64
+}
+
+// Stats returns the connection's drop counters.
+func (c *Conn) Stats() Stats {
+	return Stats{
+		DroppedEvents:        c.stats.droppedEvents.Load(),
+		DroppedNotifications: c.stats.droppedNotifications.Load(),
+		OverloadedCalls:      c.stats.overloadedCalls.Load(),
+	}
 }
 
 // ID returns the client id assigned by ubusd to the current connection,
@@ -467,7 +502,14 @@ func (s *session) write(ctx context.Context, frame []byte) error {
 	if s.isDead() {
 		return ErrConnectionLost
 	}
+	// The write deadline is the earlier of the context deadline and the
+	// write timeout, so that a stuck ubusd cannot block a goroutine.
 	dl, _ := ctx.Deadline()
+	if wt := s.c.opts.writeTimeout; wt > 0 {
+		if limit := time.Now().Add(wt); dl.IsZero() || limit.Before(dl) {
+			dl = limit
+		}
+	}
 	s.nc.SetWriteDeadline(dl)
 	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
@@ -490,7 +532,10 @@ func (s *session) write(ctx context.Context, frame []byte) error {
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
-		return context.DeadlineExceeded
+		if cdl, ok := ctx.Deadline(); ok && !time.Now().Before(cdl) {
+			return context.DeadlineExceeded
+		}
+		return ErrWriteTimeout
 	}
 	s.close(ErrConnectionLost)
 	return ErrConnectionLost

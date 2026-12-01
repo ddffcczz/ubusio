@@ -14,6 +14,7 @@ const (
 const (
 	DefaultMaxInflight    = 64
 	DefaultRequestTimeout = 30 * time.Second
+	DefaultWriteTimeout   = 10 * time.Second
 	DefaultHandlerWorkers = 4
 	DefaultHandlerQueue   = 64
 )
@@ -24,6 +25,7 @@ type options struct {
 	maxMessageSize int
 	maxInflight    int
 	requestTimeout time.Duration
+	writeTimeout   time.Duration
 	lookupCache    bool
 	handlerWorkers int
 	handlerQueue   int
@@ -41,6 +43,7 @@ func defaultOptions() options {
 		maxMessageSize: DefaultMaxMessageSize,
 		maxInflight:    DefaultMaxInflight,
 		requestTimeout: DefaultRequestTimeout,
+		writeTimeout:   DefaultWriteTimeout,
 		lookupCache:    true,
 		handlerWorkers: DefaultHandlerWorkers,
 		handlerQueue:   DefaultHandlerQueue,
@@ -85,6 +88,13 @@ func WithMaxInflight(n int) Option {
 // has no deadline. Zero disables the implicit timeout.
 func WithRequestTimeout(d time.Duration) Option {
 	return func(o *options) { o.requestTimeout = d }
+}
+
+// WithWriteTimeout bounds every socket write, whatever the context, so
+// that a stuck ubusd cannot block callers or handler workers forever.
+// Zero disables the bound (contexts still apply).
+func WithWriteTimeout(d time.Duration) Option {
+	return func(o *options) { o.writeTimeout = d }
 }
 
 // WithLookupCache enables or disables caching of path to object id

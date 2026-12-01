@@ -38,6 +38,14 @@ conn, err := ubusio.Dial(ctx)                    // /var/run/ubus/ubus.sock
 info, err := conn.Call(ctx, "system", "board", nil)
 model, _ := info.String("model")
 
+var board struct {
+	Model string `blobmsg:"model"`
+	Root  struct {
+		Total int64 `blobmsg:"total"`
+	} `blobmsg:"root"`
+}
+err = conn.CallInto(ctx, "system", "info", nil, &board)
+
 objs, err := conn.Objects(ctx, "network.interface.*")
 
 obj, err := conn.AddObject(ctx, "demo", []ubusio.Method{{
@@ -63,11 +71,22 @@ More in [example_test.go](example_test.go) and the package documentation.
 
 ### Behaviour worth knowing
 
-- **Values.** Data is a `blobmsg.Table` (ordered, keeps duplicates);
-  `Table.Map()` gives a plain `map[string]any` with ubus CLI conventions.
-  Go `int` is sent as INT32 when it fits, else INT64; `bool` as INT8.
-- **Calls** return the first data reply; `CallEach` sees all of them.
-  Requests without a context deadline get a default timeout (30 s).
+- **Values.** Decoding is lossless: a `blobmsg.Table` keeps field order,
+  the exact wire type of each value (`int8`/`int16`/`int32`/`int64`,
+  `float64`, `string`, nested `Table`/`Array`) and duplicate names.
+  Higher-level views are strict: `Table.Map()` and `blobmsg.Decode` (into
+  structs with `blobmsg:"name"` tags) reject duplicate names unless
+  last-wins is requested, never use Go `int`, and fail on integer
+  overflow. On encoding, Go `int` is sent as INT32 when it fits, else
+  INT64; `bool` as INT8.
+- **Calls.** `Call` returns the single data reply and fails with
+  `ErrMultipleReplies` if a method sends more than one; `CallMany` returns
+  all, `CallEach` streams them, `CallInto` decodes into a struct. A path
+  ending in `*` must match exactly one object (`ErrMultipleObjects`
+  otherwise); `Objects` lists matches. Requests without a context
+  deadline get a default timeout (30 s), and every socket write is
+  bounded by a write timeout (10 s) so a stuck ubusd cannot block
+  goroutines.
 - **Errors** are `*ubusio.Error` wrapping a `Status` or one of the `Err*`
   values; use `errors.Is(err, ubusio.StatusNotFound)`. They never contain
   call data.
@@ -77,13 +96,26 @@ More in [example_test.go](example_test.go) and the package documentation.
   When it is full, calls are answered with `StatusNoMemory`
   (configurable). Event listeners and subscribers receive their messages
   one at a time, in order; when they fall behind, excess messages are
-  dropped and counted.
-- **Events** are not delivered back to the connection that sent them
-  (ubusd behaviour).
-- **Reconnect** (`WithReconnect`, `WithLazyConnect`): objects, event
-  listeners and path subscriptions are restored on the new connection;
-  object ids change. Requests in flight when the connection breaks fail
-  with `ErrConnectionLost` and are never retried.
+  dropped and counted (`Listener.Dropped`, `Subscriber.Dropped`,
+  `Conn.Stats`).
+- **Events and notifications are best-effort.** ubusd silently drops
+  messages for a client whose output queue exceeds 1 MiB, and the
+  protocol has no sequence numbers, so such loss cannot be detected.
+  Consumers that track state should resynchronise by querying
+  periodically. Events are not delivered back to the connection that
+  sent them.
+- **Registrations** (`AddObject`, `Listen`, `NewSubscriber`/`Subscribe`)
+  return handles with an idempotent `Close` and `CloseOnDone(ctx)`.
+  With `WithReconnect` or `WithLazyConnect`, active registrations are
+  restored from their descriptors on the new connection; closed ones are
+  not. Requests in flight when the connection breaks fail with
+  `ErrConnectionLost` and are never retried.
+- **Object ids change on reconnect.** ubusd assigns new ids and drops
+  remote subscriptions to the old objects; remote subscribers must
+  subscribe again (libubus auto-subscribe and this library's path
+  subscriptions do so when `ubus.object.add` announces the object).
+  Path subscriptions made here re-resolve the path and resubscribe when
+  the remote service restarts.
 - **Not supported:** file descriptor passing, the monitor interface,
   libubus channels.
 

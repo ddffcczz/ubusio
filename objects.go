@@ -218,7 +218,24 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 	return o, nil
 }
 
-// Remove withdraws the object from the bus.
+// Close withdraws the object from the bus, like Remove with the default
+// request timeout. It is idempotent.
+func (o *Object) Close() error {
+	return o.Remove(context.Background())
+}
+
+// CloseOnDone closes the object when ctx is done.
+func (o *Object) CloseOnDone(ctx context.Context) {
+	context.AfterFunc(ctx, func() { o.Close() })
+}
+
+// Remove withdraws the object from the bus. It is idempotent; a removed
+// object is not restored after a reconnect.
+//
+// Note for remote subscribers: after a reconnect the object is published
+// again under a new id and ubusd has dropped existing subscriptions to
+// it. Subscribers must subscribe again (this library does so
+// automatically for path subscriptions, as does libubus auto-subscribe).
 func (o *Object) Remove(ctx context.Context) error {
 	if o.removed.Swap(true) {
 		return nil
@@ -504,6 +521,7 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 	req := newIncoming(s, m)
 	data := m.attrs.data
 	if !c.worker.trySubmit(func() { c.runHandler(method.Handler, req, data) }) {
+		c.stats.overloadedCalls.Add(1)
 		c.replyAsync(s, m, c.opts.overloadStatus)
 	}
 }
