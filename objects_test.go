@@ -242,8 +242,8 @@ func TestEvents(t *testing.T) {
 	}
 	b.Send(ctx, "exact", map[string]any{"n": -1})
 	b.Send(ctx, "exactly", map[string]any{"n": -2}) // no match
-	b.Send(ctx, "other", nil)                        // no match
-	a.Send(ctx, "net.self", nil)                     // not looped back
+	b.Send(ctx, "other", nil)                       // no match
+	a.Send(ctx, "net.self", nil)                    // not looped back
 	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(got) >= n+1 })
 	time.Sleep(20 * time.Millisecond)
 	mu.Lock()
