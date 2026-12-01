@@ -21,7 +21,7 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 | Events: listen (patterns), send | implemented, tested against an in-process fake ubusd |
 | Subscriptions and notifications (both sides) | implemented, tested against an in-process fake ubusd |
 | Reconnect with restoration of objects, listeners and subscriptions | implemented, tested against an in-process fake ubusd |
-| Compatibility test bench against real `ubusd`/`libubus` | planned |
+| Compatibility test bench against real `ubusd`/`libubus` | scripts in [compat/](compat/), not yet run |
 
 ## Goals
 

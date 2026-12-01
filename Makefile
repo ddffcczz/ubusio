@@ -1,7 +1,7 @@
 GO ?= go
 FUZZTIME ?= 30s
 
-.PHONY: all build test race vet fmt fmt-check fuzz cover ci
+.PHONY: all build test race vet fmt fmt-check fuzz cover ci compat
 
 all: ci
 
@@ -39,3 +39,8 @@ cover:
 # Format, vet, race tests and pure-Go cross-compilation for router targets.
 ci:
 	./scripts/ci.sh
+
+# Tests against real ubusd/libubus of each supported release (Linux only,
+# see compat/README.md).
+compat:
+	./compat/run.sh
