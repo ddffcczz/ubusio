@@ -31,7 +31,7 @@ type options struct {
 	maxDepth       int
 	reconnect      Backoff
 	lazy           bool
-	onReconnect    func(*Conn)
+	onReconnect    func(*Conn, error)
 	onDisconnect   func(*Conn, error)
 }
 

@@ -42,6 +42,11 @@ type Conn struct {
 
 	watcherMu sync.Mutex
 	watcher   *Listener
+
+	// regLock is held shared by registration changes and exclusively
+	// while registrations are restored on a new session.
+	regLock       sync.RWMutex
+	everConnected bool
 }
 
 // Dial connects to ubusd and waits for its greeting. The context bounds
@@ -51,14 +56,10 @@ func Dial(ctx context.Context, opts ...Option) (*Conn, error) {
 	if c.opts.lazy {
 		return c, nil
 	}
-	s, err := c.dial(ctx)
-	if err != nil {
+	if err := c.attempt(ctx); err != nil {
 		c.shutdown()
 		return nil, err
 	}
-	c.mu.Lock()
-	c.sess = s
-	c.mu.Unlock()
 	return c, nil
 }
 
@@ -104,6 +105,7 @@ func (c *Conn) Close() error {
 	close(c.closeCh)
 	s := c.sess
 	c.mu.Unlock()
+	c.handlerCancel()
 	if s != nil {
 		s.close(ErrClosed)
 		<-s.readerDone
@@ -231,11 +233,8 @@ func (c *Conn) roundTrip(ctx context.Context, typ uint8, peer uint32, match peer
 func (c *Conn) do(ctx context.Context, x exchange) error {
 	ctx, cancel := c.withTimeout(ctx)
 	defer cancel()
-	if err := c.acquire(ctx); err != nil {
-		return err
-	}
-	defer c.release()
-
+	// Get the session before taking an inflight slot: requests waiting
+	// for a reconnect must not starve the restore that ends the wait.
 	s := x.sess
 	if s == nil {
 		var err error
@@ -243,6 +242,10 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 			return err
 		}
 	}
+	if err := c.acquire(ctx); err != nil {
+		return err
+	}
+	defer c.release()
 	var seq uint16
 	var req *request
 	if x.handle != nil {

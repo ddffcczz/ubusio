@@ -35,7 +35,7 @@ func (c *Conn) Lookup(ctx context.Context, path string) (uint32, error) {
 	if !validName(path) || strings.HasSuffix(path, "*") {
 		return 0, opError("lookup", path, "", ErrInvalidName)
 	}
-	objs, err := c.lookup(ctx, path, false)
+	objs, err := c.lookup(ctx, nil, path, false)
 	if err != nil {
 		return 0, opError("lookup", path, "", err)
 	}
@@ -60,7 +60,7 @@ func (c *Conn) Objects(ctx context.Context, pattern string) ([]ObjectInfo, error
 	if pattern != "" && !validName(pattern) {
 		return nil, opError("lookup", pattern, "", ErrInvalidName)
 	}
-	objs, err := c.lookup(ctx, pattern, true)
+	objs, err := c.lookup(ctx, nil, pattern, true)
 	if err != nil {
 		if err == StatusNotFound {
 			return []ObjectInfo{}, nil
@@ -70,15 +70,15 @@ func (c *Conn) Objects(ctx context.Context, pattern string) ([]ObjectInfo, error
 	return objs, nil
 }
 
-func (c *Conn) lookup(ctx context.Context, path string, signatures bool) ([]ObjectInfo, error) {
+func (c *Conn) lookup(ctx context.Context, s *session, path string, signatures bool) ([]ObjectInfo, error) {
 	var objs []ObjectInfo
 	var perr error
-	err := c.roundTrip(ctx, msgLookup, 0, peerIs(0), func(m *msgBuilder) error {
+	err := c.do(ctx, exchange{typ: msgLookup, match: peerIs(0), sess: s, build: func(m *msgBuilder) error {
 		if path != "" {
 			m.str(attrObjPath, path)
 		}
 		return nil
-	}, func(_ *session, m *message) (bool, error) {
+	}, handle: func(_ *session, m *message) (bool, error) {
 		if m.typ == msgStatus {
 			return true, replyStatus(m)
 		}
@@ -96,7 +96,7 @@ func (c *Conn) lookup(ctx context.Context, path string, signatures bool) ([]Obje
 		}
 		objs = append(objs, o)
 		return false, nil
-	})
+	}})
 	if err != nil {
 		return nil, err
 	}

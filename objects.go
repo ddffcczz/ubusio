@@ -201,17 +201,20 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 	}
 	o.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
 
-	c.reg.mu.Lock()
-	c.reg.objects[o] = struct{}{}
-	c.reg.mu.Unlock()
-	id, err := c.addObject(ctx, nil, path, o.sig, true, o)
-	if err != nil {
+	err = c.registration(ctx, func(s *session) error {
+		id, err := c.addObject(ctx, s, path, o.sig, true, o)
+		if err != nil {
+			return err
+		}
+		o.id.Store(id)
 		c.reg.mu.Lock()
-		delete(c.reg.objects, o)
+		c.reg.objects[o] = struct{}{}
 		c.reg.mu.Unlock()
+		return nil
+	})
+	if err != nil {
 		return nil, opError("add object", path, "", err)
 	}
-	o.id.Store(id)
 	return o, nil
 }
 
@@ -221,13 +224,8 @@ func (o *Object) Remove(ctx context.Context) error {
 		return nil
 	}
 	c := o.c
-	c.reg.mu.Lock()
-	delete(c.reg.objects, o)
-	c.reg.mu.Unlock()
-	err := c.removeObject(ctx, o.id.Load())
-	if errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) {
-		err = nil // the object is gone with the connection
-	}
+	c.forget(func() { delete(c.reg.objects, o) })
+	err := c.removal(func(s *session) error { return c.removeObject(ctx, s, o.id.Load()) })
 	return opError("remove object", o.path, "", err)
 }
 
@@ -378,18 +376,33 @@ func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byt
 	return id, err
 }
 
-func (c *Conn) removeObject(ctx context.Context, id uint32) error {
-	err := c.roundTrip(ctx, msgRemoveObject, 0, peerIs(0), func(m *msgBuilder) error {
+// removeObject removes an object on session s. An object that is
+// already gone counts as removed.
+func (c *Conn) removeObject(ctx context.Context, s *session, id uint32) error {
+	err := c.do(ctx, exchange{typ: msgRemoveObject, match: peerIs(0), sess: s, build: func(m *msgBuilder) error {
 		m.u32(attrObjID, id)
 		return nil
-	}, func(_ *session, m *message) (bool, error) {
+	}, handle: func(_ *session, m *message) (bool, error) {
 		if m.typ == msgData {
 			return false, nil
 		}
 		return true, replyStatus(m)
-	})
+	}})
 	c.reg.unbind(id)
+	if errors.Is(err, StatusNotFound) {
+		err = nil
+	}
 	return err
+}
+
+// forget removes an entry from the registry, excluding concurrent
+// restores.
+func (c *Conn) forget(fn func()) {
+	c.regLock.RLock()
+	c.reg.mu.Lock()
+	fn()
+	c.reg.mu.Unlock()
+	c.regLock.RUnlock()
 }
 
 // registry tracks everything that must survive a reconnect and maps

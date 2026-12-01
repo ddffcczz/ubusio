@@ -64,17 +64,20 @@ func (c *Conn) NewSubscriber(ctx context.Context, h Handler, opts ...SubscriberO
 		f(s)
 	}
 	s.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
-	c.reg.mu.Lock()
-	c.reg.subscribers[s] = struct{}{}
-	c.reg.mu.Unlock()
-	id, err := c.addObject(ctx, nil, "", nil, false, s)
-	if err != nil {
+	err := c.registration(ctx, func(sess *session) error {
+		id, err := c.addObject(ctx, sess, "", nil, false, s)
+		if err != nil {
+			return err
+		}
+		s.id.Store(id)
 		c.reg.mu.Lock()
-		delete(c.reg.subscribers, s)
+		c.reg.subscribers[s] = struct{}{}
 		c.reg.mu.Unlock()
+		return nil
+	})
+	if err != nil {
 		return nil, opError("subscriber", "", "", err)
 	}
-	s.id.Store(id)
 	return s, nil
 }
 
@@ -172,13 +175,17 @@ func (s *Subscriber) resync(ctx context.Context, sub *subscription) error {
 }
 
 func (s *Subscriber) trySubscribe(ctx context.Context, sub *subscription) error {
+	return s.c.registration(ctx, func(sess *session) error { return s.trySubscribeOn(ctx, sess, sub) })
+}
+
+func (s *Subscriber) trySubscribeOn(ctx context.Context, sess *session, sub *subscription) error {
 	s.mu.Lock()
 	if sub.target != 0 || s.byPath[sub.path] != sub {
 		s.mu.Unlock()
 		return nil
 	}
 	s.mu.Unlock()
-	objs, err := s.c.lookup(ctx, sub.path, false)
+	objs, err := s.c.lookup(ctx, sess, sub.path, false)
 	if errors.Is(err, StatusNotFound) || (err == nil && len(objs) == 0) {
 		return nil // still pending
 	}
@@ -186,7 +193,7 @@ func (s *Subscriber) trySubscribe(ctx context.Context, sub *subscription) error 
 		return err
 	}
 	target := objs[0].ID
-	if err := s.subscribeRaw(ctx, target); err != nil {
+	if err := s.watchMsg(ctx, sess, msgSubscribe, target); err != nil {
 		if errors.Is(err, StatusNotFound) {
 			return nil // vanished again: pending
 		}
@@ -196,7 +203,7 @@ func (s *Subscriber) trySubscribe(ctx context.Context, sub *subscription) error 
 	if s.byPath[sub.path] != sub {
 		// Unsubscribed meanwhile.
 		s.mu.Unlock()
-		s.unsubscribeRaw(context.Background(), target)
+		s.watchMsg(ctx, sess, msgUnsubscribe, target)
 		return nil
 	}
 	sub.target = target
@@ -220,7 +227,8 @@ func (s *Subscriber) SubscribeID(ctx context.Context, id uint32) error {
 	sub := &subscription{target: id}
 	s.byID[id] = sub
 	s.mu.Unlock()
-	if err := s.subscribeRaw(ctx, id); err != nil {
+	err := s.c.registration(ctx, func(sess *session) error { return s.watchMsg(ctx, sess, msgSubscribe, id) })
+	if err != nil {
 		s.mu.Lock()
 		if s.byID[id] == sub {
 			delete(s.byID, id)
@@ -278,22 +286,57 @@ func (s *Subscriber) Close() error {
 		return nil
 	}
 	c := s.c
-	c.reg.mu.Lock()
-	delete(c.reg.subscribers, s)
-	c.reg.mu.Unlock()
-	err := c.removeObject(context.Background(), s.id.Load())
-	if errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) {
-		err = nil
-	}
+	c.forget(func() { delete(c.reg.subscribers, s) })
+	err := c.removal(func(sess *session) error { return c.removeObject(context.Background(), sess, s.id.Load()) })
 	return opError("subscriber close", "", "", err)
 }
 
-func (s *Subscriber) subscribeRaw(ctx context.Context, target uint32) error {
-	return s.watchMsg(ctx, nil, msgSubscribe, target)
+// unsubscribeRaw ends a subscription on the daemon side; a target that is
+// already gone counts as unsubscribed.
+func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
+	err := s.c.removal(func(sess *session) error { return s.watchMsg(ctx, sess, msgUnsubscribe, target) })
+	if errors.Is(err, StatusNotFound) {
+		err = nil
+	}
+	return err
 }
 
-func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
-	return s.watchMsg(ctx, nil, msgUnsubscribe, target)
+// restore re-creates the subscriber object on session s and re-subscribes
+// its path subscriptions. Subscriptions made by id end.
+func (s *Subscriber) restore(ctx context.Context, sess *session) error {
+	id, err := s.c.addObject(ctx, sess, "", nil, false, s)
+	if err != nil {
+		s.id.Store(0)
+		return opError("restore subscriber", "", "", err)
+	}
+	s.id.Store(id)
+	s.mu.Lock()
+	var ended []uint32
+	for target, sub := range s.byID {
+		if sub.path == "" {
+			ended = append(ended, target)
+		}
+	}
+	s.byID = make(map[uint32]*subscription)
+	subs := make([]*subscription, 0, len(s.byPath))
+	for _, sub := range s.byPath {
+		sub.target = 0
+		subs = append(subs, sub)
+	}
+	s.mu.Unlock()
+	if fn := s.onRemove; fn != nil {
+		for _, target := range ended {
+			target := target
+			s.queue.submit(func() { fn(target, "") })
+		}
+	}
+	var errs []error
+	for _, sub := range subs {
+		if err := s.trySubscribeOn(ctx, sess, sub); err != nil {
+			errs = append(errs, opError("restore subscription", sub.path, "", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Subscriber) watchMsg(ctx context.Context, sess *session, typ uint8, target uint32) error {

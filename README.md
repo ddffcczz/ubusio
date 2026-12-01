@@ -20,7 +20,7 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 | Exporting objects and method handlers | implemented, tested against an in-process fake ubusd |
 | Events: listen (patterns), send | implemented, tested against an in-process fake ubusd |
 | Subscriptions and notifications (both sides) | implemented, tested against an in-process fake ubusd |
-| Reconnect with restoration of objects, listeners and subscriptions | planned |
+| Reconnect with restoration of objects, listeners and subscriptions | implemented, tested against an in-process fake ubusd |
 | Compatibility test bench against real `ubusd`/`libubus` | planned |
 
 ## Goals

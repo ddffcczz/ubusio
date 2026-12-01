@@ -58,20 +58,20 @@ func (c *Conn) Listen(ctx context.Context, handler func(Event), patterns ...stri
 }
 
 func (c *Conn) startListener(ctx context.Context, l *Listener) error {
-	c.reg.mu.Lock()
-	c.reg.listeners[l] = struct{}{}
-	c.reg.mu.Unlock()
-	if err := l.register(ctx, nil); err != nil {
+	err := c.registration(ctx, func(s *session) error {
+		if err := l.register(ctx, s); err != nil {
+			return err
+		}
 		c.reg.mu.Lock()
-		delete(c.reg.listeners, l)
+		c.reg.listeners[l] = struct{}{}
 		c.reg.mu.Unlock()
-		return opError("listen", strings.Join(l.patterns, ","), "", err)
-	}
-	return nil
+		return nil
+	})
+	return opError("listen", strings.Join(l.patterns, ","), "", err)
 }
 
 // register creates the listener object and registers its patterns on
-// session s (nil: current session).
+// session s.
 func (l *Listener) register(ctx context.Context, s *session) error {
 	c := l.c
 	id, err := c.addObject(ctx, s, "", nil, false, l)
@@ -85,7 +85,7 @@ func (l *Listener) register(ctx context.Context, s *session) error {
 			{Name: "pattern", Value: p},
 		})
 		if err != nil {
-			c.removeObject(ctx, id)
+			c.removeObject(ctx, s, id)
 			return err
 		}
 	}
@@ -102,13 +102,8 @@ func (l *Listener) Close() error {
 		return nil
 	}
 	c := l.c
-	c.reg.mu.Lock()
-	delete(c.reg.listeners, l)
-	c.reg.mu.Unlock()
-	err := c.removeObject(context.Background(), l.id.Load())
-	if errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) {
-		err = nil
-	}
+	c.forget(func() { delete(c.reg.listeners, l) })
+	err := c.removal(func(s *session) error { return c.removeObject(context.Background(), s, l.id.Load()) })
 	return opError("listen close", "", "", err)
 }
 
