@@ -23,7 +23,7 @@ type Subscriber struct {
 	onRemove func(target uint32, path string)
 	queue    *orderedQueue
 
-	id      atomic.Uint32
+	bind    bound
 	closed  atomic.Bool
 	dropped atomic.Uint64
 
@@ -74,7 +74,7 @@ func (c *Conn) NewSubscriber(ctx context.Context, h Handler, opts ...SubscriberO
 		if err != nil {
 			return err
 		}
-		s.id.Store(id)
+		s.bind.set(sess, id)
 		c.reg.mu.Lock()
 		c.reg.subscribers[s] = struct{}{}
 		c.reg.mu.Unlock()
@@ -87,7 +87,7 @@ func (c *Conn) NewSubscriber(ctx context.Context, h Handler, opts ...SubscriberO
 }
 
 // ID returns the subscriber's object id (it changes after a reconnect).
-func (s *Subscriber) ID() uint32 { return s.id.Load() }
+func (s *Subscriber) ID() uint32 { return s.bind.ID() }
 
 // Dropped returns the number of notifications dropped because the
 // handler could not keep up.
@@ -320,7 +320,7 @@ func (s *Subscriber) Close() error {
 	}
 	c := s.c
 	err := c.removal(func() { delete(c.reg.subscribers, s) },
-		func(sess *session) error { return c.removeObject(context.Background(), sess, s.id.Load()) })
+		func(sess *session) error { return c.removeBound(context.Background(), sess, &s.bind) })
 	return opError("subscriber close", "", "", err)
 }
 
@@ -339,10 +339,10 @@ func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
 func (s *Subscriber) restore(ctx context.Context, sess *session) error {
 	id, err := s.c.addObject(ctx, sess, "", nil, false, s)
 	if err != nil {
-		s.id.Store(0)
+		s.bind.clear()
 		return opError("restore subscriber", "", "", err)
 	}
-	s.id.Store(id)
+	s.bind.set(sess, id)
 	s.mu.Lock()
 	var ended []uint32
 	for target, sub := range s.byID {
@@ -373,7 +373,10 @@ func (s *Subscriber) restore(ctx context.Context, sess *session) error {
 }
 
 func (s *Subscriber) watchMsg(ctx context.Context, sess *session, typ uint8, target uint32) error {
-	id := s.id.Load()
+	id, ok := s.bind.idOn(sess)
+	if !ok {
+		return ErrNotRegistered
+	}
 	return s.c.do(ctx, exchange{
 		typ:   typ,
 		match: peerIs(0),

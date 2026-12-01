@@ -26,6 +26,11 @@ func (p *workerPool) run() {
 	for {
 		select {
 		case job := <-p.jobs:
+			// select picks randomly among ready cases: never start a
+			// job once the pool is stopped.
+			if p.stopped() {
+				return
+			}
 			job()
 		case <-p.stopCh:
 			return
@@ -54,6 +59,15 @@ func (p *workerPool) trySubmit(job func()) bool {
 // discarded.
 func (p *workerPool) stop() {
 	p.stopOnce.Do(func() { close(p.stopCh) })
+}
+
+func (p *workerPool) stopped() bool {
+	select {
+	case <-p.stopCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // wait blocks until all workers have exited (tests only).
@@ -99,6 +113,13 @@ func (q *orderedQueue) drain() {
 	for {
 		q.mu.Lock()
 		if len(q.pending) == 0 {
+			q.running = false
+			q.mu.Unlock()
+			return
+		}
+		if q.pool.stopped() {
+			// Discard the backlog of a stopped connection.
+			q.pending = nil
 			q.running = false
 			q.mu.Unlock()
 			return

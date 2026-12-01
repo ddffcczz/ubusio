@@ -636,9 +636,20 @@ func (r *request) fail(err error) {
 }
 
 // next returns the next reply, waiting for it if needed. Replies queued
-// before a failure are still returned first.
+// before a connection failure are still returned first; a done context or
+// a closed connection ends the request at once.
 func (r *request) next(ctx context.Context, closed <-chan struct{}) (*message, error) {
 	for {
+		// Cancellation and Close take effect even while replies are
+		// buffered.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		select {
+		case <-closed:
+			return nil, ErrClosed
+		default:
+		}
 		r.mu.Lock()
 		if len(r.queue) > 0 {
 			m := r.queue[0]

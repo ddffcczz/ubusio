@@ -141,7 +141,7 @@ type Object struct {
 	onSubs  func(active bool)
 	queue   *orderedQueue
 
-	id      atomic.Uint32
+	bind    bound
 	active  atomic.Bool
 	removed atomic.Bool
 }
@@ -158,7 +158,76 @@ func OnSubscribers(fn func(active bool)) ObjectOption {
 
 // ID returns the object id assigned by ubusd. It changes after a
 // reconnect.
-func (o *Object) ID() uint32 { return o.id.Load() }
+func (o *Object) ID() uint32 { return o.bind.ID() }
+
+// binding is the object id an entity has on one session.
+type binding struct {
+	s  *session
+	id uint32
+}
+
+// bound holds the current binding of an object, listener or subscriber.
+// Reading id and session together prevents using an id from an earlier
+// session on a new one.
+type bound struct{ p atomic.Pointer[binding] }
+
+func (b *bound) set(s *session, id uint32) { b.p.Store(&binding{s: s, id: id}) }
+func (b *bound) clear()                    { b.p.Store(nil) }
+
+// ID returns the current id, 0 if not registered.
+func (b *bound) ID() uint32 {
+	if v := b.p.Load(); v != nil && !v.s.isDead() {
+		return v.id
+	}
+	return 0
+}
+
+// idOn returns the id on session s, if the entity is registered there.
+func (b *bound) idOn(s *session) (uint32, bool) {
+	if v := b.p.Load(); v != nil && v.s == s {
+		return v.id, true
+	}
+	return 0, false
+}
+
+// ErrNotRegistered is returned for operations on an object, listener or
+// subscriber that is not (yet) registered on the current connection, for
+// example because restoring it after a reconnect failed and is being
+// retried (see Conn.RestoreStatus).
+var ErrNotRegistered = errors.New("ubusio: not registered on the current connection")
+
+// pinned waits for a live session and returns it with the entity's id on
+// that session. Holding the registration lock while reading guarantees
+// that a restore has either completed or not started.
+func (c *Conn) pinned(ctx context.Context, b *bound) (*session, uint32, error) {
+	for {
+		s, err := c.session(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		c.regLock.RLock()
+		id, ok := b.idOn(s)
+		cur, _ := c.liveSession()
+		c.regLock.RUnlock()
+		if ok {
+			return s, id, nil
+		}
+		if cur == s {
+			return nil, 0, ErrNotRegistered
+		}
+		// The session changed meanwhile: try again.
+	}
+}
+
+// removeBound removes the entity's object if it is registered on s.
+func (c *Conn) removeBound(ctx context.Context, s *session, b *bound) error {
+	id, ok := b.idOn(s)
+	b.clear()
+	if !ok {
+		return nil
+	}
+	return c.removeObject(ctx, s, id)
+}
 
 // Path returns the object path.
 func (o *Object) Path() string { return o.path }
@@ -211,7 +280,7 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 		if err != nil {
 			return err
 		}
-		o.id.Store(id)
+		o.bind.set(s, id)
 		c.reg.mu.Lock()
 		c.reg.objects[o] = struct{}{}
 		c.reg.mu.Unlock()
@@ -247,7 +316,7 @@ func (o *Object) Remove(ctx context.Context) error {
 	}
 	c := o.c
 	err := c.removal(func() { delete(c.reg.objects, o) },
-		func(s *session) error { return c.removeObject(ctx, s, o.id.Load()) })
+		func(s *session) error { return c.removeBound(ctx, s, &o.bind) })
 	return opError("remove object", o.path, "", err)
 }
 
@@ -261,8 +330,11 @@ func (o *Object) Notify(ctx context.Context, method string, data any) error {
 	if err != nil {
 		return opError("notify", o.path, method, err)
 	}
-	id := o.id.Load()
-	err = o.c.do(ctx, exchange{typ: msgNotify, peer: id, build: func(m *msgBuilder) error {
+	s, id, err := o.c.pinned(ctx, &o.bind)
+	if err != nil {
+		return opError("notify", o.path, method, err)
+	}
+	err = o.c.do(ctx, exchange{typ: msgNotify, peer: id, sess: s, build: func(m *msgBuilder) error {
 		m.u32(attrObjID, id)
 		m.str(attrMethod, method)
 		if err := m.nested(attrData, func(b []byte) ([]byte, error) { return append(b, payload...), nil }); err != nil {
@@ -296,7 +368,10 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 	if err != nil {
 		return nil, opError("notify", o.path, method, err)
 	}
-	id := o.id.Load()
+	s, id, err := o.c.pinned(ctx, &o.bind)
+	if err != nil {
+		return nil, opError("notify", o.path, method, err)
+	}
 	var (
 		results []NotifyResult
 		index   map[uint32]int
@@ -305,6 +380,7 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 	err = o.c.do(ctx, exchange{
 		typ:   msgNotify,
 		peer:  id,
+		sess:  s,
 		match: func(uint32) bool { return true },
 		build: func(m *msgBuilder) error {
 			m.u32(attrObjID, id)

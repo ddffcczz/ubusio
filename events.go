@@ -24,7 +24,7 @@ type Listener struct {
 	queue    *orderedQueue
 	internal bool // handled on the reader goroutine (library use)
 
-	id      atomic.Uint32
+	bind    bound
 	dropped atomic.Uint64
 	closed  atomic.Bool
 }
@@ -81,7 +81,7 @@ func (l *Listener) register(ctx context.Context, s *session) error {
 	if err != nil {
 		return err
 	}
-	l.id.Store(id)
+	l.bind.set(s, id)
 	for _, p := range l.patterns {
 		err := c.invokeSystem(ctx, s, "register", blobmsg.Table{
 			{Name: "object", Value: int32(id)},
@@ -113,7 +113,7 @@ func (l *Listener) Close() error {
 	}
 	c := l.c
 	err := c.removal(func() { delete(c.reg.listeners, l) },
-		func(s *session) error { return c.removeObject(context.Background(), s, l.id.Load()) })
+		func(s *session) error { return c.removeBound(context.Background(), s, &l.bind) })
 	return opError("listen close", "", "", err)
 }
 

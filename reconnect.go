@@ -308,17 +308,17 @@ func (c *Conn) restore(ctx context.Context, s *session) error {
 		o.setActive(false)
 		id, err := c.addObject(ctx, s, o.path, o.sig, true, o)
 		if err != nil {
-			o.id.Store(0)
+			o.bind.clear()
 			errs = append(errs, opError("restore object", o.path, "", err))
 			continue
 		}
-		o.id.Store(id)
+		o.bind.set(s, id)
 	}
 	// Listeners first: the object watcher must be in place before path
 	// subscriptions are looked up.
 	for _, l := range listeners {
 		if err := l.register(ctx, s); err != nil {
-			l.id.Store(0)
+			l.bind.clear()
 			errs = append(errs, opError("restore listener", "", "", err))
 		}
 	}
