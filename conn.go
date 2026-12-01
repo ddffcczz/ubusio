@@ -35,6 +35,13 @@ type Conn struct {
 	reg    registry
 	worker *workerPool
 	recon  reconnector
+
+	handlerCtx    context.Context
+	handlerCancel context.CancelFunc
+	statusSem     chan struct{}
+
+	watcherMu sync.Mutex
+	watcher   *Listener
 }
 
 // Dial connects to ubusd and waits for its greeting. The context bounds
@@ -69,6 +76,8 @@ func newConn(opts []Option) *Conn {
 	}
 	c.reg.init()
 	c.worker = newWorkerPool(o.handlerWorkers, o.handlerQueue)
+	c.handlerCtx, c.handlerCancel = context.WithCancel(context.Background())
+	c.statusSem = make(chan struct{}, 32)
 	return c
 }
 
@@ -105,6 +114,7 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) shutdown() {
+	c.handlerCancel()
 	c.worker.stop()
 }
 
@@ -194,11 +204,31 @@ type peerMatch func(peer uint32) bool
 
 func peerIs(id uint32) peerMatch { return func(p uint32) bool { return p == id } }
 
-// roundTrip sends a request built by build and feeds every reply to
-// handle until handle reports completion. build receives the sequence
-// number to use.
+// exchange describes one outgoing message and how its replies are
+// handled.
+type exchange struct {
+	typ   uint8
+	peer  uint32
+	match peerMatch
+	build func(m *msgBuilder) error
+	// onReader, if set, sees every matching reply on the reader
+	// goroutine before it is queued. It must not block.
+	onReader func(*session, *message)
+	// handle processes replies in the caller's goroutine until it
+	// reports completion. A nil handle means no reply is expected.
+	handle func(*session, *message) (bool, error)
+	// sess pins the exchange to a session (used while restoring state
+	// after a reconnect); nil means the current session.
+	sess *session
+}
+
+// roundTrip runs a standard exchange on the current session.
 func (c *Conn) roundTrip(ctx context.Context, typ uint8, peer uint32, match peerMatch,
 	build func(m *msgBuilder) error, handle func(*session, *message) (bool, error)) error {
+	return c.do(ctx, exchange{typ: typ, peer: peer, match: match, build: build, handle: handle})
+}
+
+func (c *Conn) do(ctx context.Context, x exchange) error {
 	ctx, cancel := c.withTimeout(ctx)
 	defer cancel()
 	if err := c.acquire(ctx); err != nil {
@@ -206,18 +236,28 @@ func (c *Conn) roundTrip(ctx context.Context, typ uint8, peer uint32, match peer
 	}
 	defer c.release()
 
-	s, err := c.session(ctx)
-	if err != nil {
-		return err
+	s := x.sess
+	if s == nil {
+		var err error
+		if s, err = c.session(ctx); err != nil {
+			return err
+		}
 	}
-	req, err := s.newRequest(match)
-	if err != nil {
-		return err
+	var seq uint16
+	var req *request
+	if x.handle != nil {
+		var err error
+		if req, err = s.newRequest(x.match, x.onReader); err != nil {
+			return err
+		}
+		defer s.removeRequest(req)
+		seq = req.seq
+	} else {
+		seq = s.allocSeq()
 	}
-	defer s.removeRequest(req)
 
-	m := newMsg(typ, req.seq, peer)
-	if err := build(m); err != nil {
+	m := newMsg(x.typ, seq, x.peer)
+	if err := x.build(m); err != nil {
 		return err
 	}
 	frame, err := m.finish(c.opts.maxMessageSize)
@@ -227,16 +267,29 @@ func (c *Conn) roundTrip(ctx context.Context, typ uint8, peer uint32, match peer
 	if err := s.write(ctx, frame); err != nil {
 		return err
 	}
+	if req == nil {
+		return nil
+	}
 	for {
 		msg, err := req.next(ctx, c.closeCh)
 		if err != nil {
 			return err
 		}
-		done, err := handle(s, msg)
+		done, err := x.handle(s, msg)
 		if done || err != nil {
 			return err
 		}
 	}
+}
+
+// sendFrame writes a reply-less frame on a session (replies to incoming
+// requests).
+func (s *session) sendFrame(ctx context.Context, m *msgBuilder) error {
+	frame, err := m.finish(s.c.opts.maxMessageSize)
+	if err != nil {
+		return err
+	}
+	return s.write(ctx, frame)
 }
 
 // replyStatus extracts the status of a STATUS message.
@@ -327,7 +380,7 @@ func (s *session) close(err error) {
 	}
 }
 
-func (s *session) newRequest(match peerMatch) (*request, error) {
+func (s *session) newRequest(match peerMatch, onReader func(*session, *message)) (*request, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dead {
@@ -336,12 +389,26 @@ func (s *session) newRequest(match peerMatch) (*request, error) {
 	for i := 0; i <= 0xffff; i++ {
 		s.nextSeq++
 		if _, busy := s.reqs[s.nextSeq]; !busy {
-			r := &request{seq: s.nextSeq, match: match, signal: make(chan struct{}, 1)}
+			r := &request{seq: s.nextSeq, match: match, onReader: onReader, signal: make(chan struct{}, 1)}
 			s.reqs[r.seq] = r
 			return r, nil
 		}
 	}
 	return nil, errors.New("ubusio: no free sequence number")
+}
+
+// allocSeq returns a sequence number for a message that expects no
+// reply, avoiding numbers of pending requests.
+func (s *session) allocSeq() uint16 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := 0; i <= 0xffff; i++ {
+		s.nextSeq++
+		if _, busy := s.reqs[s.nextSeq]; !busy {
+			break
+		}
+	}
+	return s.nextSeq
 }
 
 func (s *session) removeRequest(r *request) {
@@ -427,14 +494,18 @@ func (s *session) deliver(m *message, perr error) {
 		r.fail(perr)
 		return
 	}
+	if r.onReader != nil {
+		r.onReader(s, m)
+	}
 	r.push(m)
 }
 
 // request collects the replies to one outgoing message.
 type request struct {
-	seq    uint16
-	match  peerMatch
-	signal chan struct{}
+	seq      uint16
+	match    peerMatch
+	onReader func(*session, *message)
+	signal   chan struct{}
 
 	mu    sync.Mutex
 	queue []*message

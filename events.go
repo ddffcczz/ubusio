@@ -1,0 +1,178 @@
+package ubusio
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/ddffcczz/ubusio/blobmsg"
+)
+
+// Event is a ubus event.
+type Event struct {
+	Type string
+	Data blobmsg.Table
+}
+
+// Listener receives events matching its patterns. Events are delivered
+// to its handler one at a time, in arrival order.
+type Listener struct {
+	c        *Conn
+	patterns []string
+	handler  func(Event)
+	queue    *orderedQueue
+	internal bool // handled on the reader goroutine (library use)
+
+	id      atomic.Uint32
+	dropped atomic.Uint64
+	closed  atomic.Bool
+	mu      sync.Mutex // serialises Close with restoration
+}
+
+// Listen registers handler for events whose type matches one of the
+// patterns. A pattern is an exact event type or a prefix followed by
+// '*'; "*" matches every event. ubusd does not deliver events to the
+// connection that sent them.
+//
+// When the handler falls behind by more than the handler queue size
+// (see WithHandlerWorkers), further events are dropped and counted
+// (see Dropped).
+func (c *Conn) Listen(ctx context.Context, handler func(Event), patterns ...string) (*Listener, error) {
+	if handler == nil || len(patterns) == 0 {
+		return nil, opError("listen", "", "", errors.New("handler and at least one pattern required"))
+	}
+	for _, p := range patterns {
+		// ubusd before 2025 mishandles empty patterns: never send one.
+		if !validName(p) {
+			return nil, opError("listen", p, "", ErrInvalidName)
+		}
+	}
+	l := &Listener{c: c, patterns: append([]string(nil), patterns...), handler: handler}
+	l.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
+	if err := c.startListener(ctx, l); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+func (c *Conn) startListener(ctx context.Context, l *Listener) error {
+	c.reg.mu.Lock()
+	c.reg.listeners[l] = struct{}{}
+	c.reg.mu.Unlock()
+	if err := l.register(ctx, nil); err != nil {
+		c.reg.mu.Lock()
+		delete(c.reg.listeners, l)
+		c.reg.mu.Unlock()
+		return opError("listen", strings.Join(l.patterns, ","), "", err)
+	}
+	return nil
+}
+
+// register creates the listener object and registers its patterns on
+// session s (nil: current session).
+func (l *Listener) register(ctx context.Context, s *session) error {
+	c := l.c
+	id, err := c.addObject(ctx, s, "", nil, false, l)
+	if err != nil {
+		return err
+	}
+	l.id.Store(id)
+	for _, p := range l.patterns {
+		err := c.invokeSystem(ctx, s, "register", blobmsg.Table{
+			{Name: "object", Value: int32(id)},
+			{Name: "pattern", Value: p},
+		})
+		if err != nil {
+			c.removeObject(ctx, id)
+			return err
+		}
+	}
+	return nil
+}
+
+// Dropped returns the number of events dropped because the handler
+// could not keep up.
+func (l *Listener) Dropped() uint64 { return l.dropped.Load() }
+
+// Close stops event delivery. Events already queued are still delivered.
+func (l *Listener) Close() error {
+	if l.closed.Swap(true) {
+		return nil
+	}
+	c := l.c
+	c.reg.mu.Lock()
+	delete(c.reg.listeners, l)
+	c.reg.mu.Unlock()
+	err := c.removeObject(context.Background(), l.id.Load())
+	if errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) {
+		err = nil
+	}
+	return opError("listen close", "", "", err)
+}
+
+func (l *Listener) deliver(s *session, m *message) {
+	if l.closed.Load() {
+		return
+	}
+	typ := m.attrs.method
+	data := m.attrs.data
+	run := func() {
+		t, err := l.c.decoder.DecodeTable(data)
+		if err != nil || l.closed.Load() {
+			return
+		}
+		l.handler(Event{Type: typ, Data: t})
+	}
+	if l.internal {
+		run()
+		return
+	}
+	if !l.queue.submit(run) {
+		l.dropped.Add(1)
+	}
+}
+
+// Send emits an event. data is encoded like call arguments; nil sends an
+// empty table. Event types starting with "ubus." are reserved by ubusd.
+func (c *Conn) Send(ctx context.Context, typ string, data any) error {
+	if !validName(typ) {
+		return opError("send", typ, "", ErrInvalidName)
+	}
+	// Validate that data is table-like before embedding it.
+	if _, err := blobmsg.Marshal(data); err != nil {
+		return opError("send", typ, "", err)
+	}
+	if data == nil {
+		data = blobmsg.Table{}
+	}
+	err := c.invokeSystem(ctx, nil, "send", blobmsg.Table{
+		{Name: "id", Value: typ},
+		{Name: "data", Value: data},
+	})
+	return opError("send", typ, "", err)
+}
+
+// invokeSystem calls a method of ubusd's built-in event object. The
+// data attribute is always present: ubusd releases before mid-2021
+// crash on event requests without it.
+func (c *Conn) invokeSystem(ctx context.Context, s *session, method string, args blobmsg.Table) error {
+	return c.do(ctx, exchange{
+		typ:   msgInvoke,
+		peer:  systemObjectEvent,
+		match: peerIs(systemObjectEvent),
+		sess:  s,
+		build: func(m *msgBuilder) error {
+			m.u32(attrObjID, systemObjectEvent)
+			m.str(attrMethod, method)
+			return m.nested(attrData, func(b []byte) ([]byte, error) { return blobmsg.AppendTable(b, args) })
+		},
+		handle: func(_ *session, m *message) (bool, error) {
+			if m.typ != msgStatus {
+				return false, nil
+			}
+			return true, replyStatus(m)
+		},
+	})
+}

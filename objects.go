@@ -1,0 +1,545 @@
+package ubusio
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/ddffcczz/ubusio/blobmsg"
+)
+
+// Handler handles an incoming method call or subscription notification.
+// It may send any number of data replies with req.Reply. Its return
+// value becomes the reply status: nil is success, a Status is sent as is
+// and any other error is reported as StatusUnknownError. To answer
+// later, call req.Defer and finish with req.Complete.
+//
+// Handlers run on the connection's worker pool; ctx is cancelled when
+// the connection is closed.
+type Handler func(ctx context.Context, req *Request) error
+
+// Method describes an exported method. Args is published as the method
+// signature (as shown by "ubus -v list"); ubus does not enforce it.
+type Method struct {
+	Name    string
+	Args    []ArgSignature
+	Handler Handler
+}
+
+// Request is an incoming method call or notification.
+type Request struct {
+	// Method is the method name (for notifications: the notification
+	// type chosen by the notifying object).
+	Method string
+	// Args is the call data.
+	Args blobmsg.Table
+	// User and Group identify the caller when ubusd provides them.
+	User, Group string
+	// CallerID is the ubus client id of the caller.
+	CallerID uint32
+	// NoReply is set for notifications sent without waiting for
+	// replies; Reply and Complete are no-ops then.
+	NoReply bool
+
+	sess  *session
+	seq   uint16
+	objID uint32
+
+	mu       sync.Mutex
+	deferred bool
+	done     bool
+}
+
+// ErrAlreadyCompleted is returned by Reply and Complete after the
+// request's final status was sent.
+var ErrAlreadyCompleted = errors.New("ubusio: request already completed")
+
+// Reply sends a data reply. It can be called several times before the
+// request completes.
+func (r *Request) Reply(data any) error {
+	if r.NoReply {
+		return nil
+	}
+	r.mu.Lock()
+	done := r.done
+	r.mu.Unlock()
+	if done {
+		return ErrAlreadyCompleted
+	}
+	m := newMsg(msgData, r.seq, r.CallerID)
+	m.u32(attrObjID, r.objID)
+	if err := m.nested(attrData, func(b []byte) ([]byte, error) { return blobmsg.AppendTable(b, data) }); err != nil {
+		return err
+	}
+	return r.send(m)
+}
+
+// Defer marks the request as answered later: the handler's return value
+// is ignored and the request stays open until Complete.
+func (r *Request) Defer() {
+	r.mu.Lock()
+	r.deferred = true
+	r.mu.Unlock()
+}
+
+// Complete sends the final status of the request (see Handler for the
+// mapping of err).
+func (r *Request) Complete(err error) error {
+	r.mu.Lock()
+	if r.done {
+		r.mu.Unlock()
+		return ErrAlreadyCompleted
+	}
+	r.done = true
+	r.mu.Unlock()
+	if r.NoReply {
+		return nil
+	}
+	return r.sendStatus(statusOf(err))
+}
+
+func (r *Request) sendStatus(st Status) error {
+	m := newMsg(msgStatus, r.seq, r.CallerID)
+	m.u32(attrObjID, r.objID)
+	m.u32(attrStatus, uint32(st))
+	return r.send(m)
+}
+
+func (r *Request) send(m *msgBuilder) error {
+	c := r.sess.c
+	ctx, cancel := c.withTimeout(context.Background())
+	defer cancel()
+	if err := r.sess.sendFrame(ctx, m); err != nil {
+		if errors.Is(err, ErrMessageTooLarge) {
+			return err
+		}
+		return fmt.Errorf("ubusio: reply: %w", err)
+	}
+	return nil
+}
+
+func statusOf(err error) Status {
+	if err == nil {
+		return StatusOK
+	}
+	var st Status
+	if errors.As(err, &st) {
+		return st
+	}
+	return StatusUnknownError
+}
+
+// Object is an object published on the bus.
+type Object struct {
+	c       *Conn
+	path    string
+	methods map[string]*Method
+	sig     []byte
+	onSubs  func(active bool)
+	queue   *orderedQueue
+
+	id      atomic.Uint32
+	active  atomic.Bool
+	removed atomic.Bool
+}
+
+// ObjectOption configures an Object.
+type ObjectOption func(*Object)
+
+// OnSubscribers sets a callback invoked whenever the object gains its
+// first subscriber (true) or loses its last one (false). Calls are
+// delivered in order.
+func OnSubscribers(fn func(active bool)) ObjectOption {
+	return func(o *Object) { o.onSubs = fn }
+}
+
+// ID returns the object id assigned by ubusd. It changes after a
+// reconnect.
+func (o *Object) ID() uint32 { return o.id.Load() }
+
+// Path returns the object path.
+func (o *Object) Path() string { return o.path }
+
+// HasSubscribers reports whether the object currently has subscribers.
+func (o *Object) HasSubscribers() bool { return o.active.Load() }
+
+// AddObject publishes an object at path with the given methods.
+func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opts ...ObjectOption) (*Object, error) {
+	if !validName(path) || strings.HasSuffix(path, "*") {
+		return nil, opError("add object", path, "", ErrInvalidName)
+	}
+	o := &Object{c: c, path: path, methods: make(map[string]*Method, len(methods))}
+	sig := make(blobmsg.Table, 0, len(methods))
+	for i := range methods {
+		m := &methods[i]
+		if !validName(m.Name) || m.Handler == nil {
+			return nil, opError("add object", path, m.Name, errors.New("invalid method"))
+		}
+		if _, dup := o.methods[m.Name]; dup {
+			return nil, opError("add object", path, m.Name, errors.New("duplicate method"))
+		}
+		mm := *m
+		o.methods[m.Name] = &mm
+		args := make(blobmsg.Table, 0, len(m.Args))
+		for _, a := range m.Args {
+			if !validName(a.Name) {
+				return nil, opError("add object", path, m.Name, errors.New("invalid argument name"))
+			}
+			args = append(args, blobmsg.Field{Name: a.Name, Value: int32(a.Type)})
+		}
+		sig = append(sig, blobmsg.Field{Name: m.Name, Value: args})
+	}
+	var err error
+	if o.sig, err = blobmsg.Marshal(sig); err != nil {
+		return nil, opError("add object", path, "", err)
+	}
+	for _, f := range opts {
+		f(o)
+	}
+	o.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
+
+	c.reg.mu.Lock()
+	c.reg.objects[o] = struct{}{}
+	c.reg.mu.Unlock()
+	id, err := c.addObject(ctx, nil, path, o.sig, true, o)
+	if err != nil {
+		c.reg.mu.Lock()
+		delete(c.reg.objects, o)
+		c.reg.mu.Unlock()
+		return nil, opError("add object", path, "", err)
+	}
+	o.id.Store(id)
+	return o, nil
+}
+
+// Remove withdraws the object from the bus.
+func (o *Object) Remove(ctx context.Context) error {
+	if o.removed.Swap(true) {
+		return nil
+	}
+	c := o.c
+	c.reg.mu.Lock()
+	delete(c.reg.objects, o)
+	c.reg.mu.Unlock()
+	err := c.removeObject(ctx, o.id.Load())
+	if errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) {
+		err = nil // the object is gone with the connection
+	}
+	return opError("remove object", o.path, "", err)
+}
+
+// Notify sends a notification to all subscribers without waiting for
+// replies.
+func (o *Object) Notify(ctx context.Context, method string, data any) error {
+	if !validName(method) {
+		return opError("notify", o.path, method, ErrInvalidName)
+	}
+	payload, err := blobmsg.Marshal(data)
+	if err != nil {
+		return opError("notify", o.path, method, err)
+	}
+	id := o.id.Load()
+	err = o.c.do(ctx, exchange{typ: msgNotify, peer: id, build: func(m *msgBuilder) error {
+		m.u32(attrObjID, id)
+		m.str(attrMethod, method)
+		if err := m.nested(attrData, func(b []byte) ([]byte, error) { return append(b, payload...), nil }); err != nil {
+			return err
+		}
+		m.u8(attrNoReply, 1)
+		return nil
+	}})
+	return opError("notify", o.path, method, err)
+}
+
+// NotifyResult is the answer of one subscriber to NotifyWait.
+type NotifyResult struct {
+	Subscriber uint32
+	Status     Status
+	Data       []blobmsg.Table
+	// Done is false if the subscriber did not answer before the
+	// context ended.
+	Done bool
+}
+
+// NotifyWait sends a notification and waits until every subscriber has
+// answered or ctx ends. It returns one result per subscriber present
+// when the notification was sent; on timeout the results collected so
+// far are returned together with the context error.
+func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]NotifyResult, error) {
+	if !validName(method) {
+		return nil, opError("notify", o.path, method, ErrInvalidName)
+	}
+	payload, err := blobmsg.Marshal(data)
+	if err != nil {
+		return nil, opError("notify", o.path, method, err)
+	}
+	id := o.id.Load()
+	var (
+		results []NotifyResult
+		index   map[uint32]int
+		pending int
+	)
+	err = o.c.do(ctx, exchange{
+		typ:   msgNotify,
+		peer:  id,
+		match: func(uint32) bool { return true },
+		build: func(m *msgBuilder) error {
+			m.u32(attrObjID, id)
+			m.str(attrMethod, method)
+			return m.nested(attrData, func(b []byte) ([]byte, error) { return append(b, payload...), nil })
+		},
+		handle: func(_ *session, m *message) (bool, error) {
+			if index == nil {
+				// The first reply is the daemon's, listing subscribers.
+				if m.peer != id || m.typ != msgStatus {
+					return false, nil
+				}
+				if err := replyStatus(m); err != nil {
+					return true, err
+				}
+				ids, err := u32List(m.attrs.subscribers)
+				if err != nil {
+					return true, err
+				}
+				index = make(map[uint32]int, len(ids))
+				for _, sid := range ids {
+					index[sid] = len(results)
+					results = append(results, NotifyResult{Subscriber: sid})
+				}
+				pending = len(ids)
+				return pending == 0, nil
+			}
+			i, ok := index[m.peer]
+			if !ok || results[i].Done {
+				return false, nil
+			}
+			if m.typ == msgData {
+				if m.attrs.has[attrData] {
+					t, err := o.c.decoder.DecodeTable(m.attrs.data)
+					if err != nil {
+						return true, err
+					}
+					results[i].Data = append(results[i].Data, t)
+				}
+				return false, nil
+			}
+			results[i].Status = Status(m.attrs.status)
+			results[i].Done = true
+			pending--
+			return pending == 0, nil
+		},
+	})
+	return results, opError("notify", o.path, method, err)
+}
+
+// addObject registers an object on session s (nil: current session) and
+// binds the returned id to recv before any message for it can be
+// dispatched.
+func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byte, withSig bool, recv any) (uint32, error) {
+	var id uint32
+	var got bool
+	err := c.do(ctx, exchange{
+		typ:   msgAddObject,
+		match: peerIs(0),
+		sess:  s,
+		build: func(m *msgBuilder) error {
+			if path != "" {
+				m.str(attrObjPath, path)
+			}
+			if withSig {
+				return m.nested(attrSignature, func(b []byte) ([]byte, error) { return append(b, sig...), nil })
+			}
+			return nil
+		},
+		onReader: func(s *session, m *message) {
+			if m.typ == msgData && m.attrs.has[attrObjID] {
+				c.reg.bind(s, m.attrs.objID, recv)
+			}
+		},
+		handle: func(_ *session, m *message) (bool, error) {
+			if m.typ == msgData {
+				if m.attrs.has[attrObjID] {
+					id, got = m.attrs.objID, true
+				}
+				return false, nil
+			}
+			return true, replyStatus(m)
+		},
+	})
+	if err == nil && !got {
+		err = fmt.Errorf("%w: no object id in reply", ErrProtocol)
+	}
+	if err != nil && got {
+		c.reg.unbind(id)
+	}
+	return id, err
+}
+
+func (c *Conn) removeObject(ctx context.Context, id uint32) error {
+	err := c.roundTrip(ctx, msgRemoveObject, 0, peerIs(0), func(m *msgBuilder) error {
+		m.u32(attrObjID, id)
+		return nil
+	}, func(_ *session, m *message) (bool, error) {
+		if m.typ == msgData {
+			return false, nil
+		}
+		return true, replyStatus(m)
+	})
+	c.reg.unbind(id)
+	return err
+}
+
+// registry tracks everything that must survive a reconnect and maps
+// object ids of the current session to their receivers.
+type registry struct {
+	mu          sync.Mutex
+	sess        *session
+	byID        map[uint32]any
+	objects     map[*Object]struct{}
+	listeners   map[*Listener]struct{}
+	subscribers map[*Subscriber]struct{}
+}
+
+func (r *registry) init() {
+	r.byID = make(map[uint32]any)
+	r.objects = make(map[*Object]struct{})
+	r.listeners = make(map[*Listener]struct{})
+	r.subscribers = make(map[*Subscriber]struct{})
+}
+
+func (r *registry) bind(s *session, id uint32, recv any) {
+	r.mu.Lock()
+	if r.sess != s {
+		r.sess = s
+		r.byID = make(map[uint32]any)
+	}
+	r.byID[id] = recv
+	r.mu.Unlock()
+}
+
+func (r *registry) unbind(id uint32) {
+	r.mu.Lock()
+	delete(r.byID, id)
+	r.mu.Unlock()
+}
+
+func (r *registry) lookup(s *session, id uint32) any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sess != s {
+		return nil
+	}
+	return r.byID[id]
+}
+
+// incoming dispatches requests sent to this client. It runs on the
+// reader goroutine and must not block.
+func (c *Conn) incoming(s *session, m *message) {
+	a := &m.attrs
+	switch m.typ {
+	case msgInvoke:
+		switch recv := c.reg.lookup(s, a.objID).(type) {
+		case *Object:
+			c.invokeObject(s, recv, m)
+		case *Listener:
+			recv.deliver(s, m)
+		case *Subscriber:
+			recv.deliver(s, m)
+		default:
+			if m.peer != 0 && !a.noReply {
+				c.replyAsync(s, m, StatusNotFound)
+			}
+		}
+	case msgNotify:
+		if o, ok := c.reg.lookup(s, a.objID).(*Object); ok && a.has[attrActive] {
+			o.setActive(a.active)
+		}
+	case msgUnsubscribe:
+		if sub, ok := c.reg.lookup(s, a.objID).(*Subscriber); ok && a.has[attrTarget] {
+			sub.targetRemoved(a.target)
+		}
+	}
+}
+
+func (o *Object) setActive(active bool) {
+	if o.active.Swap(active) == active || o.onSubs == nil {
+		return
+	}
+	fn := o.onSubs
+	o.queue.submit(func() { fn(active) })
+}
+
+func newIncoming(s *session, m *message) *Request {
+	return &Request{
+		Method:   m.attrs.method,
+		User:     m.attrs.user,
+		Group:    m.attrs.group,
+		CallerID: m.peer,
+		NoReply:  m.attrs.noReply,
+		sess:     s,
+		seq:      m.seq,
+		objID:    m.attrs.objID,
+	}
+}
+
+func (c *Conn) invokeObject(s *session, o *Object, m *message) {
+	method := o.methods[m.attrs.method]
+	if method == nil {
+		c.replyAsync(s, m, StatusMethodNotFound)
+		return
+	}
+	req := newIncoming(s, m)
+	data := m.attrs.data
+	if !c.worker.trySubmit(func() { c.runHandler(method.Handler, req, data) }) {
+		c.replyAsync(s, m, c.opts.overloadStatus)
+	}
+}
+
+// runHandler decodes the request data and runs h, then completes the
+// request unless it was deferred.
+func (c *Conn) runHandler(h Handler, req *Request, data []byte) {
+	args, err := c.decoder.DecodeTable(data)
+	if err != nil {
+		req.Complete(StatusInvalidArgument)
+		return
+	}
+	req.Args = args
+	err = c.callHandler(h, req)
+	req.mu.Lock()
+	deferred := req.deferred
+	req.mu.Unlock()
+	if !deferred {
+		req.Complete(err)
+	}
+}
+
+func (c *Conn) callHandler(h Handler, req *Request) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("ubusio: handler panic: %v", p)
+		}
+	}()
+	return h(c.handlerCtx, req)
+}
+
+// replyAsync sends a status reply without blocking the reader. When too
+// many such replies are already in flight the reply is dropped and the
+// caller runs into its timeout.
+func (c *Conn) replyAsync(s *session, m *message, st Status) {
+	if m.attrs.noReply || m.peer == 0 {
+		return
+	}
+	select {
+	case c.statusSem <- struct{}{}:
+	default:
+		return
+	}
+	req := newIncoming(s, m)
+	go func() {
+		defer func() { <-c.statusSem }()
+		req.sendStatus(st)
+	}()
+}
