@@ -44,7 +44,10 @@ type Conn struct {
 	watcherMu sync.Mutex
 	watcher   *Listener
 
+	budget budget
+
 	stats struct {
+		budgetExceeded       atomic.Uint64
 		droppedEvents        atomic.Uint64
 		droppedNotifications atomic.Uint64
 		overloadedCalls      atomic.Uint64
@@ -86,6 +89,11 @@ func newConn(opts []Option) *Conn {
 	c.worker = newWorkerPool(o.handlerWorkers, o.handlerQueue)
 	c.handlerCtx, c.handlerCancel = context.WithCancel(context.Background())
 	c.statusSem = make(chan struct{}, 32)
+	limit := o.memoryBudget
+	if min := o.maxMessageSize + readSlack; limit < min {
+		limit = min
+	}
+	c.budget.limit = int64(limit)
 	return c
 }
 
@@ -106,6 +114,48 @@ type Stats struct {
 	// OverloadedCalls counts incoming method calls answered with the
 	// overload status because the handler queue was full.
 	OverloadedCalls uint64
+	// BudgetExceeded counts messages refused because the memory budget
+	// was exhausted (see WithMemoryBudget); they are also counted in the
+	// fields above where applicable.
+	BudgetExceeded uint64
+	// BufferedBytes is the message data currently buffered.
+	BufferedBytes int64
+}
+
+// budget is a connection-wide limit on buffered message data.
+type budget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+// msgOverhead is charged to the budget for every buffered message on top
+// of its data, so that floods of tiny messages are bounded as well.
+const msgOverhead = 256
+
+func cost(dataLen int) int { return dataLen + msgOverhead }
+
+// take reserves n bytes, reporting false if that exceeds the limit.
+func (b *budget) take(n int) bool {
+	if b.used.Add(int64(n)) > b.limit {
+		b.used.Add(-int64(n))
+		return false
+	}
+	return true
+}
+
+func (b *budget) give(n int) { b.used.Add(-int64(n)) }
+
+// ErrMemoryBudget is returned when the connection's memory budget for
+// buffered data is exhausted (see WithMemoryBudget).
+var ErrMemoryBudget = errors.New("ubusio: connection memory budget exhausted")
+
+// reserve takes n bytes from the budget, counting refusals.
+func (c *Conn) reserve(n int) bool {
+	if c.budget.take(n) {
+		return true
+	}
+	c.stats.budgetExceeded.Add(1)
+	return false
 }
 
 // Stats returns the connection's drop counters.
@@ -114,6 +164,8 @@ func (c *Conn) Stats() Stats {
 		DroppedEvents:        c.stats.droppedEvents.Load(),
 		DroppedNotifications: c.stats.droppedNotifications.Load(),
 		OverloadedCalls:      c.stats.overloadedCalls.Load(),
+		BudgetExceeded:       c.stats.budgetExceeded.Load(),
+		BufferedBytes:        c.budget.used.Load(),
 	}
 }
 
@@ -438,7 +490,7 @@ func (s *session) newRequest(match peerMatch, onReader func(*session, *message))
 	for i := 0; i <= 0xffff; i++ {
 		s.nextSeq++
 		if !s.busy(s.nextSeq) {
-			r := &request{seq: s.nextSeq, match: match, onReader: onReader, signal: make(chan struct{}, 1)}
+			r := &request{seq: s.nextSeq, match: match, onReader: onReader, signal: make(chan struct{}, 1), c: s.c}
 			s.reqs[r.seq] = r
 			return r, nil
 		}
@@ -476,6 +528,7 @@ func (s *session) busy(seq uint16) bool {
 }
 
 func (s *session) removeRequest(r *request, clean bool) {
+	r.release()
 	s.mu.Lock()
 	if s.reqs[r.seq] == r {
 		delete(s.reqs, r.seq)
@@ -592,29 +645,34 @@ type request struct {
 	queue []*message
 	bytes int
 	err   error
+	c     *Conn
 }
 
-// Limits on replies queued for one request that its caller has not
-// consumed yet. A peer streaming replies faster than they are consumed
-// fails the request instead of growing memory without bound.
-const (
-	maxQueuedReplies    = 4096
-	maxQueuedReplyBytes = 16 << 20
-)
+// release returns the budget of replies nobody will consume.
+func (r *request) release() {
+	r.mu.Lock()
+	r.c.budget.give(r.bytes)
+	r.bytes = 0
+	r.queue = nil
+	if r.err == nil {
+		r.err = ErrClosed // late pushes are dropped
+	}
+	r.mu.Unlock()
+}
 
-// ErrTooManyReplies is returned when a peer sends more replies to one
-// request than can be buffered.
-var ErrTooManyReplies = errors.New("ubusio: too many unconsumed replies")
+// ErrTooManyReplies is returned by CallMany, CallIDMany and NotifyWait
+// when the replies exceed WithReplyLimits.
+var ErrTooManyReplies = errors.New("ubusio: too many replies")
 
 func (r *request) push(m *message) {
 	r.mu.Lock()
-	if len(r.queue) >= maxQueuedReplies || r.bytes+m.size > maxQueuedReplyBytes {
-		if r.err == nil {
-			r.err = ErrTooManyReplies
-		}
-	} else if r.err == nil {
+	switch {
+	case r.err != nil:
+	case !r.c.reserve(cost(m.size)):
+		r.err = ErrMemoryBudget
+	default:
 		r.queue = append(r.queue, m)
-		r.bytes += m.size
+		r.bytes += cost(m.size)
 	}
 	r.mu.Unlock()
 	select {
@@ -655,7 +713,8 @@ func (r *request) next(ctx context.Context, closed <-chan struct{}) (*message, e
 			m := r.queue[0]
 			r.queue[0] = nil
 			r.queue = r.queue[1:]
-			r.bytes -= m.size
+			r.bytes -= cost(m.size)
+			r.c.budget.give(cost(m.size))
 			r.mu.Unlock()
 			return m, nil
 		}

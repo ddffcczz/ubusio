@@ -142,9 +142,9 @@ func (p *rawPeer) send(typ uint8, seq uint16, peer uint32, body rawAttrs) {
 	binary.BigEndian.PutUint16(f[2:], seq)
 	binary.BigEndian.PutUint32(f[4:], peer)
 	blob.PutHeader(f[8:], 0, false, 4+len(body))
-	if _, err := p.nc.Write(append(f, body...)); err != nil {
-		p.t.Fatal(err)
-	}
+	// Write errors are ignored: peers often keep streaming after the
+	// test has its answer and closed the connection.
+	p.nc.Write(append(f, body...))
 }
 
 // addObject registers path with one method "m" taking an int32 "n" and

@@ -15,6 +15,14 @@ const (
 	DefaultMaxInflight    = 64
 	DefaultRequestTimeout = 30 * time.Second
 	DefaultWriteTimeout   = 10 * time.Second
+	// DefaultMemoryBudget bounds the received data a connection buffers
+	// at any time: unconsumed replies, queued events, notifications and
+	// method calls. Sized for routers.
+	DefaultMemoryBudget = 4 << 20
+	// DefaultMaxReplies and DefaultMaxReplyBytes bound the replies that
+	// CallMany and NotifyWait accumulate.
+	DefaultMaxReplies     = 1024
+	DefaultMaxReplyBytes  = 4 << 20
 	DefaultHandlerWorkers = 4
 	DefaultHandlerQueue   = 64
 )
@@ -26,6 +34,9 @@ type options struct {
 	maxInflight    int
 	requestTimeout time.Duration
 	writeTimeout   time.Duration
+	memoryBudget   int
+	maxReplies     int
+	maxReplyBytes  int
 	lookupCache    bool
 	handlerWorkers int
 	handlerQueue   int
@@ -44,6 +55,9 @@ func defaultOptions() options {
 		maxInflight:    DefaultMaxInflight,
 		requestTimeout: DefaultRequestTimeout,
 		writeTimeout:   DefaultWriteTimeout,
+		memoryBudget:   DefaultMemoryBudget,
+		maxReplies:     DefaultMaxReplies,
+		maxReplyBytes:  DefaultMaxReplyBytes,
 		lookupCache:    true,
 		handlerWorkers: DefaultHandlerWorkers,
 		handlerQueue:   DefaultHandlerQueue,
@@ -95,6 +109,36 @@ func WithRequestTimeout(d time.Duration) Option {
 // Zero disables the bound (contexts still apply).
 func WithWriteTimeout(d time.Duration) Option {
 	return func(o *options) { o.writeTimeout = d }
+}
+
+// WithMemoryBudget sets the connection-wide budget, in bytes of message
+// data, for everything received but not yet consumed: replies waiting
+// for their caller, queued events, notifications and method calls. When
+// it is exhausted, requests fail with ErrMemoryBudget, events and
+// notifications are dropped (and counted) and method calls are answered
+// with the overload status. It is raised to at least one maximum-size
+// message.
+func WithMemoryBudget(bytes int) Option {
+	return func(o *options) {
+		if bytes > 0 {
+			o.memoryBudget = bytes
+		}
+	}
+}
+
+// WithReplyLimits bounds the number and total size (in bytes of message
+// data) of the replies accumulated by CallMany, CallIDMany and
+// NotifyWait; beyond them these fail with ErrTooManyReplies. CallEach is
+// not limited by them since it does not accumulate.
+func WithReplyLimits(maxReplies, maxBytes int) Option {
+	return func(o *options) {
+		if maxReplies > 0 {
+			o.maxReplies = maxReplies
+		}
+		if maxBytes > 0 {
+			o.maxReplyBytes = maxBytes
+		}
+	}
 }
 
 // WithLookupCache enables or disables caching of path to object id

@@ -357,8 +357,10 @@ type NotifyResult struct {
 }
 
 // NotifyWait sends a notification and waits until every subscriber has
-// answered or ctx ends. It returns one result per subscriber present
-// when the notification was sent; on timeout the results collected so
+// answered or ctx ends. The number of subscribers and the data replies
+// collected are bounded by WithReplyLimits (ErrTooManyReplies). It
+// returns one result per subscriber present when the notification was
+// sent; on timeout the results collected so
 // far are returned together with the context error.
 func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]NotifyResult, error) {
 	if !validName(method) {
@@ -376,6 +378,7 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 		results []NotifyResult
 		index   map[uint32]int
 		pending int
+		k       = o.c.newCollector()
 	)
 	err = o.c.do(ctx, exchange{
 		typ:   msgNotify,
@@ -400,6 +403,9 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 				if err != nil {
 					return true, err
 				}
+				if len(ids) > o.c.opts.maxReplies {
+					return true, ErrTooManyReplies
+				}
 				index = make(map[uint32]int, len(ids))
 				for _, sid := range ids {
 					index[sid] = len(results)
@@ -416,6 +422,9 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 				if m.attrs.has[attrData] {
 					t, err := o.c.decoder.DecodeTable(m.attrs.data)
 					if err != nil {
+						return true, err
+					}
+					if err := k.add(t, m.size); err != nil {
 						return true, err
 					}
 					results[i].Data = append(results[i].Data, t)
@@ -601,7 +610,14 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 	}
 	req := newIncoming(s, m)
 	data := m.attrs.data
-	if !c.worker.trySubmit(func() { c.runHandler(method.Handler, req, data) }) {
+	size := cost(len(data))
+	if !c.reserve(size) {
+		c.stats.overloadedCalls.Add(1)
+		c.replyAsync(s, m, c.opts.overloadStatus)
+		return
+	}
+	if !c.worker.trySubmit(func() { defer c.budget.give(size); c.runHandler(method.Handler, req, data) }) {
+		c.budget.give(size)
 		c.stats.overloadedCalls.Add(1)
 		c.replyAsync(s, m, c.opts.overloadStatus)
 	}

@@ -60,10 +60,12 @@ func TestTooManyReplies(t *testing.T) {
 	srv := startServer(t)
 	peer := newRawPeer(t, srv)
 	objID := peer.addObject("flood")
-	c := dialT(t, srv)
+	// Tiny replies: the per-message overhead charged to the budget bounds
+	// their number too.
+	c := dialT(t, srv, WithMemoryBudget(1))
 	go func() {
 		inv := peer.recv()
-		for i := 0; i < maxQueuedReplies+10; i++ {
+		for i := 0; i < 6000; i++ {
 			peer.replyData(inv, blobmsg.Table{{Name: "i", Value: int32(i)}})
 		}
 		peer.replyStatus(inv, StatusOK)
@@ -102,7 +104,7 @@ func TestTooManyReplies(t *testing.T) {
 		n++
 		return nil
 	})
-	if !errors.Is(err, ErrTooManyReplies) {
+	if !errors.Is(err, ErrMemoryBudget) {
 		t.Fatalf("got %v after %d replies", err, n)
 	}
 }

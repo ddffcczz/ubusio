@@ -123,7 +123,7 @@ func (l *Listener) deliver(s *session, m *message) {
 	}
 	typ := m.attrs.method
 	data := m.attrs.data
-	run := func() {
+	handle := func() {
 		t, err := l.c.decoder.DecodeTable(data)
 		if err != nil || l.closed.Load() {
 			return
@@ -131,10 +131,17 @@ func (l *Listener) deliver(s *session, m *message) {
 		l.handler(Event{Type: typ, Data: t})
 	}
 	if l.internal {
-		run()
+		handle()
 		return
 	}
-	if !l.queue.submit(run) {
+	size := cost(len(data))
+	if !l.c.reserve(size) {
+		l.dropped.Add(1)
+		l.c.stats.droppedEvents.Add(1)
+		return
+	}
+	if !l.queue.submit(func() { defer l.c.budget.give(size); handle() }) {
+		l.c.budget.give(size)
 		l.dropped.Add(1)
 		l.c.stats.droppedEvents.Add(1)
 	}

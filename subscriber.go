@@ -402,7 +402,15 @@ func (s *Subscriber) deliver(sess *session, m *message) {
 	if s.closed.Load() {
 		return
 	}
-	if !s.queue.submit(func() { s.c.runHandler(s.handler, req, data) }) {
+	size := cost(len(data))
+	if !s.c.reserve(size) {
+		s.dropped.Add(1)
+		s.c.stats.droppedNotifications.Add(1)
+		s.c.replyAsync(sess, m, s.c.opts.overloadStatus)
+		return
+	}
+	if !s.queue.submit(func() { defer s.c.budget.give(size); s.c.runHandler(s.handler, req, data) }) {
+		s.c.budget.give(size)
 		s.dropped.Add(1)
 		s.c.stats.droppedNotifications.Add(1)
 		s.c.replyAsync(sess, m, s.c.opts.overloadStatus)
