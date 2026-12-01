@@ -167,6 +167,11 @@ func (o *Object) Path() string { return o.path }
 func (o *Object) HasSubscribers() bool { return o.active.Load() }
 
 // AddObject publishes an object at path with the given methods.
+//
+// ctx bounds only the registration request, like the context of
+// net.Dialer.DialContext: it does not govern the registration once it is
+// established. The registration lasts until Close (or the connection is
+// closed); use CloseOnDone to tie it to a context.
 func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opts ...ObjectOption) (*Object, error) {
 	if !validName(path) || strings.HasSuffix(path, "*") {
 		return nil, opError("add object", path, "", ErrInvalidName)

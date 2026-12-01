@@ -37,6 +37,11 @@ type Listener struct {
 // When the handler falls behind by more than the handler queue size
 // (see WithHandlerWorkers), further events are dropped and counted
 // (see Dropped).
+//
+// ctx bounds only the registration request, like the context of
+// net.Dialer.DialContext: it does not govern the registration once it is
+// established. The registration lasts until Close (or the connection is
+// closed); use CloseOnDone to tie it to a context.
 func (c *Conn) Listen(ctx context.Context, handler func(Event), patterns ...string) (*Listener, error) {
 	if handler == nil || len(patterns) == 0 {
 		return nil, opError("listen", "", "", errors.New("handler and at least one pattern required"))

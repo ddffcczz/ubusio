@@ -106,6 +106,9 @@ More in [example_test.go](example_test.go) and the package documentation.
   sent them.
 - **Registrations** (`AddObject`, `Listen`, `NewSubscriber`/`Subscribe`)
   return handles with an idempotent `Close` and `CloseOnDone(ctx)`.
+  The `ctx` passed to these calls bounds only the registration request
+  (the convention of `net.Dialer.DialContext`), not the lifetime of the
+  registration; use `CloseOnDone` to tie a registration to a context.
   With `WithReconnect` or `WithLazyConnect`, active registrations are
   restored from their descriptors on the new connection; closed ones are
   not. Requests in flight when the connection breaks fail with

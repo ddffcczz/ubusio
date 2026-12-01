@@ -50,6 +50,11 @@ func OnTargetRemoved(fn func(target uint32, path string)) SubscriberOption {
 }
 
 // NewSubscriber creates a subscriber whose notifications are handled by h.
+//
+// ctx bounds only the registration request, like the context of
+// net.Dialer.DialContext: it does not govern the registration once it is
+// established. The registration lasts until Close (or the connection is
+// closed); use CloseOnDone to tie it to a context.
 func (c *Conn) NewSubscriber(ctx context.Context, h Handler, opts ...SubscriberOption) (*Subscriber, error) {
 	if h == nil {
 		return nil, opError("subscriber", "", "", errors.New("nil handler"))
@@ -88,7 +93,9 @@ func (s *Subscriber) ID() uint32 { return s.id.Load() }
 // handler could not keep up.
 func (s *Subscriber) Dropped() uint64 { return s.dropped.Load() }
 
-// Subscribe subscribes to the object at path, which must exist.
+// Subscribe subscribes to the object at path, which must exist. ctx
+// bounds only this request; the subscription lasts until Unsubscribe or
+// Close.
 func (s *Subscriber) Subscribe(ctx context.Context, path string) error {
 	return s.subscribePath(ctx, path, false)
 }
@@ -288,6 +295,11 @@ func (s *Subscriber) CloseOnDone(ctx context.Context) {
 // Subscribe is a shortcut that creates a Subscriber with handler h and
 // subscribes it to the object at path (which must exist). Close the
 // returned subscriber to end the subscription.
+//
+// ctx bounds only the registration request, like the context of
+// net.Dialer.DialContext: it does not govern the registration once it is
+// established. The registration lasts until Close (or the connection is
+// closed); use CloseOnDone to tie it to a context.
 func (c *Conn) Subscribe(ctx context.Context, path string, h Handler, opts ...SubscriberOption) (*Subscriber, error) {
 	s, err := c.NewSubscriber(ctx, h, opts...)
 	if err != nil {
