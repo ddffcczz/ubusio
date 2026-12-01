@@ -1,6 +1,45 @@
 # Changelog
 
-## v0.1.0 (unreleased)
+## v0.1.1 (unreleased)
+
+Fixes:
+
+- `Notify`/`NotifyWait` issued around a reconnect used the object id of
+  the previous connection (NOT_FOUND). Ids are now bound to the
+  connection they belong to; operations on a registration that is not
+  active on the current connection return `ErrNotRegistered`.
+- After `Conn.Close`, events, notifications and calls already queued
+  behind a busy handler could still run. Queued work is now discarded.
+- A cancelled context was only noticed after all buffered replies had
+  been processed. It now ends the request at once; `CallMany` returns
+  the replies collected so far with the error.
+
+Limits:
+
+- `WithMemoryBudget` (default 4 MiB): one budget for all data a
+  connection buffers (replies, events, notifications, method calls),
+  with a per-message overhead so that floods of small messages are
+  bounded too. Exceeding it fails requests with `ErrMemoryBudget`, drops
+  events/notifications and answers calls with the overload status;
+  `Stats` reports refusals and buffered bytes.
+- `WithReplyLimits` (default 1024 replies / 4 MiB) for what `CallMany`,
+  `CallIDMany` and `NotifyWait` accumulate (`ErrTooManyReplies`).
+- `Call`/`CallID` stop at the second reply without buffering the rest
+  of the stream.
+
+Reconnect:
+
+- Registrations that fail to restore are retried with backoff
+  (`WithRestoreRetry`, default 8 tries); permission errors and invalid
+  names are final. `Conn.RestoreStatus` lists registrations that are not
+  active. Calls are never retried.
+
+Compatibility bench: new scenarios (reconnect during notifications,
+partial restore, close with full queues, cancellation during a reply
+stream, memory budget), all passing against OpenWrt 21.02 and 25.12 on
+arm64, arm/v7 and amd64; unit tests also run on every architecture.
+
+## v0.1.0
 
 First release.
 

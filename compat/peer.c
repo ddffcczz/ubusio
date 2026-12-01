@@ -10,6 +10,7 @@
  *   subscribe {"path": s} subscribes the peer's subscriber to path
  *   last                  returns the last notification and event seen
  *   send {"type": s}      emits event s with {"from": "c"}
+ *   stream {"n": n, "size": m}  sends n replies {"i": k, "s": <m bytes>}
  *
  * and listens for events matching "compat.ev.*".
  *
@@ -55,6 +56,12 @@ static const struct blobmsg_policy notify_policy[] = {
 enum { PATH_VALUE, __PATH_MAX };
 static const struct blobmsg_policy path_policy[] = {
 	[PATH_VALUE] = { .name = "path", .type = BLOBMSG_TYPE_STRING },
+};
+
+enum { STREAM_N, STREAM_SIZE, __STREAM_MAX };
+static const struct blobmsg_policy stream_policy[] = {
+	[STREAM_N] = { .name = "n", .type = BLOBMSG_TYPE_INT32 },
+	[STREAM_SIZE] = { .name = "size", .type = BLOBMSG_TYPE_INT32 },
 };
 
 enum { SEND_TYPE, __SEND_MAX };
@@ -191,6 +198,38 @@ static int m_send(struct ubus_context *c, struct ubus_object *obj,
 	return ubus_send_event(c, blobmsg_get_string(tb[SEND_TYPE]), b.head);
 }
 
+static int m_stream(struct ubus_context *c, struct ubus_object *obj,
+		    struct ubus_request_data *req, const char *method,
+		    struct blob_attr *msg)
+{
+	struct blob_attr *tb[__STREAM_MAX];
+	int i, n, size = 0;
+	char *s;
+
+	blobmsg_parse(stream_policy, __STREAM_MAX, tb, blob_data(msg), blob_len(msg));
+	if (!tb[STREAM_N])
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	n = blobmsg_get_u32(tb[STREAM_N]);
+	if (tb[STREAM_SIZE])
+		size = blobmsg_get_u32(tb[STREAM_SIZE]);
+	if (n < 0 || n > 100000 || size < 0 || size > 512 * 1024)
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	s = malloc(size + 1);
+	if (!s)
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	memset(s, 'y', size);
+	s[size] = 0;
+	for (i = 0; i < n; i++) {
+		blob_buf_init(&b, 0);
+		blobmsg_add_u32(&b, "i", i);
+		blobmsg_add_string(&b, "s", s);
+		if (ubus_send_reply(c, req, b.head))
+			break;
+	}
+	free(s);
+	return 0;
+}
+
 static void copy_msg(struct blob_buf *dst, struct blob_attr *msg)
 {
 	blob_buf_init(dst, 0);
@@ -229,6 +268,7 @@ static const struct ubus_method compat_methods[] = {
 	UBUS_METHOD("subscribe", m_subscribe, path_policy),
 	UBUS_METHOD_NOARG("last", m_last),
 	UBUS_METHOD("send", m_send, send_policy),
+	UBUS_METHOD("stream", m_stream, stream_policy),
 };
 
 static struct ubus_object_type compat_type =

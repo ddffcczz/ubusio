@@ -14,7 +14,11 @@ client that sends an oversized message, events in both directions
 (`ubus send`, `ubus listen`, libubus handlers), subscriptions and
 notifications in both directions (with and without replies), ACLs for an
 unprivileged user, `kill -9` of ubusd with automatic reconnect and
-restoration, and a slow listener under an event flood.
+restoration, a slow listener under an event flood, notifications while
+ubusd is killed and restarted, a partial restore (path taken by another
+client) with retry, closing with full queues, cancellation during a
+stream of replies and the connection memory budget. The unit tests of
+every package also run on each architecture.
 
 The C side is built natively; test binaries for other architectures run
 under qemu-user, talking to the native daemon over the unix socket.

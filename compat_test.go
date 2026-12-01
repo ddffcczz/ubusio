@@ -660,3 +660,189 @@ func aclChild(t *testing.T) {
 	}
 	fmt.Println("ACL-CHILD-OK")
 }
+
+// TestCompatReconnectDuringNotify notifies continuously while ubusd is
+// killed and restarted: every NotifyWait either fails with a connection
+// error or reaches the C subscriber under the object's new id (never
+// NOT_FOUND from a stale id).
+func TestCompatReconnectDuringNotify(t *testing.T) {
+	b := newBench(t, "")
+	c := b.dial(ubusio.WithReconnect(ubusio.ExponentialBackoff(20*time.Millisecond, 200*time.Millisecond)))
+	cx := ctx(t)
+	obj, err := c.AddObject(cx, "compat.go.notify", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribe := func() {
+		eventually(t, func() bool {
+			_, err := c.Call(cx, "compat.c", "subscribe", map[string]any{"path": "compat.go.notify"})
+			return err == nil && obj.HasSubscribers()
+		})
+	}
+	subscribe()
+
+	stop := make(chan struct{})
+	errs := make(chan error, 1)
+	var delivered atomic.Int32
+	go func() {
+		defer close(errs)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			short, cancel := context.WithTimeout(cx, time.Second)
+			res, err := obj.NotifyWait(short, "tick", nil)
+			cancel()
+			switch {
+			case err == nil:
+				for _, r := range res {
+					if r.Done {
+						delivered.Add(1)
+					}
+				}
+			case errors.Is(err, ubusio.StatusNotFound):
+				errs <- err
+				return
+			}
+		}
+	}()
+	eventually(t, func() bool { return delivered.Load() > 0 })
+	b.killUbusd()
+	b.startUbusd()
+	b.startPeer()
+	subscribe()
+	before := delivered.Load()
+	eventually(t, func() bool { return delivered.Load() > before })
+	close(stop)
+	if err := <-errs; err != nil {
+		t.Fatalf("notify used a stale object id: %v", err)
+	}
+}
+
+// TestCompatPartialRestore lets another client take a path while ubusd
+// restarts: the restore fails, is reported, and succeeds on retry once
+// the path is free.
+func TestCompatPartialRestore(t *testing.T) {
+	b := newBench(t, "")
+	reconnected := make(chan error, 2)
+	c := b.dial(ubusio.WithReconnect(func(int) time.Duration { return 300 * time.Millisecond }),
+		ubusio.WithRestoreRetry(100, func(int) time.Duration { return 50 * time.Millisecond }),
+		ubusio.OnReconnect(func(_ *ubusio.Conn, err error) { reconnected <- err }))
+	cx := ctx(t)
+	obj, err := c.AddObject(cx, "compat.go.contested", []ubusio.Method{{Name: "m", Handler: func(context.Context, *ubusio.Request) error { return nil }}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.killUbusd()
+	b.startUbusd()
+	squatter, err := ubusio.Dial(cx, ubusio.WithSocketPath(b.sock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := squatter.AddObject(cx, "compat.go.contested", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-reconnected; err == nil {
+		t.Fatal("restore conflict not reported")
+	}
+	if st := c.RestoreStatus(); len(st) != 1 || st[0].Name != "compat.go.contested" {
+		t.Fatalf("status %+v", st)
+	}
+	squatter.Close()
+	eventually(t, func() bool { return len(c.RestoreStatus()) == 0 })
+	if obj.ID() == 0 {
+		t.Fatal("not restored")
+	}
+	if _, err := b.cli("call", "compat.go.contested", "m"); err != nil {
+		t.Fatalf("call restored object: %v", err)
+	}
+}
+
+// TestCompatCloseWithFullQueues closes a connection whose listener has a
+// blocked handler and a backlog: nothing from the backlog runs after
+// Close.
+func TestCompatCloseWithFullQueues(t *testing.T) {
+	b := newBench(t, "")
+	rx := b.dial(ubusio.WithHandlerWorkers(1, 256))
+	cx := ctx(t)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	if _, err := rx.Listen(cx, func(ubusio.Event) {
+		if calls.Add(1) == 1 {
+			<-release
+		}
+	}, "compat.q"); err != nil {
+		t.Fatal(err)
+	}
+	tx := b.dial()
+	for i := 0; i < 100; i++ {
+		if err := tx.Send(cx, "compat.q", map[string]any{"i": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, func() bool { return calls.Load() == 1 })
+	time.Sleep(200 * time.Millisecond)
+	rx.Close()
+	close(release)
+	time.Sleep(200 * time.Millisecond)
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d handler calls after Close", n)
+	}
+}
+
+// TestCompatCancelDuringStream cancels while the C peer streams replies.
+func TestCompatCancelDuringStream(t *testing.T) {
+	b := newBench(t, "")
+	c := b.dial()
+	cctx, cancel := context.WithCancel(ctx(t))
+	n := 0
+	err := c.CallEach(cctx, "compat.c", "stream", map[string]any{"n": 2000, "size": 16}, func(blobmsg.Table) error {
+		n++
+		if n == 1 {
+			time.Sleep(200 * time.Millisecond) // let replies pile up
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || n != 1 {
+		t.Fatalf("got %v after %d replies", err, n)
+	}
+	// The connection is usable and the abandoned replies are released.
+	if _, err := c.CallMany(ctx(t), "compat.c", "multi", nil); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return c.Stats().BufferedBytes == 0 })
+}
+
+// TestCompatMemoryBudget streams more than the connection budget to a
+// stalled consumer.
+func TestCompatMemoryBudget(t *testing.T) {
+	b := newBench(t, "")
+	c := b.dial(ubusio.WithMemoryBudget(1)) // raised to one max message
+	cx := ctx(t)
+	n := 0
+	err := c.CallEach(cx, "compat.c", "stream", map[string]any{"n": 16, "size": 200 << 10}, func(blobmsg.Table) error {
+		n++
+		if n == 1 {
+			time.Sleep(500 * time.Millisecond)
+		}
+		return nil
+	})
+	if !errors.Is(err, ubusio.ErrMemoryBudget) {
+		t.Fatalf("got %v after %d replies", err, n)
+	}
+	if c.Stats().BudgetExceeded == 0 {
+		t.Fatal("not counted")
+	}
+	eventually(t, func() bool { return c.Stats().BufferedBytes == 0 })
+	if _, err := c.CallMany(cx, "compat.c", "multi", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Reply limits for accumulating calls.
+	lim := b.dial(ubusio.WithReplyLimits(10, 0))
+	if _, err := lim.CallMany(cx, "compat.c", "stream", map[string]any{"n": 11}); !errors.Is(err, ubusio.ErrTooManyReplies) {
+		t.Fatalf("reply limit: %v", err)
+	}
+}
