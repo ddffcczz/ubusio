@@ -206,6 +206,12 @@ func TestCompatCallC(t *testing.T) {
 		t.Fatalf("multi: %v %v", got, err)
 	}
 
+	if _, err := c.Call(cx, "compat.c", "multi", nil); !errors.Is(err, ubusio.ErrMultipleReplies) {
+		t.Fatalf("Call on multi: %v", err)
+	}
+	if many, err := c.CallMany(cx, "compat.c", "multi", nil); err != nil || len(many) != 3 {
+		t.Fatalf("CallMany: %v %v", many, err)
+	}
 	for code := 1; code <= 10; code++ {
 		_, err := c.Call(cx, "compat.c", "status", map[string]any{"code": code})
 		if !errors.Is(err, ubusio.Status(code)) {

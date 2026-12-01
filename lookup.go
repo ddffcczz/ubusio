@@ -2,6 +2,7 @@ package ubusio
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -29,15 +30,29 @@ type ArgSignature struct {
 	Type blobmsg.Type
 }
 
-// Lookup returns the id of the object published at path. path must be
-// an exact path: wildcards are only accepted by Objects.
+// ErrMultipleObjects is returned by Lookup (and Call) when a wildcard
+// path matches more than one object; use Objects to list them.
+var ErrMultipleObjects = errors.New("ubusio: path matches more than one object")
+
+// Lookup returns the id of the object published at path. A path ending
+// in '*' is a prefix pattern that must match exactly one object:
+// several matches give ErrMultipleObjects, none StatusNotFound.
 func (c *Conn) Lookup(ctx context.Context, path string) (uint32, error) {
-	if !validName(path) || strings.HasSuffix(path, "*") {
+	if !validName(path) {
 		return 0, opError("lookup", path, "", ErrInvalidName)
 	}
 	objs, err := c.lookup(ctx, nil, path, false)
 	if err != nil {
 		return 0, opError("lookup", path, "", err)
+	}
+	if strings.HasSuffix(path, "*") {
+		switch len(objs) {
+		case 0:
+			return 0, opError("lookup", path, "", StatusNotFound)
+		case 1:
+			return objs[0].ID, nil
+		}
+		return 0, opError("lookup", path, "", ErrMultipleObjects)
 	}
 	for _, o := range objs {
 		if o.Path == path {

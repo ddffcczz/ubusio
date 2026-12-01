@@ -72,6 +72,21 @@ func TestObjectCalls(t *testing.T) {
 		t.Fatalf("caller %d want %d", id, client.ID())
 	}
 
+	if _, err := client.Call(ctx, "test.echo", "multi", nil); !errors.Is(err, ErrMultipleReplies) {
+		t.Fatalf("Call on a multi-reply method: %v", err)
+	}
+	many, err := client.CallMany(ctx, "test.echo", "multi", nil)
+	if err != nil || len(many) != 3 {
+		t.Fatalf("CallMany: %v %v", many, err)
+	}
+	var into struct {
+		Msg    string `blobmsg:"msg"`
+		User   string `blobmsg:"user"`
+		Caller int64  `blobmsg:"caller"`
+	}
+	if err := client.CallInto(ctx, "test.echo", "echo", map[string]any{"msg": "s"}, &into); err != nil || into.Msg != "s" || into.User != "alice" {
+		t.Fatalf("CallInto: %+v %v", into, err)
+	}
 	var got []int64
 	err = client.CallEach(ctx, "test.echo", "multi", nil, func(t blobmsg.Table) error {
 		v, _ := t.Int("i")

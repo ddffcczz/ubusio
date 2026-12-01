@@ -58,8 +58,14 @@ func TestLookupAndObjects(t *testing.T) {
 	if _, err := c.Lookup(ctx, "missing"); !errors.Is(err, StatusNotFound) {
 		t.Fatalf("missing: %v", err)
 	}
-	if _, err := c.Lookup(ctx, "test*"); !errors.Is(err, ErrInvalidName) {
-		t.Fatalf("wildcard lookup: %v", err)
+	if _, err := c.Lookup(ctx, "test*"); !errors.Is(err, ErrMultipleObjects) {
+		t.Fatalf("ambiguous wildcard lookup: %v", err)
+	}
+	if id, err := c.Lookup(ctx, "oth*"); err != nil || id != idX {
+		t.Fatalf("unique wildcard lookup: %d %v", id, err)
+	}
+	if _, err := c.Lookup(ctx, "zzz*"); !errors.Is(err, StatusNotFound) {
+		t.Fatalf("empty wildcard lookup: %v", err)
 	}
 	if _, err := c.Lookup(ctx, ""); !errors.Is(err, ErrInvalidName) {
 		t.Fatalf("empty lookup: %v", err)
