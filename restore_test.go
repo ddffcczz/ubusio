@@ -1,0 +1,121 @@
+package ubusio
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/ddffcczz/ubusio/internal/fakeubusd"
+)
+
+func fastRestore(attempts int) Option {
+	return WithRestoreRetry(attempts, func(int) time.Duration { return 20 * time.Millisecond })
+}
+
+// restartWithSquatter restarts ubusd and lets another client publish
+// path before c reconnects.
+func restartWithSquatter(t *testing.T, srv *fakeubusd.Server, path string) (*fakeubusd.Server, *Conn) {
+	t.Helper()
+	p := srv.Path()
+	srv.Close()
+	n, err := fakeubusd.Listen(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Close)
+	squatter := dialT(t, n)
+	if _, err := squatter.AddObject(ctxT(t), path, nil); err != nil {
+		t.Fatal(err)
+	}
+	return n, squatter
+}
+
+func TestPartialRestoreRetried(t *testing.T) {
+	srv := startServer(t)
+	reconnected := make(chan error, 2)
+	c := dialT(t, srv,
+		WithReconnect(func(int) time.Duration { return 100 * time.Millisecond }),
+		fastRestore(50),
+		OnReconnect(func(_ *Conn, err error) { reconnected <- err }))
+	ctx := ctxT(t)
+	obj, err := c.AddObject(ctx, "contested", []Method{{Name: "m", Handler: func(context.Context, *Request) error { return nil }}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Listen(ctx, func(Event) {}, "ok"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, squatter := restartWithSquatter(t, srv, "contested")
+	err = <-reconnected
+	if !errors.Is(err, StatusInvalidArgument) {
+		t.Fatalf("restore error: %v", err)
+	}
+	st := c.RestoreStatus()
+	if len(st) != 1 || st[0].Kind != "object" || st[0].Name != "contested" || st[0].GaveUp {
+		t.Fatalf("status %+v", st)
+	}
+	// The listener was restored; the object is not usable yet.
+	if err := obj.Notify(ctx, "x", nil); !errors.Is(err, ErrNotRegistered) {
+		t.Fatalf("notify on unrestored object: %v", err)
+	}
+
+	// The path becomes free: the retry restores the object.
+	squatter.Close()
+	waitFor(t, func() bool { return len(c.RestoreStatus()) == 0 })
+	if obj.ID() == 0 || !srv.HasPath("contested") {
+		t.Fatal("object not restored")
+	}
+	caller := dialT(t, srv)
+	if _, err := caller.Call(ctx, "contested", "m", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPartialRestoreGivesUp(t *testing.T) {
+	srv := startServer(t)
+	reconnected := make(chan error, 2)
+	c := dialT(t, srv, fastBackoff(), fastRestore(2),
+		OnReconnect(func(_ *Conn, err error) { reconnected <- err }))
+	ctx := ctxT(t)
+	if _, err := c.AddObject(ctx, "contested", nil); err != nil {
+		t.Fatal(err)
+	}
+	restartWithSquatter(t, srv, "contested")
+	<-reconnected
+	waitFor(t, func() bool {
+		st := c.RestoreStatus()
+		return len(st) == 1 && st[0].GaveUp
+	})
+	if st := c.RestoreStatus(); st[0].Attempts != 3 {
+		t.Fatalf("attempts %d, want 1 + 2 retries", st[0].Attempts)
+	}
+}
+
+func TestClosedRegistrationNotRetried(t *testing.T) {
+	srv := startServer(t)
+	reconnected := make(chan error, 2)
+	c := dialT(t, srv, fastBackoff(), fastRestore(50),
+		OnReconnect(func(_ *Conn, err error) { reconnected <- err }))
+	ctx := ctxT(t)
+	obj, err := c.AddObject(ctx, "contested", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, squatter := restartWithSquatter(t, srv, "contested")
+	<-reconnected
+	obj.Close()
+	squatter.Close()
+	time.Sleep(200 * time.Millisecond)
+	if srv.HasPath("contested") {
+		t.Fatal("closed object restored")
+	}
+	waitFor(t, func() bool { return len(c.RestoreStatus()) == 0 })
+}
+
+func TestPermanentErrors(t *testing.T) {
+	if !permanent(StatusPermissionDenied) || !permanent(opError("x", "", "", ErrInvalidName)) || permanent(StatusTimeout) {
+		t.Fatal("classification")
+	}
+}

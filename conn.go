@@ -46,6 +46,9 @@ type Conn struct {
 
 	budget budget
 
+	restoreMu     sync.Mutex
+	restoreFailed []*restoreItem
+
 	stats struct {
 		budgetExceeded       atomic.Uint64
 		droppedEvents        atomic.Uint64

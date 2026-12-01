@@ -28,40 +28,44 @@ const (
 )
 
 type options struct {
-	socketPath     string
-	explicitPath   bool
-	maxMessageSize int
-	maxInflight    int
-	requestTimeout time.Duration
-	writeTimeout   time.Duration
-	memoryBudget   int
-	maxReplies     int
-	maxReplyBytes  int
-	lookupCache    bool
-	handlerWorkers int
-	handlerQueue   int
-	overloadStatus Status
-	maxDepth       int
-	reconnect      Backoff
-	lazy           bool
-	onReconnect    func(*Conn, error)
-	onDisconnect   func(*Conn, error)
+	socketPath      string
+	explicitPath    bool
+	maxMessageSize  int
+	maxInflight     int
+	requestTimeout  time.Duration
+	writeTimeout    time.Duration
+	memoryBudget    int
+	maxReplies      int
+	maxReplyBytes   int
+	restoreAttempts int
+	restoreBackoff  Backoff
+	lookupCache     bool
+	handlerWorkers  int
+	handlerQueue    int
+	overloadStatus  Status
+	maxDepth        int
+	reconnect       Backoff
+	lazy            bool
+	onReconnect     func(*Conn, error)
+	onDisconnect    func(*Conn, error)
 }
 
 func defaultOptions() options {
 	return options{
-		socketPath:     DefaultSocketPath,
-		maxMessageSize: DefaultMaxMessageSize,
-		maxInflight:    DefaultMaxInflight,
-		requestTimeout: DefaultRequestTimeout,
-		writeTimeout:   DefaultWriteTimeout,
-		memoryBudget:   DefaultMemoryBudget,
-		maxReplies:     DefaultMaxReplies,
-		maxReplyBytes:  DefaultMaxReplyBytes,
-		lookupCache:    true,
-		handlerWorkers: DefaultHandlerWorkers,
-		handlerQueue:   DefaultHandlerQueue,
-		overloadStatus: StatusNoMemory,
+		socketPath:      DefaultSocketPath,
+		maxMessageSize:  DefaultMaxMessageSize,
+		maxInflight:     DefaultMaxInflight,
+		requestTimeout:  DefaultRequestTimeout,
+		writeTimeout:    DefaultWriteTimeout,
+		memoryBudget:    DefaultMemoryBudget,
+		maxReplies:      DefaultMaxReplies,
+		maxReplyBytes:   DefaultMaxReplyBytes,
+		restoreAttempts: DefaultRestoreAttempts,
+		restoreBackoff:  ExponentialBackoff(200*time.Millisecond, 10*time.Second),
+		lookupCache:     true,
+		handlerWorkers:  DefaultHandlerWorkers,
+		handlerQueue:    DefaultHandlerQueue,
+		overloadStatus:  StatusNoMemory,
 	}
 }
 

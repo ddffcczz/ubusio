@@ -241,7 +241,7 @@ func (c *Conn) attempt(ctx context.Context) error {
 		return err
 	}
 	c.regLock.Lock()
-	restoreErr := c.restore(ctx, s)
+	failed := c.restore(ctx, s)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -260,8 +260,12 @@ func (c *Conn) attempt(ctx context.Context) error {
 	c.mu.Unlock()
 	c.regLock.Unlock()
 	c.cacheReset()
+	c.setRestoreStatus(failed)
+	if len(failed) > 0 {
+		c.recon.startRepair(c, s, failed)
+	}
 	if reconnected && c.opts.onReconnect != nil {
-		go c.opts.onReconnect(c, restoreErr)
+		go c.opts.onReconnect(c, joinFailures(failed))
 	}
 	return nil
 }
@@ -283,51 +287,6 @@ func (c *Conn) lost(s *session, err error) {
 	if c.opts.reconnect != nil {
 		c.recon.kick(c)
 	}
-}
-
-// restore re-creates every registration on session s. It runs with the
-// registration lock held exclusively, before s becomes current.
-func (c *Conn) restore(ctx context.Context, s *session) error {
-	c.reg.mu.Lock()
-	objects := make([]*Object, 0, len(c.reg.objects))
-	for o := range c.reg.objects {
-		objects = append(objects, o)
-	}
-	listeners := make([]*Listener, 0, len(c.reg.listeners))
-	for l := range c.reg.listeners {
-		listeners = append(listeners, l)
-	}
-	subscribers := make([]*Subscriber, 0, len(c.reg.subscribers))
-	for sub := range c.reg.subscribers {
-		subscribers = append(subscribers, sub)
-	}
-	c.reg.mu.Unlock()
-
-	var errs []error
-	for _, o := range objects {
-		o.setActive(false)
-		id, err := c.addObject(ctx, s, o.path, o.sig, true, o)
-		if err != nil {
-			o.bind.clear()
-			errs = append(errs, opError("restore object", o.path, "", err))
-			continue
-		}
-		o.bind.set(s, id)
-	}
-	// Listeners first: the object watcher must be in place before path
-	// subscriptions are looked up.
-	for _, l := range listeners {
-		if err := l.register(ctx, s); err != nil {
-			l.bind.clear()
-			errs = append(errs, opError("restore listener", "", "", err))
-		}
-	}
-	for _, sub := range subscribers {
-		if err := sub.restore(ctx, s); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // registration runs fn on the current live session with the

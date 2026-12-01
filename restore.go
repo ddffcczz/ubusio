@@ -1,0 +1,271 @@
+package ubusio
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+// Defaults for WithRestoreRetry.
+const (
+	DefaultRestoreAttempts = 8
+)
+
+// WithRestoreRetry sets how registrations that could not be restored
+// after a reconnect are retried: up to attempts further tries, waiting
+// backoff(n) before try n (default 8 tries, exponential from 200ms to
+// 10s). Only registrations are retried (objects, event listeners,
+// subscribers and path subscriptions), never calls. Permission errors
+// and invalid names are not retried.
+func WithRestoreRetry(attempts int, backoff Backoff) Option {
+	return func(o *options) {
+		if attempts >= 0 {
+			o.restoreAttempts = attempts
+		}
+		if backoff != nil {
+			o.restoreBackoff = backoff
+		}
+	}
+}
+
+// RestoreFailure describes a registration that is not active on the
+// current connection because restoring it after a reconnect failed.
+type RestoreFailure struct {
+	// Kind is "object", "listener", "subscriber" or "subscription".
+	Kind string
+	// Name is the object path, the listener's patterns or the
+	// subscribed path (empty for a subscriber object).
+	Name string
+	// Err is the last error.
+	Err error
+	// Attempts counts the tries so far, the first restore included.
+	Attempts int
+	// GaveUp is set once the failure is no longer retried (permanent
+	// error or retries exhausted); the registration stays inactive until
+	// the next reconnect or until it is closed and created again.
+	GaveUp bool
+}
+
+// RestoreStatus returns the registrations that are currently not
+// restored on the connection. It is empty when everything is active.
+func (c *Conn) RestoreStatus() []RestoreFailure {
+	c.restoreMu.Lock()
+	defer c.restoreMu.Unlock()
+	out := make([]RestoreFailure, 0, len(c.restoreFailed))
+	for _, it := range c.restoreFailed {
+		out = append(out, it.status())
+	}
+	return out
+}
+
+// restoreItem is one registration to (re)create on a session.
+type restoreItem struct {
+	kind, name string
+	// alive reports whether the registration still exists (not closed).
+	alive func() bool
+	// done reports whether it is already active on s.
+	done  func(s *session) bool
+	retry func(ctx context.Context, s *session) error
+
+	mu       sync.Mutex
+	err      error
+	attempts int
+	gaveUp   bool
+}
+
+func (it *restoreItem) status() RestoreFailure {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return RestoreFailure{Kind: it.kind, Name: it.name, Err: it.err, Attempts: it.attempts, GaveUp: it.gaveUp}
+}
+
+func (it *restoreItem) run(ctx context.Context, s *session) bool {
+	err := it.retry(ctx, s)
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.attempts++
+	it.err = err
+	if err != nil && permanent(err) {
+		it.gaveUp = true
+	}
+	return err == nil
+}
+
+func permanent(err error) bool {
+	return errors.Is(err, StatusPermissionDenied) || errors.Is(err, ErrInvalidName)
+}
+
+func joinFailures(items []*restoreItem) error {
+	var errs []error
+	for _, it := range items {
+		st := it.status()
+		errs = append(errs, opError("restore "+st.Kind, st.Name, "", st.Err))
+	}
+	return errors.Join(errs...)
+}
+
+func (c *Conn) setRestoreStatus(items []*restoreItem) {
+	c.restoreMu.Lock()
+	c.restoreFailed = items
+	c.restoreMu.Unlock()
+}
+
+// restore re-creates every registration on session s and returns those
+// that failed. It runs with the registration lock held exclusively,
+// before s becomes current.
+func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
+	c.reg.mu.Lock()
+	objects := make([]*Object, 0, len(c.reg.objects))
+	for o := range c.reg.objects {
+		objects = append(objects, o)
+	}
+	listeners := make([]*Listener, 0, len(c.reg.listeners))
+	for l := range c.reg.listeners {
+		listeners = append(listeners, l)
+	}
+	subscribers := make([]*Subscriber, 0, len(c.reg.subscribers))
+	for sub := range c.reg.subscribers {
+		subscribers = append(subscribers, sub)
+	}
+	c.reg.mu.Unlock()
+
+	var items []*restoreItem
+	for _, o := range objects {
+		o := o
+		o.setActive(false)
+		o.bind.clear()
+		items = append(items, &restoreItem{
+			kind: "object", name: o.path,
+			alive: func() bool { return !o.removed.Load() },
+			done:  func(s *session) bool { _, ok := o.bind.idOn(s); return ok },
+			retry: func(ctx context.Context, s *session) error {
+				id, err := c.addObject(ctx, s, o.path, o.sig, true, o)
+				if err == nil {
+					o.bind.set(s, id)
+				}
+				return err
+			},
+		})
+	}
+	// Listeners before subscribers: the object watcher must be in place
+	// before path subscriptions are looked up.
+	for _, l := range listeners {
+		l := l
+		l.bind.clear()
+		items = append(items, &restoreItem{
+			kind: "listener", name: joinPatterns(l.patterns),
+			alive: func() bool { return !l.closed.Load() },
+			done:  func(s *session) bool { _, ok := l.bind.idOn(s); return ok },
+			retry: l.register,
+		})
+	}
+	for _, sub := range subscribers {
+		sub := sub
+		sub.bind.clear()
+		paths := sub.prepare()
+		items = append(items, &restoreItem{
+			kind:  "subscriber",
+			alive: func() bool { return !sub.closed.Load() },
+			done:  func(s *session) bool { _, ok := sub.bind.idOn(s); return ok },
+			retry: sub.register,
+		})
+		for _, p := range paths {
+			p := p
+			items = append(items, &restoreItem{
+				kind: "subscription", name: p.path,
+				alive: func() bool { return !sub.closed.Load() && sub.pathPending(p) },
+				done:  func(*session) bool { return false },
+				retry: func(ctx context.Context, s *session) error { return sub.trySubscribeOn(ctx, s, p) },
+			})
+		}
+	}
+
+	var failed []*restoreItem
+	for _, it := range items {
+		if !it.run(ctx, s) {
+			failed = append(failed, it)
+		}
+	}
+	return failed
+}
+
+func joinPatterns(p []string) string {
+	out := ""
+	for i, s := range p {
+		if i > 0 {
+			out += ","
+		}
+		out += s
+	}
+	return out
+}
+
+// startRepair retries failed registrations on session s in the
+// background.
+func (r *reconnector) startRepair(c *Conn, s *session, items []*restoreItem) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c.isClosed() {
+		return
+	}
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		c.repair(s, items)
+	}()
+}
+
+func (c *Conn) repair(s *session, items []*restoreItem) {
+	pending := items
+	for attempt := 1; attempt <= c.opts.restoreAttempts; attempt++ {
+		var retry []*restoreItem
+		for _, it := range pending {
+			if !it.status().GaveUp {
+				retry = append(retry, it)
+			}
+		}
+		if len(retry) == 0 {
+			break
+		}
+		t := time.NewTimer(c.opts.restoreBackoff(attempt))
+		select {
+		case <-t.C:
+		case <-c.closeCh:
+			t.Stop()
+			return
+		case <-s.readerDone:
+			t.Stop()
+			return // the next session restores everything again
+		}
+		ctx, cancel := context.WithTimeout(c.handlerCtx, c.attemptTimeout())
+		c.regLock.RLock()
+		if cur, _ := c.liveSession(); cur != s {
+			c.regLock.RUnlock()
+			cancel()
+			return
+		}
+		var still []*restoreItem
+		for _, it := range pending {
+			if !it.alive() || it.done(s) {
+				continue
+			}
+			if it.status().GaveUp || !it.run(ctx, s) {
+				still = append(still, it)
+			}
+		}
+		c.regLock.RUnlock()
+		cancel()
+		pending = still
+		c.setRestoreStatus(pending)
+		if len(pending) == 0 {
+			return
+		}
+	}
+	for _, it := range pending {
+		it.mu.Lock()
+		it.gaveUp = true
+		it.mu.Unlock()
+	}
+	c.setRestoreStatus(pending)
+}

@@ -92,6 +92,15 @@ More in [example_test.go](example_test.go) and the package documentation.
   call data.
 - **Size limit.** Messages over 1 MiB are refused before sending
   (`ErrMessageTooLarge`): ubusd would drop the whole connection.
+- **Memory.** Everything a connection has received but not yet consumed
+  (replies, queued events, notifications and method calls) shares one
+  budget, 4 MiB by default (`WithMemoryBudget`). Beyond it requests fail
+  with `ErrMemoryBudget`, events and notifications are dropped and method
+  calls get the overload status, all counted in `Conn.Stats`. `CallMany`
+  and `NotifyWait` accumulate at most 1024 replies / 4 MiB
+  (`WithReplyLimits`, `ErrTooManyReplies`); `CallEach` streams without
+  accumulating. A cancelled context ends a request at once, even with
+  replies buffered.
 - **Handlers** run on a bounded worker pool (default 4 workers, queue 64).
   When it is full, calls are answered with `StatusNoMemory`
   (configurable). Event listeners and subscribers receive their messages
@@ -111,8 +120,11 @@ More in [example_test.go](example_test.go) and the package documentation.
   registration; use `CloseOnDone` to tie a registration to a context.
   With `WithReconnect` or `WithLazyConnect`, active registrations are
   restored from their descriptors on the new connection; closed ones are
-  not. Requests in flight when the connection breaks fail with
-  `ErrConnectionLost` and are never retried.
+  not. Registrations that fail to restore are retried with backoff
+  (`WithRestoreRetry`, default 8 tries; permission errors are final) and
+  listed by `Conn.RestoreStatus`; operations on them return
+  `ErrNotRegistered` meanwhile. Requests in flight when the connection
+  breaks fail with `ErrConnectionLost` and are never retried.
 - **Object ids change on reconnect.** ubusd assigns new ids and drops
   remote subscriptions to the old objects; remote subscribers must
   subscribe again (libubus auto-subscribe and this library's path

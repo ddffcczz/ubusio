@@ -81,7 +81,6 @@ func (l *Listener) register(ctx context.Context, s *session) error {
 	if err != nil {
 		return err
 	}
-	l.bind.set(s, id)
 	for _, p := range l.patterns {
 		err := c.invokeSystem(ctx, s, "register", blobmsg.Table{
 			{Name: "object", Value: int32(id)},
@@ -92,6 +91,7 @@ func (l *Listener) register(ctx context.Context, s *session) error {
 			return err
 		}
 	}
+	l.bind.set(s, id)
 	return nil
 }
 

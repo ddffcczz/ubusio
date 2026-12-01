@@ -334,15 +334,9 @@ func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
 	return err
 }
 
-// restore re-creates the subscriber object on session s and re-subscribes
-// its path subscriptions. Subscriptions made by id end.
-func (s *Subscriber) restore(ctx context.Context, sess *session) error {
-	id, err := s.c.addObject(ctx, sess, "", nil, false, s)
-	if err != nil {
-		s.bind.clear()
-		return opError("restore subscriber", "", "", err)
-	}
-	s.bind.set(sess, id)
+// prepare resets the subscriber's state for a new session: path
+// subscriptions become pending and subscriptions made by id end.
+func (s *Subscriber) prepare() []*subscription {
 	s.mu.Lock()
 	var ended []uint32
 	for target, sub := range s.byID {
@@ -363,13 +357,24 @@ func (s *Subscriber) restore(ctx context.Context, sess *session) error {
 			s.queue.submit(func() { fn(target, "") })
 		}
 	}
-	var errs []error
-	for _, sub := range subs {
-		if err := s.trySubscribeOn(ctx, sess, sub); err != nil {
-			errs = append(errs, opError("restore subscription", sub.path, "", err))
-		}
+	return subs
+}
+
+// register creates the subscriber object on session sess.
+func (s *Subscriber) register(ctx context.Context, sess *session) error {
+	id, err := s.c.addObject(ctx, sess, "", nil, false, s)
+	if err != nil {
+		return err
 	}
-	return errors.Join(errs...)
+	s.bind.set(sess, id)
+	return nil
+}
+
+// pathPending reports whether sub still needs subscribing on sess.
+func (s *Subscriber) pathPending(sub *subscription) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.byPath[sub.path] == sub && sub.target == 0
 }
 
 func (s *Subscriber) watchMsg(ctx context.Context, sess *session, typ uint8, target uint32) error {
