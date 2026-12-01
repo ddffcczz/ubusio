@@ -1,0 +1,17 @@
+# Build and test outputs
+/bin/
+/out/
+*.test
+*.out
+coverage.*
+cpu.prof
+mem.prof
+
+# Compatibility bench build trees
+/compat/build/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
