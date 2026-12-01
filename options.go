@@ -1,0 +1,122 @@
+package ubusio
+
+import "time"
+
+// Default socket paths. DefaultSocketPath is used by OpenWrt 21.02 and
+// later; LegacySocketPath by older releases and is tried when the default
+// does not exist and no explicit path was configured.
+const (
+	DefaultSocketPath = "/var/run/ubus/ubus.sock"
+	LegacySocketPath  = "/var/run/ubus.sock"
+)
+
+// Defaults for the corresponding options.
+const (
+	DefaultMaxInflight    = 64
+	DefaultRequestTimeout = 30 * time.Second
+	DefaultHandlerWorkers = 4
+	DefaultHandlerQueue   = 64
+)
+
+type options struct {
+	socketPath     string
+	explicitPath   bool
+	maxMessageSize int
+	maxInflight    int
+	requestTimeout time.Duration
+	lookupCache    bool
+	handlerWorkers int
+	handlerQueue   int
+	overloadStatus Status
+	maxDepth       int
+	reconnect      Backoff
+	lazy           bool
+	onReconnect    func(*Conn)
+	onDisconnect   func(*Conn, error)
+}
+
+func defaultOptions() options {
+	return options{
+		socketPath:     DefaultSocketPath,
+		maxMessageSize: DefaultMaxMessageSize,
+		maxInflight:    DefaultMaxInflight,
+		requestTimeout: DefaultRequestTimeout,
+		lookupCache:    true,
+		handlerWorkers: DefaultHandlerWorkers,
+		handlerQueue:   DefaultHandlerQueue,
+		overloadStatus: StatusNoMemory,
+	}
+}
+
+// Option configures a Conn.
+type Option func(*options)
+
+// WithSocketPath sets the ubusd socket path. Without it the default path
+// is used, falling back to LegacySocketPath when the default is missing.
+func WithSocketPath(path string) Option {
+	return func(o *options) {
+		o.socketPath = path
+		o.explicitPath = true
+	}
+}
+
+// WithMaxMessageSize sets the largest message, in bytes, that is sent or
+// accepted. It must not exceed the ubusd limit (1 MiB by default), since
+// ubusd drops clients that send bigger messages.
+func WithMaxMessageSize(n int) Option {
+	return func(o *options) {
+		if n > 0 {
+			o.maxMessageSize = n
+		}
+	}
+}
+
+// WithMaxInflight limits the number of concurrent outgoing requests.
+// Further requests wait for a free slot or for their context.
+func WithMaxInflight(n int) Option {
+	return func(o *options) {
+		if n > 0 {
+			o.maxInflight = n
+		}
+	}
+}
+
+// WithRequestTimeout sets the timeout applied to requests whose context
+// has no deadline. Zero disables the implicit timeout.
+func WithRequestTimeout(d time.Duration) Option {
+	return func(o *options) { o.requestTimeout = d }
+}
+
+// WithLookupCache enables or disables caching of path to object id
+// lookups made by Call (enabled by default). Cached ids are dropped when
+// ubusd reports the object as gone and after reconnects.
+func WithLookupCache(enabled bool) Option {
+	return func(o *options) { o.lookupCache = enabled }
+}
+
+// WithHandlerWorkers sets the number of goroutines running method,
+// event and notification handlers, and the size of the queue in front of
+// them. When the queue is full, method calls are answered with the
+// overload status (see WithOverloadStatus) and events are dropped.
+func WithHandlerWorkers(workers, queue int) Option {
+	return func(o *options) {
+		if workers > 0 {
+			o.handlerWorkers = workers
+		}
+		if queue > 0 {
+			o.handlerQueue = queue
+		}
+	}
+}
+
+// WithOverloadStatus sets the status returned to callers when the
+// handler queue is full. The default is StatusNoMemory; use
+// StatusUnknownError for callers on ubus releases that predate it.
+func WithOverloadStatus(s Status) Option {
+	return func(o *options) { o.overloadStatus = s }
+}
+
+// WithMaxDepth sets the nesting limit for decoding message data.
+func WithMaxDepth(n int) Option {
+	return func(o *options) { o.maxDepth = n }
+}

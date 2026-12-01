@@ -1,0 +1,172 @@
+package ubusio
+
+import (
+	"context"
+	"strings"
+
+	"github.com/ddffcczz/ubusio/blobmsg"
+)
+
+// ObjectInfo describes a published object as reported by ubusd.
+type ObjectInfo struct {
+	Path   string
+	ID     uint32
+	TypeID uint32
+	// Signature lists the methods visible to this client (ubusd hides
+	// methods denied by ACLs) in the order reported by ubusd.
+	Signature []MethodSignature
+}
+
+// MethodSignature describes a method and its declared arguments.
+type MethodSignature struct {
+	Name string
+	Args []ArgSignature
+}
+
+// ArgSignature is a declared method argument.
+type ArgSignature struct {
+	Name string
+	Type blobmsg.Type
+}
+
+// Lookup returns the id of the object published at path. path must be
+// an exact path: wildcards are only accepted by Objects.
+func (c *Conn) Lookup(ctx context.Context, path string) (uint32, error) {
+	if !validName(path) || strings.HasSuffix(path, "*") {
+		return 0, opError("lookup", path, "", ErrInvalidName)
+	}
+	objs, err := c.lookup(ctx, path, false)
+	if err != nil {
+		return 0, opError("lookup", path, "", err)
+	}
+	for _, o := range objs {
+		if o.Path == path {
+			c.cachePut(path, o.ID)
+			return o.ID, nil
+		}
+	}
+	return 0, opError("lookup", path, "", StatusNotFound)
+}
+
+// Objects lists published objects. An empty pattern lists all objects,
+// a pattern ending in '*' lists the objects whose path starts with the
+// part before it, and any other pattern matches one exact path. No match
+// yields an empty list and no error.
+//
+// On ubus releases without lookup queuing (e.g. OpenWrt 21.02) ubusd may
+// silently drop parts of very large listings; prefer prefix patterns and
+// always use a context deadline there.
+func (c *Conn) Objects(ctx context.Context, pattern string) ([]ObjectInfo, error) {
+	if pattern != "" && !validName(pattern) {
+		return nil, opError("lookup", pattern, "", ErrInvalidName)
+	}
+	objs, err := c.lookup(ctx, pattern, true)
+	if err != nil {
+		if err == StatusNotFound {
+			return []ObjectInfo{}, nil
+		}
+		return nil, opError("lookup", pattern, "", err)
+	}
+	return objs, nil
+}
+
+func (c *Conn) lookup(ctx context.Context, path string, signatures bool) ([]ObjectInfo, error) {
+	var objs []ObjectInfo
+	var perr error
+	err := c.roundTrip(ctx, msgLookup, 0, peerIs(0), func(m *msgBuilder) error {
+		if path != "" {
+			m.str(attrObjPath, path)
+		}
+		return nil
+	}, func(_ *session, m *message) (bool, error) {
+		if m.typ == msgStatus {
+			return true, replyStatus(m)
+		}
+		a := &m.attrs
+		if !a.has[attrObjPath] || !a.has[attrObjID] {
+			return false, nil
+		}
+		o := ObjectInfo{Path: a.objPath, ID: a.objID, TypeID: a.objType}
+		if signatures && a.has[attrSignature] {
+			sig, err := c.parseSignature(a.signature)
+			if err != nil && perr == nil {
+				perr = err
+			}
+			o.Signature = sig
+		}
+		objs = append(objs, o)
+		return false, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if perr != nil {
+		return nil, perr
+	}
+	if objs == nil {
+		objs = []ObjectInfo{}
+	}
+	return objs, nil
+}
+
+func (c *Conn) parseSignature(b []byte) ([]MethodSignature, error) {
+	t, err := c.decoder.DecodeTable(b)
+	if err != nil {
+		return nil, err
+	}
+	sig := make([]MethodSignature, 0, len(t))
+	for _, f := range t {
+		ms := MethodSignature{Name: f.Name}
+		if args, ok := f.Value.(blobmsg.Table); ok {
+			for _, a := range args {
+				var typ blobmsg.Type
+				switch v := a.Value.(type) {
+				case int32:
+					typ = blobmsg.Type(v)
+				case int8:
+					typ = blobmsg.Type(v)
+				case int16:
+					typ = blobmsg.Type(v)
+				case int64:
+					typ = blobmsg.Type(v)
+				}
+				ms.Args = append(ms.Args, ArgSignature{Name: a.Name, Type: typ})
+			}
+		}
+		sig = append(sig, ms)
+	}
+	return sig, nil
+}
+
+func (c *Conn) cacheGet(path string) (uint32, bool) {
+	if !c.opts.lookupCache {
+		return 0, false
+	}
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	id, ok := c.idCache[path]
+	return id, ok
+}
+
+func (c *Conn) cachePut(path string, id uint32) {
+	if !c.opts.lookupCache {
+		return
+	}
+	c.cacheMu.Lock()
+	c.idCache[path] = id
+	c.cacheMu.Unlock()
+}
+
+func (c *Conn) cacheDrop(path string, id uint32) {
+	c.cacheMu.Lock()
+	if c.idCache[path] == id {
+		delete(c.idCache, path)
+	}
+	c.cacheMu.Unlock()
+}
+
+func (c *Conn) cacheReset() {
+	c.cacheMu.Lock()
+	c.idCache = make(map[string]uint32)
+	c.cacheMu.Unlock()
+}

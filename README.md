@@ -16,7 +16,7 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 | Area | State |
 |---|---|
 | `blobmsg` encoding/decoding | implemented, unit + fuzz tested |
-| Connection, lookup, object listing (incl. `prefix*` wildcards), calls | planned |
+| Connection, lookup, object listing (incl. `prefix*` wildcards), calls | implemented, tested against an in-process fake ubusd |
 | Exporting objects and method handlers | planned |
 | Events: listen (patterns), send | planned |
 | Subscriptions and notifications (both sides) | planned |
