@@ -12,19 +12,20 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 ## Status
 
 **Pre-release.** The API may still change until v0.1.0. All features
-below are implemented and covered by unit tests against an in-process
-stand-in for ubusd; the bench against real ubusd/libubus has not been run
-yet.
+below are implemented, covered by unit tests against an in-process
+stand-in for ubusd, and verified against the real ubusd, ubus CLI and
+libubus of OpenWrt 21.02 and 25.12 on arm64, arm/v7 and amd64 (see
+[compat/](compat/)).
 
 | Area | State |
 |---|---|
 | `blobmsg` encoding/decoding | implemented, unit + fuzz tested |
-| Connection, lookup, object listing (incl. `prefix*` wildcards), calls | implemented, tested against an in-process fake ubusd |
-| Exporting objects and method handlers | implemented, tested against an in-process fake ubusd |
-| Events: listen (patterns), send | implemented, tested against an in-process fake ubusd |
-| Subscriptions and notifications (both sides) | implemented, tested against an in-process fake ubusd |
-| Reconnect with restoration of objects, listeners and subscriptions | implemented, tested against an in-process fake ubusd |
-| Compatibility test bench against real `ubusd`/`libubus` | scripts in [compat/](compat/), not yet run |
+| Connection, lookup, object listing (incl. `prefix*` wildcards), calls | implemented |
+| Exporting objects and method handlers | implemented |
+| Events: listen (patterns), send | implemented |
+| Subscriptions and notifications (both sides) | implemented |
+| Reconnect with restoration of objects, listeners and subscriptions | implemented |
+| Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/), passing for 21.02 and 25.12 |
 
 ## Usage
 
@@ -100,12 +101,14 @@ More in [example_test.go](example_test.go) and the package documentation.
 
 ## Compatibility
 
-Target ubusd releases (to be verified by the compatibility bench):
+Verified with the compatibility bench (Go test binaries for arm64,
+arm/v7 and amd64 against ubusd, the ubus CLI and libubus built from the
+upstream commits each release packages):
 
 | OpenWrt release | Default socket path | State |
 |---|---|---|
-| 25.12 | `/var/run/ubus/ubus.sock` | planned |
-| 21.02 | `/var/run/ubus/ubus.sock` | planned |
+| 25.12 | `/var/run/ubus/ubus.sock` | verified |
+| 21.02 | `/var/run/ubus/ubus.sock` | verified |
 | 19.07 and older | `/var/run/ubus.sock` (fallback) | not targeted |
 
 Details per feature: [docs/compatibility.md](docs/compatibility.md).

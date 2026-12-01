@@ -42,7 +42,7 @@ fi
 
 qemu_for() { # goarch
 	case $1 in
-	amd64) echo "" ;;
+	amd64) echo qemu-x86_64 ;;
 	arm64) echo qemu-aarch64 ;;
 	arm) echo qemu-arm ;;
 	386) echo qemu-i386 ;;
