@@ -113,9 +113,10 @@ More in [example_test.go](example_test.go) and the package documentation.
   (replies, queued events, notifications and method calls) shares one
   budget, 4 MiB by default (`WithMemoryBudget`). Beyond it requests fail
   with `ErrMemoryBudget`, events, notifications and monitor reports are dropped and method
-  calls get the overload status, all counted in `Conn.Stats`. `CallMany`
-  and `NotifyWait` accumulate at most 1024 replies / 4 MiB
-  (`WithReplyLimits`, `ErrTooManyReplies`); `CallEach` streams without
+  calls get the overload status, all counted in `Conn.Stats`. `CallMany`,
+  `NotifyWait` and the listings of `Objects` and wildcard `Lookup`
+  accumulate at most 1024 replies / 4 MiB
+  (`WithReplyLimits`, `ErrTooManyReplies`; `Objects` returns what it got); `CallEach` streams without
   accumulating. A cancelled context ends a request at once, even with
   replies buffered.
 - **Handlers** run on a bounded worker pool (default 4 workers, queue 64).

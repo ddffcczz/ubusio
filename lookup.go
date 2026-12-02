@@ -68,6 +68,11 @@ func (c *Conn) Lookup(ctx context.Context, path string) (uint32, error) {
 // part before it, and any other pattern matches one exact path. No match
 // yields an empty list and no error.
 //
+// The number of objects and their total size are limited like call
+// results (WithReplyLimits, default 1024 objects and 4 MiB); beyond that
+// Objects returns the objects received so far together with
+// ErrTooManyReplies. Raise the limits for systems with more objects.
+//
 // On ubus releases without lookup queuing (e.g. OpenWrt 21.02) ubusd may
 // silently drop parts of very large listings; prefer prefix patterns and
 // always use a context deadline there.
@@ -80,7 +85,7 @@ func (c *Conn) Objects(ctx context.Context, pattern string) ([]ObjectInfo, error
 		if err == StatusNotFound {
 			return []ObjectInfo{}, nil
 		}
-		return nil, opError("lookup", pattern, "", err)
+		return objs, opError("lookup", pattern, "", err)
 	}
 	return objs, nil
 }
@@ -88,6 +93,7 @@ func (c *Conn) Objects(ctx context.Context, pattern string) ([]ObjectInfo, error
 func (c *Conn) lookup(ctx context.Context, s *session, path string, signatures bool) ([]ObjectInfo, error) {
 	var objs []ObjectInfo
 	var perr error
+	var bytes int
 	err := c.do(ctx, exchange{typ: msgLookup, match: peerIs(0), sess: s, build: func(m *msgBuilder) error {
 		if path != "" {
 			m.str(attrObjPath, path)
@@ -101,6 +107,11 @@ func (c *Conn) lookup(ctx context.Context, s *session, path string, signatures b
 		if !a.has[attrObjPath] || !a.has[attrObjID] {
 			return false, nil
 		}
+		// Listings are bounded like call results (WithReplyLimits).
+		bytes += m.size
+		if len(objs) >= c.opts.maxReplies || bytes > c.opts.maxReplyBytes {
+			return true, ErrTooManyReplies
+		}
 		o := ObjectInfo{Path: a.objPath, ID: a.objID, TypeID: a.objType}
 		if signatures && a.has[attrSignature] {
 			sig, err := c.parseSignature(a.signature)
@@ -113,6 +124,9 @@ func (c *Conn) lookup(ctx context.Context, s *session, path string, signatures b
 		return false, nil
 	}})
 	if err != nil {
+		if errors.Is(err, ErrTooManyReplies) {
+			return objs, err // what was collected before the limit
+		}
 		return nil, err
 	}
 	if perr != nil {

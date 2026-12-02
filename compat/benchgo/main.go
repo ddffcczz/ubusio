@@ -220,7 +220,8 @@ func lookupList() {
 		_, err := reg.AddObject(ctx, fmt.Sprintf("bench.list.%04d", i), nil)
 		must(err)
 	}
-	c := dial()
+	c, err := ubusio.Dial(ctx, ubusio.WithSocketPath(sock), ubusio.WithReplyLimits(100000, 64<<20))
+	must(err)
 	defer c.Close()
 	var s []time.Duration
 	for i := 0; i < 30; i++ {

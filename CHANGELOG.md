@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `Objects` and wildcard `Lookup` are bounded by `WithReplyLimits` like call
+  results (`ErrTooManyReplies`; `Objects` returns the objects received so
+  far). Systems with more than 1024 objects need higher limits.
+- A registration closed by its owner leaves `RestoreStatus` and is not
+  restored.
+- Closing a listener, subscriber, monitor or object discards its queued,
+  not yet started work and returns its budget; `Conn.Close` does the same
+  for everything queued, also behind a running handler.
+
 - docs/size.md and scripts/size.sh: binary size analysis. ubusio adds
   about 330 KB to a Go program that already links net and fmt; the rest of
   a standalone client is the Go runtime, net and fmt. No code change.

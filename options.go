@@ -132,8 +132,9 @@ func WithMemoryBudget(bytes int) Option {
 
 // WithReplyLimits bounds the number and total size (in bytes of message
 // data) of the replies accumulated by CallMany, CallIDMany and
-// NotifyWait; beyond them these fail with ErrTooManyReplies. CallEach is
-// not limited by them since it does not accumulate.
+// NotifyWait and of the objects listed by Objects and wildcard Lookup;
+// beyond them these fail with ErrTooManyReplies. CallEach is not limited
+// by them since it does not accumulate.
 func WithReplyLimits(maxReplies, maxBytes int) Option {
 	return func(o *options) {
 		if maxReplies > 0 {

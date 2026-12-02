@@ -165,3 +165,41 @@ func TestMemoryBudgetEvents(t *testing.T) {
 	close(block)
 	waitFor(t, func() bool { return a.Stats().BufferedBytes == 0 })
 }
+
+// Listings are bounded by WithReplyLimits like call results.
+func TestObjectsRespectReplyLimits(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	reg := dialT(t, srv)
+	for i := 0; i < 30; i++ {
+		if _, err := reg.AddObject(ctx, "list."+strings.Repeat("a", 5)+string(rune('a'+i%26))+string(rune('a'+i/26)), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// At the limit: fine.
+	c := dialT(t, srv, WithReplyLimits(30, 0))
+	if objs, err := c.Objects(ctx, "list.*"); err != nil || len(objs) != 30 {
+		t.Fatalf("at the limit: %d %v", len(objs), err)
+	}
+	// One over: the objects received so far come with the error.
+	c = dialT(t, srv, WithReplyLimits(29, 0))
+	objs, err := c.Objects(ctx, "list.*")
+	if !errors.Is(err, ErrTooManyReplies) || len(objs) != 29 {
+		t.Fatalf("count limit: %d %v", len(objs), err)
+	}
+	// The byte limit.
+	c = dialT(t, srv, WithReplyLimits(1000, 300))
+	objs, err = c.Objects(ctx, "")
+	if !errors.Is(err, ErrTooManyReplies) || len(objs) == 0 || len(objs) >= 30 {
+		t.Fatalf("byte limit: %d %v", len(objs), err)
+	}
+	// A wildcard Lookup that would need more replies fails with it too,
+	// and the connection stays usable.
+	if _, err := c.Lookup(ctx, "list.*"); !errors.Is(err, ErrTooManyReplies) {
+		t.Fatalf("lookup: %v", err)
+	}
+	if _, err := c.Objects(ctx, "list.aaaaaa"); err != nil {
+		t.Fatalf("after the limit: %v", err)
+	}
+	waitFor(t, func() bool { return c.Stats().BufferedBytes == 0 })
+}

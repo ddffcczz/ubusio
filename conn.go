@@ -729,7 +729,8 @@ func (r *request) release() {
 	r.mu.Unlock()
 }
 
-// ErrTooManyReplies is returned by CallMany, CallIDMany and NotifyWait
+// ErrTooManyReplies is returned by CallMany, CallIDMany, NotifyWait,
+// Objects and wildcard Lookup
 // when the replies exceed WithReplyLimits.
 var ErrTooManyReplies = errors.New("ubusio: too many replies")
 
