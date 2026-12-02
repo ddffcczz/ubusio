@@ -11,7 +11,7 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 
 ## Status
 
-**Pre-release.** The API may still change until v0.1.0. All features
+**Pre-1.0.** The API may still change before v1.0.0. All features
 below are implemented, covered by unit tests against an in-process
 stand-in for ubusd, and verified against the real ubusd, ubus CLI and
 libubus of OpenWrt 21.02 and 25.12 on arm64, arm/v7 and amd64 (see
