@@ -243,12 +243,14 @@ func TestNoDialsAfterShutdown(t *testing.T) {
 	waitFor(t, func() bool { return c.ID() == 0 && srv.DialCount() >= 2 })
 	pending := make(chan error, 1)
 	go func() { _, err := c.Lookup(ctx, "x"); pending <- err }()
-	before := srv.DialCount()
+	before, start := srv.DialCount(), time.Now()
 	time.Sleep(200 * time.Millisecond)
 	// The waiting request does not make the dialing faster: one attempt
-	// per backoff period at most.
-	if n := srv.DialCount() - before; n > 12 {
-		t.Fatalf("%d dials in 200ms with a 20ms backoff", n)
+	// per backoff period (16ms with the largest jitter) at most, however
+	// long a loaded machine slept.
+	n := srv.DialCount() - before
+	if most := int(time.Since(start)/(16*time.Millisecond)) + 2; n > most {
+		t.Fatalf("%d dials in %v with a 20ms backoff", n, time.Since(start))
 	}
 	if err := recvErr(t, shutdownAsync(c, ctx), "Shutdown"); err != nil {
 		t.Fatal(err)
@@ -256,6 +258,8 @@ func TestNoDialsAfterShutdown(t *testing.T) {
 	if err := recvErr(t, pending, "pending request"); !errors.Is(err, ErrShuttingDown) && !errors.Is(err, ErrClosed) {
 		t.Fatalf("pending request: %v", err)
 	}
+	// The daemon counts a connection when it gets round to accepting it.
+	time.Sleep(100 * time.Millisecond)
 	after := srv.DialCount()
 	time.Sleep(200 * time.Millisecond)
 	if n := srv.DialCount(); n != after {

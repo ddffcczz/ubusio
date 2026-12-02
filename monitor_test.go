@@ -135,7 +135,8 @@ func TestMonitorFilters(t *testing.T) {
 func TestMonitorRestoredAfterReconnect(t *testing.T) {
 	srv := startServer(t)
 	ctx := ctxT(t)
-	mc := dialT(t, srv, fastBackoff())
+	reconnected := make(chan error, 4)
+	mc := dialT(t, srv, fastBackoff(), OnReconnect(func(_ *Conn, err error) { reconnected <- err }))
 	events := make(chan MonitorEvent, 256)
 	mon, err := mc.Monitor(ctx, func(ev MonitorEvent) { events <- ev })
 	if err != nil {
@@ -143,7 +144,15 @@ func TestMonitorRestoredAfterReconnect(t *testing.T) {
 	}
 	srv = restart(t, srv)
 	other := dialT(t, srv)
-	waitFor(t, func() bool { return mc.ID() != 0 && len(mc.RestoreStatus()) == 0 })
+	// Not mc.ID(): right after the restart the loss may not be noticed yet.
+	select {
+	case err := <-reconnected:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("no reconnect")
+	}
 	if err := other.Send(ctx, "after", nil); err != nil {
 		t.Fatal(err)
 	}
