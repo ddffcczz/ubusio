@@ -38,7 +38,7 @@ dial) and `fmt` (+260 KB), not because of ubusio.
 
 | Lever | Saves (arm64 / mipsle) | Risk | Recommendation |
 |---|---|---|---|
-| `-ldflags='-s -w'` | already applied above (without them: roughly +40% for the symbol and DWARF tables) | none | always |
+| `-ldflags='-s -w'` | already applied above (without them `minicall` is 3,734,377 bytes on arm64, +50%) | none | always |
 | `-trimpath`, `-buildvcs=false` | 0 within the 64 KiB granularity | none | use for reproducibility, not for size |
 | Build tags for monitor, fd, struct reflection | ~0 for programs that do not call them (the linker prunes them); 6 KB + 3 KB + part of 26 KB otherwise | tag matrix to test; API differs by tag | do not |
 | Replace `math/rand` (jitter of the reconnect backoff) by `hash/maphash` | 4 KB in a program that links `net` (net already links `math/rand`); 66 KB in a program without `net` | low | not done: nothing to gain next to `net` |
