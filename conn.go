@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -45,6 +46,7 @@ type Conn struct {
 	watcher   *Listener
 
 	budget budget
+	fds    fdTracker
 
 	restoreMu     sync.Mutex
 	restoreFailed []*restoreItem
@@ -214,6 +216,7 @@ func (c *Conn) Close() error {
 
 func (c *Conn) shutdown() {
 	c.handlerCancel()
+	c.fds.closeAll()
 	c.worker.stop()
 }
 
@@ -319,6 +322,8 @@ type exchange struct {
 	// sess pins the exchange to a session (used while restoring state
 	// after a reconnect); nil means the current session.
 	sess *session
+	// fd is sent with the message (SCM_RIGHTS).
+	fd *os.File
 }
 
 // roundTrip runs a standard exchange on the current session.
@@ -365,7 +370,7 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	if err != nil {
 		return err
 	}
-	if err := s.write(ctx, frame); err != nil {
+	if err := s.write(ctx, frame, x.fd); err != nil {
 		return err
 	}
 	if req == nil {
@@ -377,6 +382,9 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 			return err
 		}
 		done, err := x.handle(s, msg)
+		if msg.fd != nil {
+			c.dropFD(msg) // the handler did not take it
+		}
 		if done || err != nil {
 			// Unless the final status arrived, more replies may still
 			// come for this sequence number.
@@ -388,12 +396,12 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 
 // sendFrame writes a reply-less frame on a session (replies to incoming
 // requests).
-func (s *session) sendFrame(ctx context.Context, m *msgBuilder) error {
+func (s *session) sendFrame(ctx context.Context, m *msgBuilder, fd *os.File) error {
 	frame, err := m.finish(s.c.opts.maxMessageSize)
 	if err != nil {
 		return err
 	}
-	return s.write(ctx, frame)
+	return s.write(ctx, frame, fd)
 }
 
 // replyStatus extracts the status of a STATUS message.
@@ -553,7 +561,7 @@ const staleSeqTTL = 2 * time.Minute
 
 // write sends one complete frame. A write interrupted after part of the
 // frame went out desynchronises the stream, so the session is closed.
-func (s *session) write(ctx context.Context, frame []byte) error {
+func (s *session) write(ctx context.Context, frame []byte, fd *os.File) error {
 	select {
 	case s.wlock <- struct{}{}:
 	case <-ctx.Done():
@@ -577,12 +585,21 @@ func (s *session) write(ctx context.Context, frame []byte) error {
 		s.nc.SetWriteDeadline(time.Unix(1, 0))
 		close(fired)
 	})
-	n, err := s.nc.Write(frame)
+	var n int
+	var err error
+	if fd == nil {
+		n, err = s.nc.Write(frame)
+	} else {
+		n, err = writeWithFD(s.nc, frame, fd)
+	}
 	if !stop() {
 		<-fired
 	}
 	if err == nil {
 		return nil
+	}
+	if n == 0 && (err == ErrInvalidFD || err == ErrFDUnsupported) {
+		return err // nothing was written; the session is fine
 	}
 	if n > 0 {
 		s.close(ErrConnectionLost)
@@ -605,12 +622,23 @@ func (s *session) write(ctx context.Context, frame []byte) error {
 func (s *session) readLoop() {
 	defer close(s.readerDone)
 	var hb [frameHeaderLen]byte
+	oob := newOOB()
 	for {
-		h, body, err := readFrame(s.nc, hb[:], s.c.opts.maxMessageSize)
+		h, body, fd, err := readFrameConn(s.nc, hb[:], oob, s.c.opts.maxMessageSize)
 		if err != nil {
 			s.close(ErrConnectionLost)
 			s.c.lost(s, err)
 			return
+		}
+		if fd != nil {
+			// Only requests and final statuses carry descriptors in
+			// ubus (libubus ignores the others).
+			if h.typ == msgStatus || h.typ == msgInvoke {
+				s.c.fds.track(fd)
+			} else {
+				fd.Close()
+				fd = nil
+			}
 		}
 		if h.typ == msgMonitor {
 			// Monitor messages use their own attribute numbering.
@@ -618,7 +646,7 @@ func (s *session) readLoop() {
 			continue
 		}
 		attrs, perr := parseAttrs(body)
-		m := &message{header: h, attrs: attrs, size: len(body)}
+		m := &message{header: h, attrs: attrs, size: len(body), fd: fd}
 		switch h.typ {
 		case msgStatus, msgData:
 			s.deliver(m, perr)
@@ -626,6 +654,9 @@ func (s *session) readLoop() {
 			if perr == nil {
 				s.c.incoming(s, m)
 			}
+		}
+		if h.typ != msgStatus && m.fd != nil {
+			s.c.dropFD(m) // not taken by anybody
 		}
 	}
 }
@@ -635,9 +666,11 @@ func (s *session) deliver(m *message, perr error) {
 	r := s.reqs[m.seq]
 	s.mu.Unlock()
 	if r == nil || !r.match(m.peer) {
+		s.c.dropFD(m)
 		return
 	}
 	if perr != nil {
+		s.c.dropFD(m)
 		r.fail(perr)
 		return
 	}
@@ -666,6 +699,9 @@ func (r *request) release() {
 	r.mu.Lock()
 	r.c.budget.give(r.bytes)
 	r.bytes = 0
+	for _, m := range r.queue {
+		r.c.dropFD(m)
+	}
 	r.queue = nil
 	if r.err == nil {
 		r.err = ErrClosed // late pushes are dropped
@@ -681,8 +717,10 @@ func (r *request) push(m *message) {
 	r.mu.Lock()
 	switch {
 	case r.err != nil:
+		r.c.dropFD(m)
 	case !r.c.reserve(cost(m.size)):
 		r.err = ErrMemoryBudget
+		r.c.dropFD(m)
 	default:
 		r.queue = append(r.queue, m)
 		r.bytes += cost(m.size)

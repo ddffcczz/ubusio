@@ -11,6 +11,8 @@
  *   last                  returns the last notification and event seen
  *   send {"type": s}      emits event s with {"from": "c"}
  *   stream {"n": n, "size": m}  sends n replies {"i": k, "s": <m bytes>}
+ *   fdwrite               writes "c-peer" to the descriptor the caller sent
+ *   fdpipe                replies with the read end of a pipe holding "c-pipe"
  *
  * and listens for events matching "compat.ev.*".
  *
@@ -74,6 +76,40 @@ static int m_echo(struct ubus_context *c, struct ubus_object *obj,
 		  struct blob_attr *msg)
 {
 	return ubus_send_reply(c, req, msg);
+}
+
+static int m_fdwrite(struct ubus_context *c, struct ubus_object *obj,
+		     struct ubus_request_data *req, const char *method,
+		     struct blob_attr *msg)
+{
+	int fd = ubus_request_get_caller_fd(req);
+
+	if (fd < 0)
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	if (write(fd, "c-peer", 6) != 6) {
+		close(fd);
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	}
+	close(fd);
+	return 0;
+}
+
+static int m_fdpipe(struct ubus_context *c, struct ubus_object *obj,
+		    struct ubus_request_data *req, const char *method,
+		    struct blob_attr *msg)
+{
+	int p[2];
+
+	if (pipe(p))
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	if (write(p[1], "c-pipe", 6) != 6) {
+		close(p[0]);
+		close(p[1]);
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	}
+	close(p[1]);
+	ubus_request_set_fd(c, req, p[0]); /* closed by libubus after sending */
+	return 0;
 }
 
 static int m_multi(struct ubus_context *c, struct ubus_object *obj,
@@ -269,6 +305,8 @@ static const struct ubus_method compat_methods[] = {
 	UBUS_METHOD_NOARG("last", m_last),
 	UBUS_METHOD("send", m_send, send_policy),
 	UBUS_METHOD("stream", m_stream, stream_policy),
+	UBUS_METHOD_NOARG("fdwrite", m_fdwrite),
+	UBUS_METHOD_NOARG("fdpipe", m_fdpipe),
 };
 
 static struct ubus_object_type compat_type =

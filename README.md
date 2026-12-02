@@ -30,6 +30,7 @@ libubus of OpenWrt 21.02 and 25.12 on arm64, arm/v7 and amd64 (see
 | Exporting objects and method handlers | implemented |
 | Events: listen (patterns), send | implemented |
 | Subscriptions and notifications (both sides) | implemented |
+| File descriptor passing (SCM_RIGHTS) | implemented, stand-in tests; real-daemon scenario in [compat/](compat/) not yet run |
 | Traffic monitor (`ubus monitor`, root only) | implemented, stand-in tests; real-daemon scenario in [compat/](compat/) not yet run |
 | Reconnect with restoration of objects, listeners and subscriptions | implemented |
 | Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/), passing for 21.02 and 25.12 |
@@ -72,6 +73,9 @@ mon, err := conn.Monitor(ctx, func(ev ubusio.MonitorEvent) {
 	fmt.Println(ev.Client, ev.Type, ev.ToClient, ev.Path, ev.Method, ev.Data)
 }, ubusio.MonitorTypes(ubusio.MessageInvoke), ubusio.MonitorExcludeSelf())
 defer mon.Close()
+
+// A descriptor goes with the call; the method may return one too.
+_, replyFD, err := conn.CallFD(ctx, "demo", "upload", nil, os.Stdin)
 
 sub, err := conn.NewSubscriber(ctx, func(ctx context.Context, n *ubusio.Request) error {
 	return nil
@@ -147,7 +151,10 @@ More in [example_test.go](example_test.go) and the package documentation.
   subscriptions do so when `ubus.object.add` announces the object).
   Path subscriptions made here re-resolve the path and resubscribe when
   the remote service restarts.
-- **Not supported:** file descriptor passing, libubus channels.
+- **File descriptors.** `CallFD` and `Request.TakeFD`/`SetReplyFD` pass
+  one descriptor with a call and one with the final status (SCM_RIGHTS);
+  see [docs/fd.md](docs/fd.md).
+- **Not supported:** libubus channels.
 
 ## Goals
 

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -914,4 +915,52 @@ func TestCompatMonitor(t *testing.T) {
 		}
 	})
 	mon.Close()
+}
+
+// TestCompatFD passes descriptors in both directions with the C peer
+// (ubus_request_get_caller_fd / ubus_request_set_fd).
+func TestCompatFD(t *testing.T) {
+	b := newBench(t, "")
+	c := b.dial()
+	cx := ctx(t)
+
+	// Go -> C: the peer writes to the pipe we pass.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, fd, err := c.CallFD(cx, "compat.c", "fdwrite", nil, w); err != nil || fd != nil {
+		t.Fatal(err, fd)
+	}
+	w.Close()
+	buf := make([]byte, 6)
+	r.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(r, buf); err != nil || string(buf) != "c-peer" {
+		t.Fatalf("%q %v", buf, err)
+	}
+
+	// C -> Go: the peer sends the read end of a pipe with the status.
+	_, fd, err := c.CallFD(cx, "compat.c", "fdpipe", nil, nil)
+	if err != nil || fd == nil {
+		t.Fatal(err, fd)
+	}
+	defer fd.Close()
+	fd.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(fd, buf); err != nil || string(buf) != "c-pipe" {
+		t.Fatalf("%q %v", buf, err)
+	}
+
+	// The peer ignores a descriptor sent to a method that does not take
+	// it, and the call still succeeds.
+	r2, w2, _ := os.Pipe()
+	defer r2.Close()
+	if _, _, err := c.CallFD(cx, "compat.c", "echo", nil, w2); err != nil {
+		t.Fatal(err)
+	}
+	w2.Close()
+	r2.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := r2.Read(buf); err != io.EOF {
+		t.Fatalf("descriptor kept open by the peer: %d %v", n, err)
+	}
 }

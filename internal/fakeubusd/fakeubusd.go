@@ -11,10 +11,12 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
 	"github.com/ddffcczz/ubusio/internal/blob"
@@ -96,7 +98,7 @@ type client struct {
 	nc   net.Conn
 	mu   sync.Mutex
 	cond *sync.Cond
-	txq  [][]byte
+	txq  []txItem
 	txl  int
 	dead bool
 }
@@ -106,6 +108,29 @@ type client struct {
 type monitor struct {
 	c   *client
 	seq uint16
+}
+
+// txItem is a queued frame with the descriptor to send with it (ubusd
+// passes at most one, attached to the first bytes of the message).
+type txItem struct {
+	f  []byte
+	fd *os.File
+}
+
+// fdBox holds a descriptor received with a message until a handler
+// takes it; whatever is left is closed after the message was handled.
+type fdBox struct{ f *os.File }
+
+func (b *fdBox) take() *os.File {
+	f := b.f
+	b.f = nil
+	return f
+}
+
+func (b *fdBox) close() {
+	if f := b.take(); f != nil {
+		f.Close()
+	}
 }
 
 type object struct {
@@ -240,22 +265,28 @@ func (s *Server) newID() uint32 {
 	}
 }
 
-func (c *client) send(f []byte) {
+func (c *client) send(f []byte) { c.sendFD(f, nil) }
+
+// sendFD queues f; fd (nil for none) is passed with it and closed after
+// sending, or when the frame is dropped.
+func (c *client) sendFD(f []byte, fd *os.File) {
 	c.srv.report(c, f[1], binary.BigEndian.Uint16(f[2:]), binary.BigEndian.Uint32(f[4:]), f[12:], true)
-	c.sendRaw(f)
+	c.sendRawFD(f, fd)
 }
 
 // sendRaw queues a frame without reporting it to monitors.
-func (c *client) sendRaw(f []byte) {
+func (c *client) sendRaw(f []byte) { c.sendRawFD(f, nil) }
+
+func (c *client) sendRawFD(f []byte, fd *os.File) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dead {
+	if c.dead || int64(c.txl+len(f)) > c.srv.txQueueLimit.Load() {
+		if fd != nil {
+			fd.Close() // dropped silently
+		}
 		return
 	}
-	if int64(c.txl+len(f)) > c.srv.txQueueLimit.Load() {
-		return // dropped silently
-	}
-	c.txq = append(c.txq, f)
+	c.txq = append(c.txq, txItem{f, fd})
 	c.txl += len(f)
 	c.cond.Signal()
 }
@@ -271,15 +302,30 @@ func (c *client) writer() {
 			c.mu.Unlock()
 			return
 		}
-		f := c.txq[0]
+		it := c.txq[0]
 		c.txq = c.txq[1:]
-		c.txl -= len(f)
+		c.txl -= len(it.f)
 		c.mu.Unlock()
-		if _, err := c.nc.Write(f); err != nil {
+		if err := c.write(it); err != nil {
 			c.kill()
 			return
 		}
 	}
+}
+
+// write sends one frame, with its descriptor on the first sendmsg.
+func (c *client) write(it txItem) error {
+	if it.fd == nil {
+		_, err := c.nc.Write(it.f)
+		return err
+	}
+	defer it.fd.Close()
+	uc := c.nc.(*net.UnixConn)
+	n, _, err := uc.WriteMsgUnix(it.f, syscall.UnixRights(int(it.fd.Fd())), nil)
+	if err == nil && n < len(it.f) {
+		_, err = uc.Write(it.f[n:])
+	}
+	return err
 }
 
 func (c *client) kill() {
@@ -289,6 +335,12 @@ func (c *client) kill() {
 		return
 	}
 	c.dead = true
+	for _, it := range c.txq {
+		if it.fd != nil {
+			it.fd.Close()
+		}
+	}
+	c.txq = nil
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	c.nc.Close()
@@ -299,15 +351,19 @@ func (c *client) reader() {
 	defer c.srv.dropClient(c)
 	hdr := make([]byte, 12)
 	for {
-		if _, err := io.ReadFull(c.nc, hdr); err != nil {
+		fd, err := c.readHeader(hdr)
+		if err != nil {
 			return
 		}
+		box := &fdBox{f: fd}
 		_, _, n := blob.ParseHeader(hdr[8:])
 		if n < 4 || blob.Pad(n) > MaxMsgLen {
+			box.close()
 			return // ubusd drops the client
 		}
 		body := make([]byte, n-4)
 		if _, err := io.ReadFull(c.nc, body); err != nil {
+			box.close()
 			return
 		}
 		typ := hdr[1]
@@ -315,11 +371,49 @@ func (c *client) reader() {
 		peer := binary.BigEndian.Uint32(hdr[4:])
 		attrs := map[uint8][]byte{}
 		if blob.Walk(body, func(a blob.Attr) error { attrs[a.ID] = a.Data; return nil }) != nil {
+			box.close()
 			continue
 		}
 		c.srv.report(c, typ, seq, peer, body, false)
-		c.srv.handle(c, typ, seq, peer, body, attrs)
+		c.srv.handle(c, typ, seq, peer, body, attrs, box)
 	}
+}
+
+// readHeader reads the message header and the descriptor that came with
+// it, if any (SCM_RIGHTS, attached to the first bytes).
+func (c *client) readHeader(hdr []byte) (*os.File, error) {
+	uc := c.nc.(*net.UnixConn)
+	oob := make([]byte, syscall.CmsgSpace(4))
+	var fd *os.File
+	for n := 0; n < len(hdr); {
+		m, oobn, _, _, err := uc.ReadMsgUnix(hdr[n:], oob)
+		if oobn > 0 {
+			if msgs, perr := syscall.ParseSocketControlMessage(oob[:oobn]); perr == nil {
+				for i := range msgs {
+					fds, _ := syscall.ParseUnixRights(&msgs[i])
+					for _, v := range fds {
+						f := os.NewFile(uintptr(v), "fake-fd")
+						if fd == nil {
+							fd = f
+						} else {
+							f.Close()
+						}
+					}
+				}
+			}
+		}
+		n += m
+		if err == nil && m == 0 {
+			err = io.EOF
+		}
+		if err != nil {
+			if fd != nil {
+				fd.Close()
+			}
+			return nil, err
+		}
+	}
+	return fd, nil
 }
 
 func (s *Server) dropClient(c *client) {
@@ -389,9 +483,11 @@ func status(c *client, seq uint16, peer uint32, st uint32) {
 
 // --- protocol ---
 
-func (s *Server) handle(c *client, typ uint8, seq uint16, peer uint32, body []byte, a map[uint8][]byte) {
+func (s *Server) handle(c *client, typ uint8, seq uint16, peer uint32, body []byte, a map[uint8][]byte, fd *fdBox) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Like ubusd, keep descriptors only of INVOKE and STATUS messages.
+	defer fd.close()
 	var st uint32
 	switch typ {
 	case msgPing:
@@ -403,12 +499,12 @@ func (s *Server) handle(c *client, typ uint8, seq uint16, peer uint32, body []by
 	case msgRemoveObject:
 		st = s.handleRemove(c, seq, peer, a)
 	case msgInvoke:
-		st = s.invoke(c, seq, peer, a)
+		st = s.invoke(c, seq, peer, a, fd)
 		if st == 0 {
 			return
 		}
 	case msgStatus, msgData:
-		s.response(c, typ, seq, peer, body, a)
+		s.response(c, typ, seq, peer, body, a, fd)
 		return
 	case msgSubscribe:
 		st = s.subscribe(c, a)
@@ -550,7 +646,7 @@ func (s *Server) removeObject(o *object) {
 	}
 }
 
-func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte) uint32 {
+func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte, fd *fdBox) uint32 {
 	id, ok := u32(a[attrObjID])
 	m, hasM := a[attrMethod]
 	if !ok || !hasM {
@@ -590,7 +686,7 @@ func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte) 
 	if o == nil || o.owner == nil {
 		return stNotFound
 	}
-	o.owner.send(frame(msgInvoke, seq, c.id, s.invokeAttrs(o, method, a[attrData], false)))
+	o.owner.sendFD(frame(msgInvoke, seq, c.id, s.invokeAttrs(o, method, a[attrData], false)), fd.take())
 	return 0
 }
 
@@ -612,7 +708,7 @@ func (s *Server) invokeAttrs(o *object, method string, data []byte, noReply bool
 	return b
 }
 
-func (s *Server) response(c *client, typ uint8, seq uint16, peer uint32, body []byte, a map[uint8][]byte) {
+func (s *Server) response(c *client, typ uint8, seq uint16, peer uint32, body []byte, a map[uint8][]byte, fd *fdBox) {
 	id, ok := u32(a[attrObjID])
 	if !ok {
 		return
@@ -631,7 +727,10 @@ func (s *Server) response(c *client, typ uint8, seq uint16, peer uint32, body []
 	if dst == nil {
 		return
 	}
-	dst.send(frame(typ, seq, id, attrs(body)))
+	if typ != msgStatus {
+		fd.close() // ubusd keeps descriptors of statuses only
+	}
+	dst.sendFD(frame(typ, seq, id, attrs(body)), fd.take())
 }
 
 func (s *Server) subscribe(c *client, a map[uint8][]byte) uint32 {

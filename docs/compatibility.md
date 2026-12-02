@@ -19,6 +19,7 @@ Reference versions (upstream git commits as packaged by the releases):
 | Caller user/group in INVOKE | sent by ubusd | sent by ubusd | exposed to handlers when present |
 | Status codes 0–10 | yes | yes | typed errors |
 | Status codes 11–13 (NO_MEMORY, PARSE_ERROR, SYSTEM_ERROR) | no | yes | unknown codes map to a generic status error; codes sent by our handlers are configurable |
+| File descriptors (SCM_RIGHTS, one per message, with INVOKE and STATUS only) | identical; daemon/client cleanup of unowned descriptors is less thorough in 21.02 | identical | `Conn.CallFD`, `Request.TakeFD`/`SetReplyFD`, see [fd.md](fd.md) |
 | Channels (client id 1, fd-passed peer sockets) | no | libubus only | not used |
 | Max message size | 1 MiB (`blob_pad_len`) | 1 MiB | checked before send |
 | Client tx queue limit | 1 MiB, header bytes not counted | 1 MiB incl. headers | messages beyond it are dropped silently by ubusd; requests rely on context deadlines |

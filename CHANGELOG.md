@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- File descriptor passing (SCM_RIGHTS): `Conn.CallFD`/`CallIDFD` send a
+  descriptor with a call and return the one attached to the final status;
+  `Request.TakeFD` and `Request.SetReplyFD` on the handler side.
+  Descriptors are tracked and closed on every drop path and on
+  `Conn.Close`. The receive path reads message headers with `recvmsg`
+  (about 10% per small message in a loopback benchmark). Stand-in tests
+  only; `TestCompatFD` has not been run against the real ubusd.
+
 - `Conn.Monitor`: support for the ubus monitor interface (`ubus monitor`):
   typed `MonitorEvent`s with decoded message attributes, filters, bounded
   queue with drop counting (`Monitor.Dropped`,

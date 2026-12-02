@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/ddffcczz/ubusio/internal/blob"
 )
@@ -80,6 +81,10 @@ type message struct {
 	header
 	attrs msgAttrs
 	size  int // body length in bytes
+	// fd is the descriptor that came with a STATUS or INVOKE message. It
+	// is tracked by Conn.fds until it is handed to its consumer or
+	// dropped.
+	fd *os.File
 }
 
 // msgAttrs holds the parsed top-level attributes of a message. has records
@@ -161,6 +166,12 @@ func readFrame(r io.Reader, hdrBuf []byte, maxSize int) (header, []byte, error) 
 	if _, err := io.ReadFull(r, hdrBuf[:frameHeaderLen]); err != nil {
 		return header{}, nil, err
 	}
+	return finishFrame(r, hdrBuf, maxSize)
+}
+
+// finishFrame parses the message header in hdrBuf and reads the rest of
+// the message from r.
+func finishFrame(r io.Reader, hdrBuf []byte, maxSize int) (header, []byte, error) {
 	h := header{
 		typ:  hdrBuf[1],
 		seq:  binary.BigEndian.Uint16(hdrBuf[2:]),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,8 @@ type Request struct {
 	mu       sync.Mutex
 	deferred bool
 	done     bool
+	fd       *os.File // descriptor sent by the caller (see TakeFD)
+	replyFD  *os.File // duplicate to send with the final status
 }
 
 // ErrAlreadyCompleted is returned by Reply and Complete after the
@@ -75,7 +78,7 @@ func (r *Request) Reply(data any) error {
 	if err := m.nested(attrData, func(b []byte) ([]byte, error) { return blobmsg.AppendTable(b, data) }); err != nil {
 		return err
 	}
-	return r.send(m)
+	return r.send(m, nil)
 }
 
 // Defer marks the request as answered later: the handler's return value
@@ -95,24 +98,29 @@ func (r *Request) Complete(err error) error {
 		return ErrAlreadyCompleted
 	}
 	r.done = true
+	fd := r.replyFD
+	r.replyFD = nil
+	if fd != nil {
+		defer r.sess.c.fds.drop(fd)
+	}
 	if r.NoReply {
 		return nil
 	}
-	return r.sendStatus(statusOf(err))
+	return r.sendStatus(statusOf(err), fd)
 }
 
-func (r *Request) sendStatus(st Status) error {
+func (r *Request) sendStatus(st Status, fd *os.File) error {
 	m := newMsg(msgStatus, r.seq, r.CallerID)
 	m.u32(attrObjID, r.objID)
 	m.u32(attrStatus, uint32(st))
-	return r.send(m)
+	return r.send(m, fd)
 }
 
-func (r *Request) send(m *msgBuilder) error {
+func (r *Request) send(m *msgBuilder, fd *os.File) error {
 	c := r.sess.c
 	ctx, cancel := c.withTimeout(context.Background())
 	defer cancel()
-	if err := r.sess.sendFrame(ctx, m); err != nil {
+	if err := r.sess.sendFrame(ctx, m, fd); err != nil {
 		if errors.Is(err, ErrMessageTooLarge) {
 			return err
 		}
@@ -610,6 +618,7 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 		return
 	}
 	req := newIncoming(s, m)
+	req.fd = m.fd
 	data := m.attrs.data
 	size := cost(len(data))
 	if !c.reserve(size) {
@@ -621,12 +630,15 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 		c.budget.give(size)
 		c.stats.overloadedCalls.Add(1)
 		c.replyAsync(s, m, c.opts.overloadStatus)
+		return
 	}
+	m.fd = nil // owned by the request now
 }
 
 // runHandler decodes the request data and runs h, then completes the
 // request unless it was deferred.
 func (c *Conn) runHandler(h Handler, req *Request, data []byte) {
+	defer req.closeCallerFD()
 	args, err := c.decoder.DecodeTable(data)
 	if err != nil {
 		req.Complete(StatusInvalidArgument)
@@ -666,6 +678,6 @@ func (c *Conn) replyAsync(s *session, m *message, st Status) {
 	req := newIncoming(s, m)
 	go func() {
 		defer func() { <-c.statusSem }()
-		req.sendStatus(st)
+		req.sendStatus(st, nil)
 	}()
 }
