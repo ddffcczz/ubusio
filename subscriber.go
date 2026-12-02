@@ -312,8 +312,11 @@ func (c *Conn) Subscribe(ctx context.Context, path string, h Handler, opts ...Su
 	return s, nil
 }
 
-// Close removes the subscriber and all its subscriptions. It is
-// idempotent; a closed subscriber is not restored after a reconnect.
+// Close ends the subscriptions and removes the subscriber. It is
+// idempotent; a closed subscriber is not restored after a reconnect. It
+// does not wait for handlers and may be called from one: no new handler
+// call starts after Close returns, one in progress may finish, and queued
+// notifications are discarded.
 func (s *Subscriber) Close() error {
 	if s.closed.Swap(true) {
 		return nil

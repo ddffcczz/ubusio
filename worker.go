@@ -1,6 +1,10 @@
 package ubusio
 
-import "sync"
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+)
 
 // job is a unit of handler work. drop, if set, is called instead of run
 // when the job is discarded without running (the pool stopped or the
@@ -9,11 +13,73 @@ import "sync"
 type job struct {
 	run  func()
 	drop func()
+	// counted is the pool whose work counter this job is part of (user
+	// handler work, which Conn.Shutdown waits for); nil for the pool's
+	// own bookkeeping jobs.
+	counted *workerPool
 }
 
 func (j job) discard() {
 	if j.drop != nil {
 		j.drop()
+	}
+	j.finish()
+}
+
+// finish ends the job's share of the work counter.
+func (j job) finish() {
+	if j.counted != nil {
+		j.counted.work.done()
+	}
+}
+
+// tracker counts outstanding work and lets Shutdown wait for it to reach
+// zero.
+type tracker struct {
+	n       atomic.Int64
+	waiting atomic.Bool
+	mu      sync.Mutex
+	waiters []chan struct{}
+}
+
+func (t *tracker) add() { t.n.Add(1) }
+
+func (t *tracker) done() {
+	if t.n.Add(-1) == 0 && t.waiting.Load() {
+		t.mu.Lock()
+		for _, w := range t.waiters {
+			close(w)
+		}
+		t.waiters = nil
+		t.waiting.Store(false)
+		t.mu.Unlock()
+	}
+}
+
+// wait returns nil when no work is outstanding, ctx.Err() when ctx ends
+// first, and nil when stop is closed.
+func (t *tracker) wait(ctx context.Context, stop <-chan struct{}) error {
+	for {
+		t.mu.Lock()
+		if t.n.Load() == 0 {
+			t.mu.Unlock()
+			return nil
+		}
+		w := make(chan struct{})
+		t.waiters = append(t.waiters, w)
+		t.waiting.Store(true)
+		t.mu.Unlock()
+		// done() may have run between the check and the registration.
+		if t.n.Load() == 0 {
+			return nil
+		}
+		select {
+		case <-w:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stop:
+			return nil
+		}
 	}
 }
 
@@ -28,6 +94,9 @@ type workerPool struct {
 	stopped bool
 	stopCh  chan struct{}
 	queues  map[*orderedQueue]struct{} // open ordered queues
+
+	// work counts user handler work: running, queued and deferred.
+	work tracker
 }
 
 func newWorkerPool(workers, queue int) *workerPool {
@@ -51,6 +120,7 @@ func (p *workerPool) run() {
 				return
 			}
 			j.run()
+			j.finish()
 		case <-p.stopCh:
 			return
 		}
@@ -66,9 +136,27 @@ func (p *workerPool) trySubmit(run, drop func()) bool {
 		return false
 	}
 	select {
-	case p.jobs <- job{run, drop}:
+	case p.jobs <- job{run: run, drop: drop}:
 		return true
 	default:
+		return false
+	}
+}
+
+// trySubmitWork is trySubmit for user handler work: the job is counted
+// until it has run or been discarded.
+func (p *workerPool) trySubmitWork(run, drop func()) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return false
+	}
+	p.work.add()
+	select {
+	case p.jobs <- job{run: run, drop: drop, counted: p}:
+		return true
+	default:
+		p.work.done()
 		return false
 	}
 }
@@ -160,12 +248,14 @@ func (q *orderedQueue) submit(run, drop func()) bool {
 	if q.closed || len(q.pending) >= q.limit {
 		return false
 	}
-	q.pending = append(q.pending, job{run, drop})
+	q.pool.work.add()
+	q.pending = append(q.pending, job{run: run, drop: drop, counted: q.pool})
 	if q.running {
 		return true
 	}
 	if !q.pool.trySubmit(q.drain, q.discardAll) {
 		q.pending = q.pending[:len(q.pending)-1]
+		q.pool.work.done()
 		return false
 	}
 	q.running = true
@@ -218,5 +308,6 @@ func (q *orderedQueue) drain() {
 		q.pending = q.pending[1:]
 		q.mu.Unlock()
 		j.run()
+		j.finish()
 	}
 }

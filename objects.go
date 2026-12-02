@@ -51,6 +51,7 @@ type Request struct {
 
 	mu       sync.Mutex
 	deferred bool
+	counted  bool // a deferred request counted in the work tracker
 	done     bool
 	fd       *os.File // descriptor sent by the caller (see TakeFD)
 	replyFD  *os.File // duplicate to send with the final status
@@ -85,6 +86,11 @@ func (r *Request) Reply(data any) error {
 // is ignored and the request stays open until Complete.
 func (r *Request) Defer() {
 	r.mu.Lock()
+	if !r.deferred && !r.done && !r.NoReply {
+		// An open deferred request is outstanding work for Shutdown.
+		r.sess.c.worker.work.add()
+		r.counted = true
+	}
 	r.deferred = true
 	r.mu.Unlock()
 }
@@ -98,6 +104,10 @@ func (r *Request) Complete(err error) error {
 		return ErrAlreadyCompleted
 	}
 	r.done = true
+	if r.counted {
+		r.counted = false
+		defer r.sess.c.worker.work.done()
+	}
 	fd := r.replyFD
 	r.replyFD = nil
 	if fd != nil {
@@ -152,6 +162,54 @@ type Object struct {
 	bind    bound
 	active  atomic.Bool
 	removed atomic.Bool
+
+	// pending holds the calls accepted but not started yet, so that
+	// Remove can discard them. A call starts only by taking itself out
+	// under pmu.
+	pmu     sync.Mutex
+	pending map[*queuedCall]struct{}
+}
+
+// queuedCall is a method call waiting for a worker.
+type queuedCall struct {
+	req  *Request
+	size int
+}
+
+// accept registers a call as pending; false once the object is removed.
+func (o *Object) accept(q *queuedCall) bool {
+	o.pmu.Lock()
+	defer o.pmu.Unlock()
+	if o.removed.Load() {
+		return false
+	}
+	if o.pending == nil {
+		o.pending = make(map[*queuedCall]struct{})
+	}
+	o.pending[q] = struct{}{}
+	return true
+}
+
+// take removes q from the pending calls; false if Remove discarded it.
+func (o *Object) take(q *queuedCall) bool {
+	o.pmu.Lock()
+	defer o.pmu.Unlock()
+	_, ok := o.pending[q]
+	delete(o.pending, q)
+	return ok
+}
+
+// discardPending refuses every call that has not started.
+func (o *Object) discardPending() {
+	o.pmu.Lock()
+	pending := o.pending
+	o.pending = nil
+	o.pmu.Unlock()
+	for q := range pending {
+		o.c.budget.give(q.size)
+		q.req.closeCallerFD()
+		q.req.Complete(StatusNotFound)
+	}
 }
 
 // ObjectOption configures an Object.
@@ -312,7 +370,10 @@ func (o *Object) CloseOnDone(ctx context.Context) {
 }
 
 // Remove withdraws the object from the bus. It is idempotent; a removed
-// object is not restored after a reconnect.
+// object is not restored after a reconnect. Remove does not wait for
+// running handlers and may be called from one; calls not started yet are
+// discarded and answered with StatusNotFound, and no handler of the
+// object starts after Remove returns.
 //
 // Note for remote subscribers: after a reconnect the object is published
 // again under a new id and ubusd has dropped existing subscriptions to
@@ -324,6 +385,8 @@ func (o *Object) Remove(ctx context.Context) error {
 	}
 	c := o.c
 	o.queue.close()
+	// Before the object goes: ubusd drops replies of removed objects.
+	o.discardPending()
 	err := c.removal(func() { delete(c.reg.objects, o) },
 		func(s *session) error { return c.removeBound(ctx, s, &o.bind) })
 	return opError("remove object", o.path, "", err)
@@ -566,6 +629,17 @@ func (r *registry) lookup(s *session, id uint32) any {
 // reader goroutine and must not block.
 func (c *Conn) incoming(s *session, m *message) {
 	a := &m.attrs
+	if c.draining.Load() {
+		// Shutdown has begun: no new work. Requests that were already
+		// routed to us are refused, events and notifications dropped.
+		if m.typ == msgInvoke {
+			switch c.reg.lookup(s, a.objID).(type) {
+			case *Object, *Subscriber:
+				c.replyAsync(s, m, StatusNotFound)
+			}
+		}
+		return
+	}
 	switch m.typ {
 	case msgInvoke:
 		switch recv := c.reg.lookup(s, a.objID).(type) {
@@ -627,12 +701,32 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 		c.replyAsync(s, m, c.opts.overloadStatus)
 		return
 	}
-	if !c.worker.trySubmit(func() { defer c.budget.give(size); c.runHandler(method.Handler, req, data) },
-		func() { c.budget.give(size); req.closeCallerFD() }) {
+	q := &queuedCall{req: req, size: size}
+	if !o.accept(q) {
 		c.budget.give(size)
-		c.stats.overloadedCalls.Add(1)
-		c.replyAsync(s, m, c.opts.overloadStatus)
+		c.replyAsync(s, m, StatusNotFound)
 		return
+	}
+	run := func() {
+		if !o.take(q) {
+			return // discarded by Remove
+		}
+		defer c.budget.give(size)
+		c.runHandler(method.Handler, req, data)
+	}
+	drop := func() {
+		if o.take(q) {
+			c.budget.give(size)
+			req.closeCallerFD()
+		}
+	}
+	if !c.worker.trySubmitWork(run, drop) {
+		if o.take(q) { // else Remove refused it already
+			c.budget.give(size)
+			c.stats.overloadedCalls.Add(1)
+			c.replyAsync(s, m, c.opts.overloadStatus)
+		}
+		return // m.fd is closed with the message
 	}
 	m.fd = nil // owned by the request now
 }

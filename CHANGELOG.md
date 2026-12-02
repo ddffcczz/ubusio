@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `Conn.Shutdown(ctx)`: graceful close (stop accepting work, wait for
+  handlers, deferred requests and requests in flight, then close; forced
+  with a wrapped context error when ctx ends). New errors
+  `ErrShuttingDown`, `ErrShutdownInHandler`. `Close` aborts a connection
+  attempt or restore in progress. `Object.Remove` discards calls not
+  started and refuses them. See docs/lifecycle.md.
+
 - `Objects` and wildcard `Lookup` are bounded by `WithReplyLimits` like call
   results (`ErrTooManyReplies`; `Objects` returns the objects received so
   far). Systems with more than 1024 objects need higher limits.

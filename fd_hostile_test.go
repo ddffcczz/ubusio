@@ -5,6 +5,7 @@ package ubusio
 import (
 	"bytes"
 	"context"
+	"errors"
 	"github.com/ddffcczz/ubusio/blobmsg"
 	"net"
 	"os"
@@ -340,4 +341,41 @@ func TestReadFrameConnExtraFDLaterPiece(t *testing.T) {
 	fd.Close()
 	closedProbe(t, r1, w1)
 	closedProbe(t, r2, w2)
+}
+
+// Queued work with descriptors and budget is released by a forced
+// Shutdown.
+func TestShutdownForcedReleasesEverything(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	server := dialT(t, srv, WithHandlerWorkers(1, 16))
+	caller := dialT(t, srv)
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	}}})
+	r, w := pipeT(t)
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for i := 0; i < 5; i++ {
+		go caller.CallFD(cctx, "svc", "m", nil, w)
+	}
+	<-started
+	settle()
+	sctx, scancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer scancel()
+	if err := server.Shutdown(sctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	close(release)
+	waitFor(t, func() bool { return server.budget.used.Load() == 0 })
+	closedProbe(t, r, w)
+	caller.Close()
+	expectNoLeakedGoroutines(t)
 }

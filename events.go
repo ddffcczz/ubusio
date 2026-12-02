@@ -105,8 +105,9 @@ func (l *Listener) CloseOnDone(ctx context.Context) {
 }
 
 // Close stops event delivery. It is idempotent; a closed listener is not
-// restored after a reconnect. Events queued but not yet passed to the
-// handler are discarded; a handler call in progress is not interrupted.
+// restored after a reconnect. It does not wait for the handler and may be
+// called from it: no new handler call starts after Close returns, one in
+// progress may finish, and queued events are discarded.
 func (l *Listener) Close() error {
 	if l.closed.Swap(true) {
 		return nil

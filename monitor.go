@@ -279,8 +279,9 @@ func (m *Monitor) CloseOnDone(ctx context.Context) {
 }
 
 // Close stops monitoring. It is idempotent; a closed monitor is not
-// restored after a reconnect. Reports queued but not yet passed to the
-// handler are discarded; a handler call in progress is not interrupted.
+// restored after a reconnect. It does not wait for the handler and may be
+// called from it: no new handler call starts after Close returns, one in
+// progress may finish, and queued reports are discarded.
 func (m *Monitor) Close() error {
 	if m.closed.Swap(true) {
 		return nil

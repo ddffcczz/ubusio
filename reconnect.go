@@ -155,7 +155,7 @@ func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error)
 func (r *reconnector) kick(c *Conn) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.running || c.isClosed() {
+	if r.running || c.isClosed() || c.stopRecon.Load() {
 		return
 	}
 	r.running = true
@@ -198,7 +198,7 @@ func (r *reconnector) loop(c *Conn) {
 func (r *reconnector) done(c *Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if s, _ := c.liveSession(); s == nil && !c.isClosed() {
+	if s, _ := c.liveSession(); s == nil && !c.isClosed() && !c.stopRecon.Load() {
 		return false
 	}
 	r.running = false
@@ -236,6 +236,10 @@ func (c *Conn) liveSession() (*session, error) {
 // attempt dials, restores the registrations on the new session and
 // installs it. Registration changes are blocked meanwhile.
 func (c *Conn) attempt(ctx context.Context) error {
+	// Close aborts an attempt in progress (dial and restore) at once.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(c.handlerCtx, cancel)()
 	s, err := c.dial(ctx)
 	if err != nil {
 		return err
@@ -293,6 +297,9 @@ func (c *Conn) lost(s *session, err error) {
 // registration lock held shared, so that it cannot interleave with a
 // restore.
 func (c *Conn) registration(ctx context.Context, fn func(s *session) error) error {
+	if c.draining.Load() {
+		return ErrShuttingDown
+	}
 	s, err := c.session(ctx)
 	if err != nil {
 		return err

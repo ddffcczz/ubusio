@@ -134,6 +134,13 @@ More in [example_test.go](example_test.go) and the package documentation.
 - **Monitor.** `Conn.Monitor` needs root; ubusd keeps one monitor per
   connection (`ErrMonitorActive`) and reports all traffic, including call
   data. See [docs/monitor.md](docs/monitor.md).
+- **Lifecycle.** `Conn.Close` is immediate and never waits for handlers
+  (safe to call from one); `Conn.Shutdown(ctx)` stops accepting work,
+  waits for running and queued handlers and requests in flight, then
+  closes. After `Close` of a listener, subscriber, monitor or object no new
+  handler of it starts and queued work is discarded. A handler that
+  ignores its context cannot be stopped. See
+  [docs/lifecycle.md](docs/lifecycle.md).
 - **Registrations** (`AddObject`, `Listen`, `Monitor`, `NewSubscriber`/`Subscribe`)
   return handles with an idempotent `Close` and `CloseOnDone(ctx)`.
   The `ctx` passed to these calls bounds only the registration request

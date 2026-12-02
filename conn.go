@@ -42,6 +42,16 @@ type Conn struct {
 	handlerCancel context.CancelFunc
 	statusSem     chan struct{}
 
+	// draining is set by Shutdown: no new registrations, requests and
+	// events routed to us are refused or dropped. stopRecon stops
+	// reconnecting.
+	draining  atomic.Bool
+	stopRecon atomic.Bool
+	sdMu      sync.Mutex
+	sdOnce    sync.Once
+	sdDone    chan struct{}
+	sdErr     error
+
 	watcherMu sync.Mutex
 	watcher   *Listener
 
@@ -94,7 +104,9 @@ func newConn(opts []Option) *Conn {
 	}
 	c.reg.init()
 	c.worker = newWorkerPool(o.handlerWorkers, o.handlerQueue)
-	c.handlerCtx, c.handlerCancel = context.WithCancel(context.Background())
+	base, cancel := context.WithCancel(context.Background())
+	// The marker lets Shutdown recognise a call made from a handler.
+	c.handlerCtx, c.handlerCancel = context.WithValue(base, handlerKey{}, c), cancel
 	c.statusSem = make(chan struct{}, 32)
 	limit := o.memoryBudget
 	if min := o.maxMessageSize + readSlack; limit < min {
@@ -195,10 +207,14 @@ func (c *Conn) ID() uint32 {
 	return c.sess.id
 }
 
-// Close closes the connection. Pending requests fail with ErrClosed,
-// the context passed to handlers is cancelled and queued handler work is
-// discarded. Close does not wait for handlers that are still running (so
-// it may be called from a handler); their replies fail.
+// Close closes the connection at once. Pending requests fail with
+// ErrClosed, the context passed to handlers is cancelled, queued handler
+// work is discarded (its memory budget and descriptors released),
+// automatic reconnection stops and a connection attempt in progress is
+// aborted. Close never waits for user handlers, so it may be called from
+// inside any handler; a handler that ignores its context keeps running
+// and its replies fail. It is idempotent and safe for concurrent use.
+// See Shutdown for the graceful variant.
 func (c *Conn) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -278,7 +294,7 @@ func (c *Conn) session(ctx context.Context) (*session, error) {
 	if s != nil && !s.isDead() {
 		return s, nil
 	}
-	if !c.opts.lazy && c.opts.reconnect == nil {
+	if (!c.opts.lazy && c.opts.reconnect == nil) || c.stopRecon.Load() {
 		return nil, ErrConnectionLost
 	}
 	return c.recon.connectNow(ctx, c)
@@ -344,6 +360,9 @@ func (c *Conn) roundTrip(ctx context.Context, typ uint8, peer uint32, match peer
 func (c *Conn) do(ctx context.Context, x exchange) error {
 	ctx, cancel := c.withTimeout(ctx)
 	defer cancel()
+	// In-flight requests are outstanding work for Shutdown.
+	c.worker.work.add()
+	defer c.worker.work.done()
 	// Get the session before taking an inflight slot: requests waiting
 	// for a reconnect must not starve the restore that ends the wait.
 	s := x.sess
