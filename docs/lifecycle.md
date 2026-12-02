@@ -79,9 +79,10 @@ the caller's context bounds only how long the caller waits.
   caller gave up is undone when ubusd answers. Until then the path or the
   monitor slot may still be taken: a new `AddObject` of the same path can
   fail briefly, a new `Monitor` waits. This also holds for an answer that
-  arrives after the request timeout. Until the change ends, at the latest
-  a request timeout after the caller gave up (without a request timeout:
-  when ubusd answers), `Shutdown` waits for it.
+  arrives after the request timeout. Until the change ends, `Shutdown`
+  waits for it: at the latest a request timeout after the caller gave up,
+  plus up to two seconds to undo what was done (without a request timeout:
+  when ubusd answers).
 - A creation in flight when `Shutdown` starts completes; its listener or
   monitor is then removed at ubusd like the others.
 - A removal whose caller gave up goes on; a further `Close` or `Remove`

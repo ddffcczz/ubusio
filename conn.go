@@ -332,13 +332,9 @@ type exchange struct {
 	match peerMatch
 	build func(m *msgBuilder) error
 	// onReader, if set, sees every matching reply on the reader
-	// goroutine before it is queued. It must not block.
+	// goroutine before it is queued, also those that arrive after the
+	// request was given up. It must not block.
 	onReader func(*session, *message)
-	// unclaimed, if set, is offered every reply the caller will never
-	// consume: those still queued when the request is given up and those
-	// that arrive later. It reports true once it needs no more. It must
-	// not block.
-	unclaimed func(*session, *message) bool
 	// handle processes replies in the caller's goroutine until it
 	// reports completion. A nil handle means no reply is expected.
 	handle func(*session, *message) (bool, error)
@@ -385,9 +381,6 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 		var err error
 		if req, err = s.newRequest(x.match, x.onReader); err != nil {
 			return err
-		}
-		if f := x.unclaimed; f != nil {
-			req.setUnclaimed(func(m *message) bool { return f(s, m) })
 		}
 		defer func() { s.removeRequest(req, clean) }()
 		req.wantFD.Store(x.wantFD)
@@ -593,11 +586,7 @@ func (s *session) removeRequest(r *request, clean bool) {
 	if s.reqs[r.seq] == r {
 		delete(s.reqs, r.seq)
 		if !clean {
-			st := staleSeq{until: time.Now().Add(staleSeqTTL)}
-			if r.wantsUnclaimed() {
-				st.r = r // late replies still reach it
-			}
-			s.stale[r.seq] = st
+			s.stale[r.seq] = staleSeq{until: time.Now().Add(staleSeqTTL), match: r.match, onReader: r.onReader}
 		}
 	}
 	s.mu.Unlock()
@@ -606,7 +595,9 @@ func (s *session) removeRequest(r *request, clean bool) {
 // staleSeq keeps the sequence number of an abandoned request out of use.
 type staleSeq struct {
 	until time.Time
-	r     *request // set while the request wants its late replies
+	// For late replies, of requests that watch theirs.
+	match    peerMatch
+	onReader func(*session, *message)
 }
 
 // staleSeqTTL is how long the sequence number of an abandoned request is
@@ -727,10 +718,10 @@ func (s *session) deliver(m *message, perr error) {
 	s.mu.Lock()
 	r := s.reqs[m.seq]
 	if r == nil {
-		if st := s.stale[m.seq]; st.r != nil && perr == nil && st.r.match(m.peer) {
+		if st := s.stale[m.seq]; st.onReader != nil && perr == nil && st.match(m.peer) {
 			s.mu.Unlock()
-			s.c.dropFD(m)
-			st.r.push(m) // given up: only unclaimed sees it
+			s.c.dropFD(m) // nobody will take it
+			st.onReader(s, m)
 			return
 		}
 	}
@@ -764,45 +755,20 @@ type request struct {
 	onReader func(*session, *message)
 	signal   chan struct{}
 
-	mu sync.Mutex
-	// unclaimed is offered the replies nobody will consume, until it
-	// reports true; released is set once the caller gave up.
-	unclaimed func(*message) bool
-	released  bool
-	queue     []*message
-	bytes     int
-	err       error
-	c         *Conn
-}
-
-func (r *request) setUnclaimed(f func(*message) bool) {
-	r.mu.Lock()
-	r.unclaimed = f
-	r.mu.Unlock()
-}
-
-func (r *request) wantsUnclaimed() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.unclaimed != nil
-}
-
-// offer passes a reply nobody will consume to unclaimed; r.mu held.
-func (r *request) offer(m *message) {
-	if r.unclaimed != nil && r.unclaimed(m) {
-		r.unclaimed = nil
-	}
+	mu    sync.Mutex // a leaf: nothing else is locked under it
+	queue []*message
+	bytes int
+	err   error
+	c     *Conn
 }
 
 // release returns the budget of replies nobody will consume.
 func (r *request) release() {
 	r.mu.Lock()
-	r.released = true
 	r.c.budget.give(r.bytes)
 	r.bytes = 0
 	for _, m := range r.queue {
 		r.c.dropFD(m)
-		r.offer(m)
 	}
 	r.queue = nil
 	if r.err == nil {
@@ -819,13 +785,11 @@ var ErrTooManyReplies = errors.New("ubusio: too many replies")
 func (r *request) push(m *message) {
 	r.mu.Lock()
 	switch {
-	case r.released || r.err != nil:
+	case r.err != nil:
 		r.c.dropFD(m)
-		r.offer(m)
 	case !r.c.reserve(cost(m.size)):
 		r.err = ErrMemoryBudget
 		r.c.dropFD(m)
-		r.offer(m)
 	default:
 		if m.fd != nil {
 			// One descriptor per request: only the final status has one.

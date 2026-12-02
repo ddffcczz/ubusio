@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -923,37 +924,222 @@ func TestFailedRemovalRetried(t *testing.T) {
 	}
 }
 
-// Each reply a caller will never consume is offered once, whether it was
-// queued when the request was given up or arrives later, and nothing more
-// after the offer was taken.
-func TestUnclaimedReplies(t *testing.T) {
+// Whichever comes first, the object id or the caller giving up, exactly
+// one of the two sides gets to remove the object, once.
+func TestIDClaim(t *testing.T) {
 	srv := startServer(t)
 	c := dialT(t, srv)
-	for _, queued := range []bool{true, false} {
-		s := c.sessionNow()
-		r, err := s.newRequest(peerIs(0), nil)
-		if err != nil {
-			t.Fatal(err)
+	s := c.sessionNow()
+	removals := func() (n int) {
+		for _, op := range srv.OpsLog() {
+			if strings.HasPrefix(op, "7 ") {
+				n++
+			}
 		}
-		var offered atomic.Int32
-		r.setUnclaimed(func(*message) bool { offered.Add(1); return true })
-		reply := func() { s.deliver(&message{header: header{typ: msgData, seq: r.seq}}, nil) }
-		if queued {
-			reply()
+		return n
+	}
+
+	k := newIDClaim(1)
+	c.objectIDArrived(s, k, 100)
+	c.objectIDArrived(s, k, 101)
+	if id, ok := k.seen(); !ok || id != 100 {
+		t.Fatal(id, ok)
+	}
+	if id, ok := k.abandon(); !ok || id != 100 {
+		t.Fatal(id, ok)
+	}
+	c.objectIDArrived(s, k, 102)
+	if _, ok := k.abandon(); ok {
+		t.Fatal("given up twice")
+	}
+
+	k = newIDClaim(1)
+	if _, ok := k.abandon(); ok {
+		t.Fatal("no id arrived")
+	}
+	for i := 0; i < 100; i++ {
+		c.objectIDArrived(s, k, 200)
+	}
+	waitFor(t, func() bool { return removals() > 0 })
+	time.Sleep(50 * time.Millisecond)
+	if n := removals(); n != 1 {
+		t.Fatalf("%d removals", n)
+	}
+}
+
+// Repeated late replies to an abandoned add_object remove one object, and
+// a descriptor that comes with one is closed.
+func TestLateAddObjectFlood(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
+	resume := stall(t, srv, c)
+	defer resume()
+	if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	s := c.sessionNow()
+	var seq uint16
+	s.mu.Lock()
+	for n, st := range s.stale {
+		if st.onReader != nil {
+			seq = n
 		}
-		s.removeRequest(r, false)
-		if n := offered.Load(); queued && n != 1 {
-			t.Fatalf("queued reply offered %d times", n)
+	}
+	s.mu.Unlock()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pw.Close()
+	before := runtime.NumGoroutine()
+	for i := 0; i < 10000; i++ {
+		m := &message{header: header{typ: msgData, seq: seq}}
+		m.attrs.has[attrObjID], m.attrs.objID = true, 999999
+		if i == 0 {
+			m.fd = pr
 		}
-		for i := 0; i < 100; i++ {
-			reply()
+		s.deliver(m, nil)
+	}
+	if n := runtime.NumGoroutine(); n > before+5 {
+		t.Fatalf("%d goroutines started", n-before)
+	}
+	if err := pr.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("late descriptor left open (%v)", err)
+	}
+}
+
+// Registrations given up while their replies arrive, with other goroutines
+// inspecting the connection: nothing deadlocks and no object stays behind.
+func TestAbandonedAddObjectRace(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var paths []string
+	for g := 0; g < 4; g++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					c.ID()
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				path := fmt.Sprintf("o%d.%d", g, i)
+				// The request itself times out, not just the wait.
+				actx, cancel := context.WithTimeout(context.Background(), time.Duration(5+i%200)*time.Microsecond)
+				s := c.sessionNow()
+				_, err := c.addObject(actx, s, path, nil, false, nil)
+				cancel()
+				if err != nil {
+					mu.Lock()
+					paths = append(paths, path)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	time.Sleep(2 * time.Second)
+	close(stop)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		panic("deadlock")
+	}
+	waitFor(t, func() bool {
+		for _, p := range paths {
+			if srv.HasPath(p) {
+				return false
+			}
 		}
-		if n := offered.Load(); n != 1 {
-			t.Fatalf("queued %v: offered %d times", queued, n)
+		return true
+	})
+}
+
+// Close does not return while the library's own goroutines are running.
+func TestCloseWaitsForLibraryGoroutines(t *testing.T) {
+	c := dialT(t, startServer(t))
+	block := make(chan struct{})
+	c.spawn(func() { <-block })
+	res := make(chan error, 1)
+	go func() { res <- c.Close() }()
+	pending(t, res, "Close")
+	close(block)
+	recvErr(t, res, "Close")
+}
+
+// Shutdown does not touch a registration somebody else is changing.
+func TestShutdownWaitsForListenerOperation(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv)
+	l, err := c.Listen(ctx, func(Event) {}, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.op.Lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() { res <- c.Shutdown(ctx) }()
+	pending(t, res, "Shutdown")
+	if n := srv.PatternCount(); n != 1 {
+		t.Errorf("%d patterns while the operation lock is held", n)
+	}
+	l.op.Unlock()
+	if err := recvErr(t, res, "Shutdown"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Work that appears while Shutdown flushes the last replies is waited for.
+func TestDrainRechecksAfterFlush(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	var armed atomic.Bool
+	atReply, goOn := make(chan struct{}, 1), make(chan struct{})
+	c := dialT(t, srv, withHooks(testHooks{beforeReply: func() {
+		if armed.Load() {
+			select {
+			case atReply <- struct{}{}:
+			default:
+			}
+			<-goOn
 		}
-		if b := c.Stats().BufferedBytes; b != 0 {
-			t.Fatalf("%d bytes buffered", b)
-		}
+	}}))
+	caller := dialT(t, srv)
+	_, held, release := heldObject(t, c, "svc")
+	go caller.Call(ctx, "svc", "m", nil)
+	await(t, held, "handler")
+	res := make(chan error, 1)
+	go func() { res <- c.Shutdown(ctx) }()
+	waitFor(t, c.draining)
+	armed.Store(true)
+	go caller.Call(ctx, "svc", "m", nil) // refused: queues a reply
+	await(t, atReply, "reply writer")
+	release()
+	pending(t, res, "Shutdown") // flushing
+	c.worker.work.add()
+	close(goOn)
+	pending(t, res, "Shutdown")
+	c.worker.work.done()
+	if err := recvErr(t, res, "Shutdown"); err != nil {
+		t.Fatal(err)
 	}
 }
 

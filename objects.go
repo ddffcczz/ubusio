@@ -613,8 +613,7 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 // binds the returned id to recv before any message for it can be
 // dispatched.
 func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byte, withSig bool, recv any) (uint32, error) {
-	var id uint32
-	var got bool
+	claim := newIDClaim(recv)
 	err := c.do(ctx, exchange{
 		typ:   msgAddObject,
 		match: peerIs(0),
@@ -630,37 +629,99 @@ func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byt
 		},
 		onReader: func(s *session, m *message) {
 			if m.typ == msgData && m.attrs.has[attrObjID] {
-				c.reg.bind(s, m.attrs.objID, recv)
+				c.objectIDArrived(s, claim, m.attrs.objID)
 			}
-		},
-		// An id we will never read, because we gave up: nobody will use
-		// that object.
-		unclaimed: func(s *session, m *message) bool {
-			if m.typ != msgData || !m.attrs.has[attrObjID] {
-				return m.typ == msgStatus
-			}
-			id := m.attrs.objID
-			c.spawn(func() { c.discardObject(s, id) })
-			return true // one object per request
 		},
 		handle: func(_ *session, m *message) (bool, error) {
-			if m.typ == msgData {
-				if m.attrs.has[attrObjID] {
-					id, got = m.attrs.objID, true
-				}
+			if m.typ != msgStatus {
 				return false, nil
 			}
 			return true, replyStatus(m)
 		},
 	})
-	if err == nil && !got {
+	if err == nil {
+		if id, ok := claim.seen(); ok {
+			return id, nil
+		}
 		err = fmt.Errorf("%w: no object id in reply", ErrProtocol)
 	}
 	var st Status
-	if err != nil && !errors.As(err, &st) && got && s != nil {
+	if id, ok := claim.abandon(); ok && !errors.As(err, &st) && s != nil {
 		c.discardObject(s, id) // read, but the final status never came
 	}
-	return id, err
+	return 0, err
+}
+
+// idClaim settles who deals with the object an add_object creates: the
+// caller that waits for it or, once the caller gave up, the library. The
+// caller and the reader goroutine, which may see the id at any time, also
+// long after, meet only in this word, so that either order works and the
+// object is removed once.
+type idClaim struct {
+	state atomic.Uint64 // 0, or one of the claim states with the id
+	recv  atomic.Pointer[any]
+}
+
+const (
+	claimSeen      uint64 = (iota + 1) << 32 // the id arrived
+	claimAbandoned                           // given up, no id yet
+	claimSettled                             // given up and the id dealt with
+	claimMask      uint64 = 7 << 32
+)
+
+func newIDClaim(recv any) *idClaim {
+	k := new(idClaim)
+	k.recv.Store(&recv)
+	return k
+}
+
+// objectIDArrived runs on the reader goroutine for each reply carrying an
+// object id; only the first one counts.
+func (c *Conn) objectIDArrived(s *session, k *idClaim, id uint32) {
+	switch k.state.Load() {
+	case 0:
+		// Route to the receiver before anything else is read.
+		if recv := k.recv.Load(); recv != nil {
+			c.reg.bind(s, id, *recv)
+		}
+		if k.state.CompareAndSwap(0, claimSeen|uint64(id)) {
+			return
+		}
+	case claimAbandoned:
+	default:
+		return
+	}
+	if k.state.CompareAndSwap(claimAbandoned, claimSettled) {
+		c.reg.unbind(s, id)
+		c.spawn(func() { c.discardObject(s, id) })
+	}
+}
+
+// seen returns the id, if it arrived and the claim was not given up.
+func (k *idClaim) seen() (uint32, bool) {
+	v := k.state.Load()
+	return uint32(v), v&claimMask == claimSeen
+}
+
+// abandon gives the claim up. It returns the id if it had arrived: the
+// caller must deal with that object. Otherwise the reader will.
+func (k *idClaim) abandon() (uint32, bool) {
+	k.recv.Store(nil)
+	for {
+		v := k.state.Load()
+		switch {
+		case v == 0:
+			if k.state.CompareAndSwap(0, claimAbandoned) {
+				return 0, false
+			}
+		case v&claimMask == claimSeen:
+			if k.state.CompareAndSwap(v, claimSettled) {
+				return uint32(v), true
+			}
+		default:
+			return 0, false
+		}
+	}
 }
 
 // discardObject removes an object left behind by a failed registration.
