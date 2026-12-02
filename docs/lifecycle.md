@@ -15,6 +15,36 @@ reconnect timers and resubscribing end when Shutdown starts; the socket
 (reader, reply writer) and the handlers' context end only when the
 connection closes.
 
+## Waiting for a handler is not stopping it
+
+The library can stop **waiting** for user code; it cannot stop its
+**execution**: Go has no way to end another goroutine. `Close`, and a
+`Shutdown` whose context ends, close the connection without waiting for
+handlers. This guarantees neither that user code has stopped nor that
+what it does is cancelled:
+
+- a running handler runs on until it returns, also after `Close` or
+  `Shutdown` have returned;
+- cancelling the context given to it only asks it to stop, and only code
+  that watches the context reacts;
+- side effects it has made are not undone and those it still makes are
+  not prevented (writes to files, state, other services); only what goes
+  through this connection fails;
+- the same holds for goroutines a handler started, including those that
+  are to complete a deferred request.
+
+What the library does guarantee after a forced close is that it **begins**
+no further handler: no method, event, notification or monitor handler and
+no `OnSubscribers` or `OnTargetRemoved` callback; queued work is
+discarded. (One whose start was
+decided just before the close may still be entering your function. The
+notifications of the connection itself, `OnReconnect`, `OnDisconnect` and
+`Backoff` functions, run in their own goroutines and may still be running
+or starting around a close.)
+An application that must know its handlers have finished, for example
+before releasing what they use, has to track that itself, for instance
+with a `sync.WaitGroup`, and wait for it.
+
 ## Conn.Close
 
 Immediate teardown. It never waits for user handlers, so it is safe to
@@ -27,8 +57,8 @@ cancels the context passed to method handlers, discards queued work
 written (`Stats.DroppedReplies`) and stops reconnecting. It does not wait
 for the registration or monitor locks.
 
-The library cannot stop a handler that ignores its context: it keeps
-running after Close and its replies fail.
+A handler that is running keeps running after `Close` (see above); its
+replies fail.
 
 ## Conn.Shutdown(ctx)
 
@@ -48,8 +78,18 @@ While draining:
 | published objects | stay until the transport closes (ubusd drops the replies of removed objects) |
 | running and queued handlers, deferred requests | finish and reply |
 
+A method call or notification is admitted when it is queued for its
+handler; the transition to Draining and the admission check exclude each
+other. Admitted work, queued or deferred, is run and answered as far as
+the link allows; what arrives later is not admitted. It is not answered
+if its object is removed meanwhile, the link is lost or `Shutdown` is
+turned into a forced close.
+
 When handlers, deferred requests and requests in flight are done, the
-replies owed at that moment are written and the transport is closed.
+replies owed at that moment are written, the library waits (at most five
+seconds) until ubusd confirms with a round trip that it has processed
+them, and the transport is closed. Without this ubusd could drop a client
+that has closed without reading its last replies.
 Requests that keep arriving after that point are still refused, best
 effort: a peer that never stops calling cannot delay the shutdown.
 

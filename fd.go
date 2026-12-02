@@ -46,11 +46,14 @@ func (t *fdTracker) track(f *os.File) {
 	t.mu.Unlock()
 }
 
-// release hands f over to its consumer.
-func (t *fdTracker) release(f *os.File) {
+// release hands f over to its consumer. It reports false if the tracker
+// no longer owns f: closeAll has closed it.
+func (t *fdTracker) release(f *os.File) bool {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.files[f]
 	delete(t.files, f)
-	t.mu.Unlock()
+	return ok
 }
 
 // drop closes a tracked descriptor nobody will use.
@@ -138,8 +141,8 @@ func (r *Request) TakeFD() *os.File {
 	f := r.fd
 	r.fd = nil
 	r.mu.Unlock()
-	if f != nil {
-		r.sess.c.fds.release(f)
+	if f != nil && !r.sess.c.fds.release(f) {
+		return nil // closed with the connection
 	}
 	return f
 }

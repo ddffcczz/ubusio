@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -196,4 +198,78 @@ func TestCompatFDGo(t *testing.T) {
 	if _, err := io.ReadFull(fd, buf); err != nil || string(buf) != "back" {
 		t.Fatalf("%q %v", buf, err)
 	}
+}
+
+// TestCompatShutdownUnderLoad: while callers keep invoking, with calls
+// queued and deferred, every call whose handler ran gets its answer.
+func TestCompatShutdownUnderLoad(t *testing.T) {
+	b := newBench(t, "")
+	var answered int
+	for round := 0; round < 25; round++ {
+		cx := ctx(t)
+		srv := b.dial(ubusio.WithHandlerWorkers(2, 1024))
+		var ran sync.Map
+		obj, err := srv.AddObject(cx, "compat.load", []ubusio.Method{{Name: "m", Handler: func(_ context.Context, r *ubusio.Request) error {
+			id, _ := r.Args.Int("id")
+			ran.Store(id, true)
+			if id%3 == 0 {
+				r.Defer()
+				go func() { time.Sleep(time.Millisecond); r.Complete(nil) }()
+			}
+			return nil
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := obj.ID()
+		all, abandon := context.WithCancel(cx)
+		var next atomic.Int32
+		var mu sync.Mutex
+		results := map[int64]error{}
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 3; i++ {
+			caller := b.dial()
+			for j := 0; j < 4; j++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						n := next.Add(1)
+						_, err := caller.CallID(all, id, "m", map[string]any{"id": n})
+						mu.Lock()
+						results[int64(n)] = err
+						mu.Unlock()
+						if err != nil {
+							time.Sleep(time.Millisecond)
+						}
+					}
+				}()
+			}
+		}
+		time.Sleep(time.Duration(5+round%15) * time.Millisecond)
+		if err := srv.Shutdown(cx); err != nil {
+			t.Fatalf("round %d: Shutdown: %v", round, err)
+		}
+		close(stop)
+		time.Sleep(500 * time.Millisecond)
+		abandon()
+		wg.Wait()
+		for n, err := range results {
+			if _, did := ran.Load(n); did {
+				if err != nil {
+					t.Fatalf("round %d: call %d ran but was not answered: %v", round, n, err)
+				}
+				answered++
+			} else if err == nil {
+				t.Fatalf("round %d: call %d answered without running", round, n)
+			}
+		}
+	}
+	t.Logf("%d admitted calls, all answered", answered)
 }

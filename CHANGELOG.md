@@ -7,6 +7,12 @@ two minute lifecycle stress on an OpenWrt 25.12.5 arm64 router against its
 ubusd. Not repeated for these changes: the bench with OpenWrt 21.02,
 arm/v7 and amd64.
 
+- Fixes: no callback (event, monitor, `OnSubscribers`,
+  `OnTargetRemoved`) begins any more once the connection was closed by
+  force; `CallFD` and `TakeFD` do not return a descriptor that such a
+  close has already closed; `Shutdown` waits until ubusd has processed the
+  last replies before closing, so that they cannot be lost with the
+  connection.
 - Lifecycle fixes after review: registration changes are carried through
   by the library (the caller's context bounds only the wait; an abandoned
   creation is undone, an abandoned removal goes on), so a registration

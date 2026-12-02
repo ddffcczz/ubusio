@@ -212,6 +212,11 @@ func (o *Object) start(q *queuedCall) bool {
 	}
 	delete(o.pending, q)
 	o.pmu.Unlock()
+	if o.c.halted() {
+		o.c.budget.give(q.size)
+		q.req.closeCallerFD()
+		return false
+	}
 	if q.req.sess.isDead() {
 		o.c.budget.give(q.size)
 		q.req.closeCallerFD()
@@ -838,7 +843,7 @@ func (o *Object) setActive(active bool) {
 	}
 	fn := o.onSubs
 	o.queue.submit(func() {
-		if !o.removed.Load() {
+		if !o.removed.Load() && !o.c.halted() {
 			fn(active)
 		}
 	}, nil)
@@ -915,6 +920,9 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 		return // m.fd is closed with the message
 	}
 	m.fd = nil // owned by the request now
+	if h := c.opts.hooks.accepted; h != nil {
+		h()
+	}
 }
 
 // runHandler decodes the request data and, if start allows it, runs h and

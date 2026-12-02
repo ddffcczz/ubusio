@@ -152,7 +152,7 @@ func (l *Listener) deliver(s *session, m *message) {
 	data := m.attrs.data
 	handle := func() {
 		t, err := l.c.decoder.DecodeTable(data)
-		if err != nil || l.closed.Load() {
+		if err != nil || l.closed.Load() || l.c.halted() {
 			return
 		}
 		l.handler(Event{Type: typ, Data: t})

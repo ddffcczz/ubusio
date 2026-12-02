@@ -486,7 +486,11 @@ func (m *Monitor) handle(f monitorFrame) {
 		return
 	}
 	defer func() { recover() }() // a panicking handler must not kill the process
-	m.handler(m.c.decodeMonitor(f))
+	ev := m.c.decodeMonitor(f)
+	if m.closed.Load() || m.c.halted() {
+		return
+	}
+	m.handler(ev)
 }
 
 func (c *Conn) decodeMonitor(f monitorFrame) MonitorEvent {

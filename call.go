@@ -206,9 +206,12 @@ func (c *Conn) invoke(ctx context.Context, id uint32, method string, data []byte
 			}
 			if fdx != nil && m.fd != nil && err == nil {
 				// The caller takes the descriptor.
-				fdx.recv = m.fd
-				c.fds.release(m.fd)
+				f := m.fd
 				m.fd = nil
+				if !c.fds.release(f) {
+					return true, ErrClosed // closed with the connection
+				}
+				fdx.recv = f
 			}
 			return true, err
 		}

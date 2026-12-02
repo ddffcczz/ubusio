@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // A connection has two independent states under Conn.mu.
@@ -77,6 +78,9 @@ type testHooks struct {
 	// beforeInstall runs after a restore, before the new session is
 	// installed.
 	beforeInstall func()
+	// accepted runs on the reader goroutine when a method call passed the
+	// admission gate and was queued.
+	accepted func()
 	// afterTake runs after a worker picked a queued call or notification,
 	// before its handler is started.
 	afterTake func()
@@ -102,6 +106,11 @@ func (c *Conn) stateError() error {
 	}
 	return nil
 }
+
+// halted reports that the connection has been closed: no callback may
+// begin any more. Every start of one checks it last. A drain closes only
+// once no work is left, so only a forced close makes this refuse anything.
+func (c *Conn) halted() bool { return c.closedCtx.Err() != nil }
 
 func (c *Conn) draining() bool {
 	c.mu.Lock()
@@ -183,10 +192,17 @@ func (c *Conn) teardown() {
 // work is discarded (its memory budget and descriptors released), replies
 // not yet written are dropped, automatic reconnection stops and a
 // connection attempt in progress is aborted. Blocked socket reads and
-// writes are interrupted. Close never waits for user handlers, so it may
-// be called from inside any handler; a handler that ignores its context
-// keeps running and its replies fail. It is idempotent and safe for
-// concurrent use. See Shutdown for the graceful variant.
+// writes are interrupted. It is idempotent and safe for concurrent use.
+// See Shutdown for the graceful variant.
+//
+// Close never waits for user handlers, so it may be called from inside
+// any handler. It stops waiting for them, it does not stop them: a
+// running handler, and any goroutine it started, goes on after Close
+// returned, cancelling its context only asks it to end, and what it does
+// outside this connection is neither prevented nor undone. Its replies
+// and calls on this connection fail. No further handler is begun, except
+// one whose start was decided just before. To know that handlers have
+// finished, track them in the application.
 func (c *Conn) Close() error {
 	c.mu.Lock()
 	first := c.closeLocked(false)
@@ -219,10 +235,13 @@ func (c *Conn) Close() error {
 //
 // The connection keeps working otherwise: running and queued handlers
 // finish and send their replies, requests in flight and the calls handlers
-// make receive theirs. When all handlers, deferred requests, requests in
-// flight are done, the replies the library owes at that point are written
-// and the transport is closed. Refusals of requests that keep arriving
-// after that point are best effort and do not delay it.
+// make receive theirs. Every method call or notification admitted before
+// Shutdown started is run and answered as far as the link allows. When
+// all handlers, deferred requests and requests in flight are done, the
+// replies the library owes at that point are written, ubusd is given up
+// to five seconds to confirm that it has processed them, and the
+// transport is closed. Refusals of requests that keep arriving after that
+// point are best effort and do not delay it.
 //
 // The result belongs to the caller:
 //
@@ -237,8 +256,11 @@ func (c *Conn) Close() error {
 // Called with the context of a handler of this connection, Shutdown
 // starts draining and returns ErrShutdownInHandler without waiting. Other
 // contexts cannot be told apart: a handler that calls Shutdown with an
-// unrelated context waits for itself until that context ends. The
-// library cannot stop a handler that ignores its context.
+// unrelated context waits for itself until that context ends.
+//
+// A forced close ends the waiting for handlers, not their execution: as
+// after Close, running handlers go on and their side effects are neither
+// cancelled nor undone.
 func (c *Conn) Shutdown(ctx context.Context) error {
 	c.mu.Lock()
 	switch c.life {
@@ -292,11 +314,14 @@ func (c *Conn) drain() {
 		if !c.worker.work.wait(c.closeCh) {
 			return // closed by force
 		}
-		// The work is done: let out the replies queued so far. Requests
-		// arriving from now on are refused, but a stream of them must not
-		// keep the connection open.
-		if s, _ := c.liveSession(); s != nil && s.flush(c.closedCtx) != nil {
-			return
+		// The work is done: let out the replies queued so far and wait
+		// until ubusd has taken them. Requests arriving from now on are
+		// refused, but a stream of them must not keep the connection open.
+		if s, _ := c.liveSession(); s != nil {
+			if s.flush(c.closedCtx) != nil {
+				return
+			}
+			c.confirm(s)
 		}
 		c.mu.Lock()
 		if !c.worker.work.idle() {
@@ -310,6 +335,27 @@ func (c *Conn) drain() {
 		}
 		return
 	}
+}
+
+// confirmTimeout bounds the wait of a drain for ubusd to take what was
+// written.
+const confirmTimeout = 5 * time.Second
+
+// confirm waits, best effort, until ubusd has processed everything written
+// on s so far, by a round trip: it handles the messages of a client in
+// order. Closing right after writing is not enough: when ubusd fails to
+// write to a client that has gone, it drops that client without reading
+// what it had still sent.
+func (c *Conn) confirm(s *session) {
+	ctx, cancel := context.WithTimeout(c.closedCtx, confirmTimeout)
+	defer cancel()
+	c.do(ctx, exchange{
+		typ:    msgPing,
+		match:  peerIs(0),
+		sess:   s,
+		build:  func(*msgBuilder) error { return nil },
+		handle: func(_ *session, m *message) (bool, error) { return m.typ == msgStatus, nil },
+	})
 }
 
 // unregisterAll stops ubusd from routing new events, notifications and

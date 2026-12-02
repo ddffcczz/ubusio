@@ -145,8 +145,13 @@ More in [example_test.go](example_test.go) and the package documentation.
   error when its own context ended (the connection is then closed by
   force), `ErrShutdownAborted` when somebody else forced it. After `Close`
   of a listener, subscriber, monitor or object no new handler of it
-  starts and queued work is discarded. A handler that ignores its context
-  cannot be stopped. See [docs/lifecycle.md](docs/lifecycle.md).
+  starts and queued work is discarded.
+- **Waiting is not stopping.** `Close`, and a `Shutdown` whose context
+  ends, stop *waiting* for handlers; they cannot stop their execution. A
+  running handler goes on after they return, cancelling its context only
+  asks it to end, and its side effects are neither prevented nor undone.
+  Track your handlers if you need to know they have finished. See
+  [docs/lifecycle.md](docs/lifecycle.md).
 - **Registrations** (`AddObject`, `Listen`, `Monitor`, `NewSubscriber`/`Subscribe`)
   return handles with an idempotent `Close` and `CloseOnDone(ctx)`.
   The `ctx` passed to these calls bounds only the registration request

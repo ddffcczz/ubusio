@@ -381,7 +381,7 @@ func (s *Subscriber) prepare() []*subscription {
 		for _, target := range ended {
 			target := target
 			s.queue.submit(func() {
-				if !s.closed.Load() {
+				if !s.closed.Load() && !s.c.halted() {
 					fn(target, "")
 				}
 			}, nil)
@@ -453,6 +453,9 @@ func (s *Subscriber) deliver(sess *session, m *message) {
 		s.c.runHandler(s.handler, req, data, func() bool {
 			// Not on a closed subscriber, and not for a session that has
 			// ended since the notification arrived.
+			if s.c.halted() {
+				return false
+			}
 			if req.sess.isDead() {
 				s.sessionGone(req)
 				return false
@@ -510,7 +513,7 @@ func (s *Subscriber) targetRemoved(target uint32) {
 	s.mu.Unlock()
 	if fn := s.onRemove; fn != nil {
 		s.queue.submit(func() {
-			if !s.closed.Load() {
+			if !s.closed.Load() && !s.c.halted() {
 				fn(target, path)
 			}
 		}, nil)
