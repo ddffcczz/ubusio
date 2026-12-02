@@ -41,7 +41,7 @@ Bug reports, protocol fixes and compatibility findings are welcome.
 | `compat/` | Tests against the real `ubusd`, `ubus` tool and libubus (Linux only, see [compat/README.md](compat/README.md)) |
 | `compat/benchgo`, `compat/benchc.c`, `compat/bench.sh` | Benchmark of ubusio against libubus (`make bench`, see [docs/benchmarks.md](docs/benchmarks.md)) |
 | `compat/size/` | Programs measured by `scripts/size.sh` (see [docs/size.md](docs/size.md)) |
-| `scripts/` | `ci.sh`, the local and CI gate; `size.sh` |
+| `scripts/` | `ci.sh`, the local and CI gate; `size.sh`; `apidiff.sh` |
 | `SECURITY.md` | How to report security problems |
 | `docs/` | Protocol and compatibility notes |
 
@@ -61,6 +61,8 @@ make cover        # coverage summary
 make ci           # gofmt check, vet, race tests, cross-build (scripts/ci.sh)
 make compat       # tests against real ubusd/libubus (Linux, see compat/README.md)
 make bench        # ubusio vs libubus benchmark (Linux, see docs/benchmarks.md)
+make stress       # randomized lifecycle stress under -race (STRESSTIME=2m)
+make apidiff      # exported API against the last release (additions only)
 ```
 
 `make ci` must pass before you open a pull request. It also prints the

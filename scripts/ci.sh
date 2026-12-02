@@ -36,10 +36,10 @@ fi
 cat "$workdir/test.log"
 
 echo "== coverage"
-grep 'coverage:' "$workdir/test.log" | grep -v -e fakeubusd -e /compat/ || true
-grep -v -e '/internal/fakeubusd/' -e '/compat/' "$workdir/cover.out" >"$workdir/cover-nofake.out"
+grep 'coverage:' "$workdir/test.log" | grep -v -e fakeubusd -e /compat/ -e /scripts/ || true
+grep -v -e '/internal/fakeubusd/' -e '/compat/' -e '/scripts/' "$workdir/cover.out" >"$workdir/cover-nofake.out"
 total=$(go tool cover -func="$workdir/cover-nofake.out" | awk '/^total:/ { sub("%", "", $3); print $3 }')
-echo "total (without internal/fakeubusd and compat/): $total% (minimum $MIN_TOTAL%)"
+echo "total (without internal/fakeubusd, compat/ and scripts/): $total% (minimum $MIN_TOTAL%)"
 fail=0
 if ! awk -v t="$total" -v m="$MIN_TOTAL" 'BEGIN { exit !(t + 0 >= m + 0) }'; then
 	echo "coverage below minimum: total $total% < $MIN_TOTAL%" >&2
@@ -61,6 +61,9 @@ for entry in $MIN_PKG; do
 done
 [ "$fail" -eq 0 ] || exit 1
 
+echo "== lifecycle stress (race, ${STRESSTIME:-20s})"
+UBUSIO_STRESS=${STRESSTIME:-20s} go test -race -count=1 -run TestLifecycleStress .
+
 echo "== cross-build (CGO_ENABLED=0)"
 for target in linux/amd64 linux/386 linux/arm64 linux/arm/5 linux/arm/7 linux/mips linux/mipsle; do
 	os=${target%%/*}
@@ -75,6 +78,9 @@ done
 
 # Platforms without SCM_RIGHTS must keep compiling (library, tests and
 # stand-in); they are only built and vetted.
+echo "== compat tests and benchmark programs vet"
+CGO_ENABLED=0 GOOS=linux go vet -tags compat .
+
 echo "== other platforms (build and vet only)"
 for target in windows/amd64 plan9/amd64 freebsd/amd64 darwin/arm64; do
 	os=${target%%/*}

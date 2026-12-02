@@ -2,17 +2,29 @@
 
 ## Unreleased
 
+- `Conn.Shutdown(ctx)`: graceful close. While draining, external calls and
+  new registrations fail with `ErrShuttingDown`, calls made with the
+  context of a running handler of the connection and requests in flight
+  complete, late requests are answered with `StatusNotFound`, nothing
+  reconnects, and the socket stays open until the drain ends. Results are
+  per caller: nil, the caller's own context error (wrapped; that caller
+  forces the close) or `ErrShutdownAborted`. `ErrShutdownInHandler` for a
+  handler context of the same connection.
+- The connection lifecycle was redesigned: only one connection attempt at
+  a time (in reconnect mode only the background loop dials), `Close`
+  interrupts any blocked I/O and never waits for registration locks,
+  replies owed by the library go through a bounded per-session queue
+  (`Stats.DroppedReplies`), `Object.Remove` honours its context and
+  refuses calls not started before removing the object.
+- Integration tests runnable on a target without Docker
+  (`compat/bundle.sh`, `compat/run-on-target.sh`); the libubus peer is
+  optional. Lifecycle stress (`make stress`, short run in `scripts/ci.sh`)
+  and an API comparison with the last release (`make apidiff`).
+
 - Fixes: reply limits apply to listings only (not to the lookup of an exact
   path or the calls using it); `Stats` reports `FDsLost`; oversized
   MONITOR messages are accepted only while a monitor is registered on the
   session; `CallFD` returns no file with `ErrFDLost`.
-
-- `Conn.Shutdown(ctx)`: graceful close (stop accepting work, wait for
-  handlers, deferred requests and requests in flight, then close; forced
-  with a wrapped context error when ctx ends). New errors
-  `ErrShuttingDown`, `ErrShutdownInHandler`. `Close` aborts a connection
-  attempt or restore in progress. `Object.Remove` discards calls not
-  started and refuses them. See docs/lifecycle.md.
 
 - `Objects` and wildcard `Lookup` are bounded by `WithReplyLimits` like call
   results (`ErrTooManyReplies`; `Objects` returns the objects received so

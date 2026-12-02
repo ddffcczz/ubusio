@@ -1,7 +1,7 @@
 GO ?= go
 FUZZTIME ?= 30s
 
-.PHONY: all build test race vet fmt fmt-check fuzz cover ci compat bench
+.PHONY: all build test race vet fmt fmt-check fuzz cover ci compat bench stress apidiff
 
 all: ci
 
@@ -49,3 +49,12 @@ compat:
 # docs/benchmarks.md); prints a markdown report.
 bench:
 	./compat/bench.sh
+
+# Randomized lifecycle stress under the race detector for STRESSTIME.
+STRESSTIME ?= 2m
+stress:
+	UBUSIO_STRESS=$(STRESSTIME) $(GO) test -race -count=1 -timeout 0 -run 'TestLifecycleStress' -v .
+
+# Exported API against the last release: only additions are accepted.
+apidiff:
+	./scripts/apidiff.sh
