@@ -31,7 +31,8 @@ gobin=$res/benchgo
 (cd "$root" && CGO_ENABLED=0 go build -ldflags='-s -w' -o "$gobin" ./compat/benchgo)
 
 run_one() { # name lang cmd... : appends "lang scenario variant metric value" lines
-	prefix=$WORK/$1/prefix
+	name=$1
+	prefix=$WORK/$name/prefix
 	lang=$2
 	shift 2
 	dir=$(mktemp -d)
@@ -41,13 +42,20 @@ run_one() { # name lang cmd... : appends "lang scenario variant metric value" li
 	i=0
 	while [ ! -S "$sock" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
 	chmod 666 "$sock"
-	LD_LIBRARY_PATH=$prefix/lib "$WORK/$1/peer" "$sock" >/dev/null &
+	LD_LIBRARY_PATH=$prefix/lib "$WORK/$name/peer" "$sock" >/dev/null &
 	peer=$!
 	sleep 0.5
-	LD_LIBRARY_PATH=$prefix/lib "$@" "$sock" | awk -v l="$lang" -F'\t' '{ print l "\t" $0 }'
+	out=$dir/client.out
+	status=0
+	LD_LIBRARY_PATH=$prefix/lib "$@" "$sock" >"$out" || status=$?
+	awk -v l="$lang" -F'\t' '{ print l "\t" $0 }' "$out"
 	kill $peer $ubusd 2>/dev/null || true
 	wait 2>/dev/null || true
 	rm -rf "$dir"
+	if [ "$status" -ne 0 ]; then
+		echo "bench: $lang client failed (exit $status) against $name" >&2
+		return 1
+	fi
 }
 
 echo "# Benchmark report"

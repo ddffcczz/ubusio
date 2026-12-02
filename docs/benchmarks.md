@@ -18,8 +18,8 @@ the same ubusd and the same test peer (`compat/peer.c`, object
 | Scenario | Workload | Metrics |
 |---|---|---|
 | `call_seq` | sequential `echo` calls to the peer with `{"s": <n bytes>}`, n = 1, 1 KiB, 64 KiB (3000, 3000, 500 calls after 100 warm-up calls); object id looked up once and reused (ubusio: lookup cache) | mean, p50, p99 latency (us); RSS, heap, threads or goroutines |
-| `call_conc` | 1, 8, 64 callers for 2 s, each with its own connection (Go: goroutines; C: processes), small `echo` calls | calls/s |
-| `events` | send: 5000 events to `compat.ev.bench` (the peer listens); receive: the peer emits a burst of 5000 events, the client waits for all | events/s |
+| `call_conc` | 1, 8, 64 callers, each with its own connection (Go: goroutines; C: processes), small `echo` calls; every caller's clock starts after it is connected and runs 2 s (the C callers' windows may be offset by their start-up) | calls/s |
+| `events` | (Go handler queue sized to the burst, drops reported as `dropped_locally`) send: 5000 events to `compat.ev.bench` (the peer listens); receive: the peer emits a burst of 5000 events, the client waits for all | events/s |
 | `object` | register one object with one method; round trip of a call from a second connection to its handler (Go: second connection in the same process; C: server in a forked process) | registration time, latency |
 | `lookup_list` | list 1000 registered objects with a wildcard lookup, 30 times | mean, p50, p99 (us) |
 | `cold_start` | connect, look up, call, close, 300 times | mean, p50, p99 (us) |
@@ -29,6 +29,8 @@ scenario; for Go also the heap in use and the goroutine count. The report
 ends with the static size of the stripped Go client
 (`CGO_ENABLED=0`, `-ldflags='-s -w'`, no shared libraries) against the C
 client plus `libubus.so` and `libubox.so` it needs (unstripped build copies).
+
+`bench.sh` stops with an error if a client exits with a non-zero status.
 
 Each scenario is repeated `BENCH_RUNS` times (default 3) and the median
 is reported.

@@ -18,7 +18,8 @@ Bug reports, protocol fixes and compatibility findings are welcome.
   - Do not copy, translate or paste source code, comments or tests from
     libubus, libubox or ubusd, not even in small parts.
   - Do not add or derive anything from the upstream fuzz corpora. Seed
-    inputs under `testdata/` must be written for this project.
+    inputs (in a package's `testdata/`, where it has one, and in the
+    `f.Add` calls of fuzz targets) must be written for this project.
   - Real `ubusd`, the `ubus` tool and libubus are used only as black boxes
     by the compatibility bench (`compat/`), never as a source to port.
 - **Licence.** By submitting a contribution you agree that it is licensed
@@ -34,6 +35,9 @@ Bug reports, protocol fixes and compatibility findings are welcome.
 | `internal/blob` | Low-level blob attribute format |
 | `internal/fakeubusd` | In-process stand-in for `ubusd` used by unit tests |
 | `compat/` | Tests against the real `ubusd`, `ubus` tool and libubus (Linux only, see [compat/README.md](compat/README.md)) |
+| `compat/benchgo`, `compat/benchc.c`, `compat/bench.sh` | Benchmark of ubusio against libubus (`make bench`, see [docs/benchmarks.md](docs/benchmarks.md)) |
+| `scripts/` | `ci.sh`, the local and CI gate |
+| `SECURITY.md` | How to report security problems |
 | `docs/` | Protocol and compatibility notes |
 
 ## Building and testing

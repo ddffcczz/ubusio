@@ -167,19 +167,21 @@ static void call_conc(void)
 	for (k = 0; k < sizeof(counts) / sizeof(counts[0]); k++) {
 		int n = counts[k], i, fds[2];
 		long total = 0;
-		double start;
 
 		if (pipe(fds))
 			die("pipe");
-		start = now_us();
 		for (i = 0; i < n; i++) {
 			if (fork() == 0) {
 				struct ubus_context *c = dial();
 				uint32_t id = lookup(c, "compat.c");
 				long count = 0;
+				double t0;
 
+				/* Time from after the connection is set up, like the
+				 * Go side, which dials before it starts the clock. */
 				build_payload(1);
-				while (now_us() - start < 2e6) {
+				t0 = now_us();
+				while (now_us() - t0 < 2e6) {
 					call_echo(c, id);
 					count++;
 				}
@@ -202,7 +204,8 @@ static void call_conc(void)
 			char v[16];
 
 			snprintf(v, sizeof(v), "%d", n);
-			emit("call_conc", v, "calls_per_s", total / ((now_us() - start) / 1e6));
+			/* Every caller ran for 2 s of its own. */
+			emit("call_conc", v, "calls_per_s", total / 2.0);
 		}
 	}
 }

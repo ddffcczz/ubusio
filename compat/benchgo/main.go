@@ -149,7 +149,10 @@ func callConc() {
 func events() {
 	const n = 5000
 	ctx := context.Background()
-	c := dial()
+	// A handler queue as large as the burst: the C client has no queue,
+	// so drops would make the two numbers incomparable.
+	c, err := ubusio.Dial(ctx, ubusio.WithSocketPath(sock), ubusio.WithHandlerWorkers(4, 2*n))
+	must(err)
 	defer c.Close()
 	// Send rate: the daemon fans out to the peer, which listens for
 	// compat.ev.*.
@@ -162,7 +165,7 @@ func events() {
 	// Receive rate: the peer emits n events in a burst.
 	var got atomic.Int64
 	done := make(chan struct{})
-	_, err := c.Listen(ctx, func(ubusio.Event) {
+	_, err = c.Listen(ctx, func(ubusio.Event) {
 		if got.Add(1) == n {
 			close(done)
 		}
@@ -177,6 +180,7 @@ func events() {
 	case <-time.After(10 * time.Second):
 		emit("events", "receive", "received_of_5000", float64(got.Load()))
 	}
+	emit("events", "receive", "dropped_locally", float64(c.Stats().DroppedEvents))
 	resources("events")
 }
 
