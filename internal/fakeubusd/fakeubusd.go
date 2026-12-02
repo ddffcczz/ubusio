@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
 	"github.com/ddffcczz/ubusio/internal/blob"
@@ -75,6 +76,9 @@ type Server struct {
 	// nonRoot makes the monitor object refuse clients, like ubusd does
 	// for clients that are not root.
 	nonRoot atomic.Bool
+	// monitorDelay delays the reply to the monitor object's methods
+	// (nanoseconds), after the registration took effect.
+	monitorDelay atomic.Int64
 
 	ln   net.Listener
 	path string
@@ -176,6 +180,17 @@ func (s *Server) SetTxQueueLimit(n int) { s.txQueueLimit.Store(int64(n)) }
 // SetNonRoot makes the monitor object refuse clients, like ubusd does
 // for clients that are not root.
 func (s *Server) SetNonRoot(v bool) { s.nonRoot.Store(v) }
+
+// SetMonitorReplyDelay delays the status reply of monitor add/remove,
+// after the registration took effect.
+func (s *Server) SetMonitorReplyDelay(d time.Duration) { s.monitorDelay.Store(int64(d)) }
+
+// MonitorCount returns the number of clients with monitoring enabled.
+func (s *Server) MonitorCount() int {
+	s.monMu.Lock()
+	defer s.monMu.Unlock()
+	return len(s.monitors)
+}
 
 // Path returns the socket path.
 func (s *Server) Path() string { return s.path }
@@ -661,6 +676,9 @@ func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte, 
 		case method == "add" || method == "remove":
 			s.setMonitor(c, method == "add")
 			st = 0
+			if d := s.monitorDelay.Load(); d > 0 {
+				time.Sleep(time.Duration(d))
+			}
 		}
 		status(c, seq, peer, uint32(st))
 		return 0

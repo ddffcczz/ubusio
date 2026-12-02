@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
 	"github.com/ddffcczz/ubusio/internal/blob"
@@ -120,13 +121,15 @@ const (
 // reports everything to a monitor.
 type MonitorOption func(*Monitor)
 
-// MonitorTypes reports only messages of the given types.
+// MonitorTypes reports only messages of the given types. Repeated use adds
+// types; without arguments it does nothing.
 func MonitorTypes(types ...MessageType) MonitorOption {
 	return func(m *Monitor) {
+		// Repeated options add up; without types the option is a no-op.
 		for _, t := range types {
 			m.types[t] = true
+			m.filterTypes = true
 		}
-		m.filterTypes = len(types) > 0
 	}
 }
 
@@ -153,6 +156,11 @@ type Monitor struct {
 	dropped atomic.Uint64
 	missed  atomic.Uint64
 	closed  atomic.Bool
+	// queued is the data (with overhead) of reports waiting for the
+	// handler, bounded by limit so that a flood of monitored traffic
+	// cannot use the whole connection budget.
+	queued atomic.Int64
+	limit  int64
 
 	seqMu   sync.Mutex
 	seqSess *session
@@ -176,6 +184,12 @@ type Monitor struct {
 // of a message the handler generates may follow immediately: use
 // MonitorExcludeSelf to avoid feedback.
 //
+// Reports waiting for the handler use at most a quarter of the memory
+// budget (see WithMemoryBudget), the rest are dropped, so that a flood of
+// monitored traffic leaves room for calls. Handler panics are recovered
+// and dropped. A monitor shares the worker pool and reader with the
+// connection's other work: use a dedicated Conn for it.
+//
 // ctx bounds only the registration request; the registration lasts
 // until Close (or the connection is closed).
 func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...MonitorOption) (*Monitor, error) {
@@ -187,6 +201,12 @@ func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...
 		o(m)
 	}
 	m.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
+	// A quarter of the connection budget, but room for one maximum-size
+	// message: a monitor sees traffic of all clients.
+	m.limit = c.budget.limit / 4
+	if min := int64(DefaultMaxMessageSize + readSlack); m.limit < min && min <= c.budget.limit/2 {
+		m.limit = min
+	}
 	err := c.registration(ctx, func(s *session) error {
 		c.reg.mu.Lock()
 		if c.reg.monitor != nil {
@@ -221,8 +241,27 @@ func (m *Monitor) register(ctx context.Context, s *session) error {
 	err := m.c.invokeInternal(ctx, s, systemObjectMonitor, "add", nil)
 	if err != nil {
 		m.bind.clear()
+		var st Status
+		if !errors.As(err, &st) {
+			// ubusd may have accepted the request before the context
+			// ended or the connection broke: take the monitor away again
+			// so that it does not stream into a client nobody serves.
+			m.c.removeMonitorLater(s)
+		}
 	}
 	return err
+}
+
+// removeMonitorLater sends a best-effort "remove" on s.
+func (c *Conn) removeMonitorLater(s *session) {
+	if s.isDead() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(c.handlerCtx, 2*time.Second)
+		defer cancel()
+		c.invokeInternal(ctx, s, systemObjectMonitor, "remove", nil)
+	}()
 }
 
 // Dropped returns the number of reports dropped locally because the
@@ -371,12 +410,19 @@ func (m *Monitor) deliver(s *session, h header, body []byte) {
 	}
 	c := m.c
 	size := cost(len(body))
-	if !c.reserve(size) {
+	if m.queued.Add(int64(size)) > m.limit {
+		m.queued.Add(-int64(size))
 		m.drop()
 		return
 	}
-	if !m.queue.submit(func() { defer c.budget.give(size); m.handle(f) }) {
-		c.budget.give(size)
+	if !c.reserve(size) {
+		m.queued.Add(-int64(size))
+		m.drop()
+		return
+	}
+	release := func() { c.budget.give(size); m.queued.Add(-int64(size)) }
+	if !m.queue.submit(func() { defer release(); m.handle(f) }) {
+		release()
 		m.drop()
 	}
 }
@@ -390,6 +436,7 @@ func (m *Monitor) handle(f monitorFrame) {
 	if m.closed.Load() {
 		return
 	}
+	defer func() { recover() }() // a panicking handler must not kill the process
 	m.handler(m.c.decodeMonitor(f))
 }
 

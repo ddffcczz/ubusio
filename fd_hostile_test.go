@@ -306,3 +306,38 @@ func TestRequestKeepsOneFD(t *testing.T) {
 		t.Fatalf("release did not close the queued descriptor: %v", err)
 	}
 }
+
+// Descriptors tracked after the connection was closed are closed at once.
+func TestFDTrackerAfterClose(t *testing.T) {
+	var tr fdTracker
+	tr.closeAll()
+	r, w := pipeT(t)
+	d, err := dupFile(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.track(d)
+	closedProbe(t, r, w)
+}
+
+// A second descriptor that arrives in a later piece of the header is
+// closed; the first one is delivered.
+func TestReadFrameConnExtraFDLaterPiece(t *testing.T) {
+	a, b := unixPair(t)
+	r1, w1 := pipeT(t)
+	r2, w2 := pipeT(t)
+	f := testFrame(t, msgStatus, 1)
+	go func() {
+		sendRights(t, a, f[:3], int(w1.Fd()))
+		time.Sleep(30 * time.Millisecond)
+		sendRights(t, a, f[3:], int(w2.Fd()))
+	}()
+	var hb [frameHeaderLen]byte
+	_, _, fd, _, err := readFrameConn(b, hb[:], newOOB(), 1<<16)
+	if err != nil || fd == nil {
+		t.Fatal(fd, err)
+	}
+	fd.Close()
+	closedProbe(t, r1, w1)
+	closedProbe(t, r2, w2)
+}

@@ -186,6 +186,11 @@ func finishFrame(r io.Reader, hdrBuf []byte, maxSize int) (header, []byte, error
 	// ubusd adds a few attributes (object id, caller user and group)
 	// when forwarding a request that was just under its limit, so
 	// incoming messages get some headroom.
+	if h.typ == msgMonitor && maxSize < DefaultMaxMessageSize {
+		// Monitor reports wrap messages of other clients, which are
+		// bounded by ubusd's limit, not by ours.
+		maxSize = DefaultMaxMessageSize
+	}
 	if n > maxSize+readSlack {
 		return h, nil, fmt.Errorf("%w: incoming message exceeds size limit", errProtocol)
 	}

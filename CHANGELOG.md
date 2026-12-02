@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Monitor: reports use at most a quarter of the memory budget; reports
+  up to 1 MiB are accepted even with a smaller `WithMaxMessageSize`; a
+  registration whose reply is lost is removed again; handler panics are
+  recovered; repeated `MonitorTypes` options add up.
+
 - Descriptors that nobody asked for are closed on arrival and a request
   keeps at most one (a hostile object owner could make a process hold
   thousands by flooding statuses). Lost ancillary data is counted

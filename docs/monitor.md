@@ -67,6 +67,18 @@ Every call argument and reply on the bus is visible to a monitor.
   order, through the same bounded queue and memory budget as event
   listeners. Local drops: `Monitor.Dropped`, `Stats.DroppedMonitorMessages`.
   Reports lost by ubusd: `Monitor.Missed` (sequence gaps).
+- Reports waiting for the handler use at most a quarter of the connection's
+  memory budget (room for one maximum-size message at least); the rest are
+  dropped and counted, so a flood of monitored traffic leaves room for
+  calls. A monitor still shares the reader and the worker pool with the
+  connection's other work: use a dedicated `Conn` for it. A panic in the
+  handler is recovered and the report dropped.
+- Reports wrap messages of other clients, so a report of up to ubusd's
+  1 MiB limit is accepted whatever `WithMaxMessageSize` says (only for
+  MONITOR messages). Decoding of its content is still bounded by that
+  option: the event then carries `Err`.
+- A registration whose reply is lost (timeout, cancelled context, broken
+  connection) is taken back with a best-effort `remove`.
 - Malformed reports (wrong attribute sizes, missing mandatory
   attributes) are ignored. A malformed original message is delivered
   with `MonitorEvent.Err` set and the bytes in `Raw`.
