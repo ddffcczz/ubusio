@@ -85,6 +85,8 @@ type message struct {
 	// is tracked by Conn.fds until it is handed to its consumer or
 	// dropped.
 	fd *os.File
+	// fdLost is set when ancillary data of the message was lost.
+	fdLost bool
 }
 
 // msgAttrs holds the parsed top-level attributes of a message. has records

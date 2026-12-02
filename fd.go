@@ -14,6 +14,11 @@ var (
 	// ErrInvalidFD is returned for a nil-equivalent or closed *os.File
 	// passed as a descriptor to send. Nothing was sent.
 	ErrInvalidFD = errors.New("ubusio: invalid file descriptor")
+	// ErrFDLost is returned by CallFD and CallIDFD, together with the
+	// reply, when the final status arrived with ancillary data that could
+	// not be received: the method may have sent a descriptor that is
+	// lost. The call itself succeeded.
+	ErrFDLost = errors.New("ubusio: a file descriptor sent with the reply was lost")
 	// ErrFDUnsupported is returned on platforms without SCM_RIGHTS.
 	ErrFDUnsupported = errors.New("ubusio: file descriptor passing is not supported on this platform")
 )
@@ -79,6 +84,7 @@ func (c *Conn) dropFD(m *message) {
 type fdExchange struct {
 	send *os.File // sent with the INVOKE
 	recv *os.File // received with the final STATUS
+	lost bool     // the final STATUS lost ancillary data
 }
 
 // CallFD is Call with file descriptors: it sends fd (if not nil) with
@@ -90,12 +96,23 @@ type fdExchange struct {
 //
 // ubus passes one descriptor per message, and only with the request and
 // the final status; data replies cannot carry one. Descriptors need a
-// platform with SCM_RIGHTS (ErrFDUnsupported otherwise).
+// platform with SCM_RIGHTS (ErrFDUnsupported otherwise). Descriptors
+// are not counted in the memory budget.
+//
+// The received file is untrusted input from another process: it may be
+// a FIFO or socket that blocks on read or write, a directory, a device
+// or an O_PATH descriptor. Check it with Stat, use deadlines (SetDeadline
+// works on pipes and sockets) and never use it as the directory of an
+// *at call. If the final status came with ancillary data that could not
+// be received, the reply is returned with ErrFDLost.
 func (c *Conn) CallFD(ctx context.Context, path, method string, args any, fd *os.File) (blobmsg.Table, *os.File, error) {
 	var one singleReply
 	fdx := &fdExchange{send: fd}
 	err := c.callEach(ctx, path, method, args, one.add, fdx)
 	t, err := one.result(err)
+	if err == nil && fdx.lost {
+		err = ErrFDLost
+	}
 	return t, fdx.recv, err
 }
 
@@ -105,12 +122,18 @@ func (c *Conn) CallIDFD(ctx context.Context, id uint32, method string, args any,
 	fdx := &fdExchange{send: fd}
 	err := c.callIDEach(ctx, id, method, args, one.add, fdx)
 	t, err := one.result(err)
+	if err == nil && fdx.lost {
+		err = ErrFDLost
+	}
 	return t, fdx.recv, err
 }
 
 // TakeFD returns the file descriptor the caller sent with the request,
 // or nil if there was none or it was already taken. The caller of
-// TakeFD owns the file and must close it. A descriptor that the handler
+// TakeFD owns the file and must close it. The file comes from an
+// untrusted process: it may be a FIFO or socket that blocks, a
+// directory, a device or an O_PATH descriptor. Stat it before use, use
+// deadlines and never treat it as a directory for *at calls. A descriptor that the handler
 // does not take is closed when the handler returns, also when it
 // deferred the request: take it before returning.
 func (r *Request) TakeFD() *os.File {

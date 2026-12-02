@@ -1,3 +1,5 @@
+//go:build unix
+
 package ubusio
 
 import (
@@ -55,7 +57,7 @@ func BenchmarkReadFramePlain(b *testing.B) {
 
 func BenchmarkReadFrameFD(b *testing.B) {
 	benchRead(b, func(nc *net.UnixConn, hb, oob []byte) error {
-		_, _, _, err := readFrameConn(nc, hb, oob, 1<<20)
+		_, _, _, _, err := readFrameConn(nc, hb, oob, 1<<20)
 		return err
 	})
 }

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Descriptors that nobody asked for are closed on arrival and a request
+  keeps at most one (a hostile object owner could make a process hold
+  thousands by flooding statuses). Lost ancillary data is counted
+  (`Stats.FDsLost`) and reported by `CallFD` as `ErrFDLost`. Documented
+  that received descriptors are untrusted.
+
 - Benchmark harness against libubus (`make bench`, `compat/bench.sh`,
   `compat/benchgo`, `compat/benchc.c`, docs/benchmarks.md). Not run yet:
   no Linux host or Docker was available; the report has no numbers.

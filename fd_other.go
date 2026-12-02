@@ -12,9 +12,9 @@ import (
 // them) and sending one fails with ErrFDUnsupported.
 func newOOB() []byte { return nil }
 
-func readFrameConn(nc *net.UnixConn, hdrBuf, _ []byte, maxSize int) (header, []byte, *os.File, error) {
+func readFrameConn(nc *net.UnixConn, hdrBuf, _ []byte, maxSize int) (header, []byte, *os.File, bool, error) {
 	h, body, err := readFrame(nc, hdrBuf, maxSize)
-	return h, body, nil, err
+	return h, body, nil, false, err
 }
 
 func writeWithFD(*net.UnixConn, []byte, *os.File) (int, error) { return 0, ErrFDUnsupported }

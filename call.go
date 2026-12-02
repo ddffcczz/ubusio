@@ -180,7 +180,7 @@ func (c *Conn) callIDEach(ctx context.Context, id uint32, method string, args an
 // object's owner.
 func (c *Conn) invoke(ctx context.Context, id uint32, method string, data []byte, fn func(blobmsg.Table, int) error, fdx *fdExchange) (fromDaemon bool, err error) {
 	var fnErr error
-	err = c.do(ctx, exchange{typ: msgInvoke, peer: id, match: peerIs(id), fd: fdx.sendFile(), build: func(m *msgBuilder) error {
+	err = c.do(ctx, exchange{typ: msgInvoke, peer: id, match: peerIs(id), fd: fdx.sendFile(), wantFD: fdx != nil, build: func(m *msgBuilder) error {
 		m.u32(attrObjID, id)
 		m.str(attrMethod, method)
 		return m.nested(attrData, func(b []byte) ([]byte, error) { return append(b, data...), nil })
@@ -188,6 +188,9 @@ func (c *Conn) invoke(ctx context.Context, id uint32, method string, data []byte
 		if m.typ == msgStatus {
 			fromDaemon = !m.attrs.has[attrObjID]
 			err := replyStatus(m)
+			if fdx != nil && m.fdLost {
+				fdx.lost = true
+			}
 			if fdx != nil && m.fd != nil && err == nil {
 				// The caller takes the descriptor.
 				fdx.recv = m.fd

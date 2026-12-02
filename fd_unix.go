@@ -22,30 +22,40 @@ func newOOB() []byte { return make([]byte, syscall.CmsgSpace(4*maxRecvFDs)) }
 // descriptor that came with it, if any. The descriptor arrives with the
 // first bytes of the message, so only the header read uses recvmsg; the
 // body is read as before.
-func readFrameConn(nc *net.UnixConn, hdrBuf, oob []byte, maxSize int) (header, []byte, *os.File, error) {
-	fd, err := readHeaderFD(nc, hdrBuf[:frameHeaderLen], oob)
+//
+// lost is set when ancillary data arrived that could not be received
+// (truncated or malformed control data); a descriptor may have been sent
+// that the caller never sees.
+func readFrameConn(nc *net.UnixConn, hdrBuf, oob []byte, maxSize int) (h header, body []byte, fd *os.File, lost bool, err error) {
+	fd, lost, err = readHeaderFD(nc, hdrBuf[:frameHeaderLen], oob)
 	if err != nil {
-		return header{}, nil, nil, err
+		return header{}, nil, nil, false, err
 	}
-	h, body, err := finishFrame(nc, hdrBuf, maxSize)
+	h, body, err = finishFrame(nc, hdrBuf, maxSize)
 	if err != nil {
 		if fd != nil {
 			fd.Close()
 		}
-		return h, nil, nil, err
+		return h, nil, nil, false, err
 	}
-	return h, body, fd, nil
+	return h, body, fd, lost, nil
 }
 
 // readHeaderFD fills hb. The header may arrive in pieces; the descriptor
 // comes with the first piece.
-func readHeaderFD(nc *net.UnixConn, hb, oob []byte) (*os.File, error) {
-	var fd *os.File
+func readHeaderFD(nc *net.UnixConn, hb, oob []byte) (fd *os.File, lost bool, _ error) {
 	n := 0
 	for n < len(hb) {
-		m, oobn, _, _, err := nc.ReadMsgUnix(hb[n:], oob)
+		m, oobn, flags, _, err := nc.ReadMsgUnix(hb[n:], oob)
+		if flags&syscall.MSG_CTRUNC != 0 {
+			lost = true
+		}
 		if oobn > 0 {
-			if f := receivedFile(oob[:oobn]); f != nil {
+			f, ok := receivedFile(oob[:oobn])
+			if !ok {
+				lost = true
+			}
+			if f != nil {
 				if fd == nil {
 					fd = f
 				} else {
@@ -64,20 +74,21 @@ func readHeaderFD(nc *net.UnixConn, hb, oob []byte) (*os.File, error) {
 			if err == io.EOF && n > 0 {
 				err = io.ErrUnexpectedEOF
 			}
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return fd, nil
+	return fd, lost, nil
 }
 
 // receivedFile takes ownership of the descriptors in oob and returns the
 // first one; further ones are closed.
-func receivedFile(oob []byte) *os.File {
+// ok is false when the control data is malformed: descriptors in it, if
+// any, cannot be reached.
+func receivedFile(oob []byte) (first *os.File, ok bool) {
 	msgs, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	var first *os.File
 	for i := range msgs {
 		fds, err := syscall.ParseUnixRights(&msgs[i])
 		if err != nil {
@@ -93,7 +104,7 @@ func receivedFile(oob []byte) *os.File {
 			}
 		}
 	}
-	return first
+	return first, true
 }
 
 // writeWithFD writes frame with f attached to its first bytes. When the

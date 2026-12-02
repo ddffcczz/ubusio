@@ -56,6 +56,7 @@ type Conn struct {
 		droppedEvents        atomic.Uint64
 		droppedNotifications atomic.Uint64
 		droppedMonitor       atomic.Uint64
+		fdsLost              atomic.Uint64
 		overloadedCalls      atomic.Uint64
 	}
 
@@ -120,6 +121,10 @@ type Stats struct {
 	// DroppedMonitorMessages counts monitor messages not delivered
 	// because the monitor's queue was full.
 	DroppedMonitorMessages uint64
+	// FDsLost counts messages that came with ancillary data that could
+	// not be received (truncated or malformed): a file descriptor may have
+	// been sent with them that was lost. See ErrFDLost.
+	FDsLost uint64
 	// OverloadedCalls counts incoming method calls answered with the
 	// overload status because the handler queue was full.
 	OverloadedCalls uint64
@@ -324,6 +329,10 @@ type exchange struct {
 	sess *session
 	// fd is sent with the message (SCM_RIGHTS).
 	fd *os.File
+	// wantFD is set when the caller wants a descriptor that comes with
+	// the final status; descriptors of other requests are closed on
+	// arrival.
+	wantFD bool
 }
 
 // roundTrip runs a standard exchange on the current session.
@@ -357,6 +366,7 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 			return err
 		}
 		defer func() { s.removeRequest(req, clean) }()
+		req.wantFD.Store(x.wantFD)
 		seq = req.seq
 	} else {
 		seq = s.allocSeq()
@@ -624,11 +634,14 @@ func (s *session) readLoop() {
 	var hb [frameHeaderLen]byte
 	oob := newOOB()
 	for {
-		h, body, fd, err := readFrameConn(s.nc, hb[:], oob, s.c.opts.maxMessageSize)
+		h, body, fd, fdLost, err := readFrameConn(s.nc, hb[:], oob, s.c.opts.maxMessageSize)
 		if err != nil {
 			s.close(ErrConnectionLost)
 			s.c.lost(s, err)
 			return
+		}
+		if fdLost {
+			s.c.stats.fdsLost.Add(1)
 		}
 		if fd != nil {
 			// Only requests and final statuses carry descriptors in
@@ -646,7 +659,7 @@ func (s *session) readLoop() {
 			continue
 		}
 		attrs, perr := parseAttrs(body)
-		m := &message{header: h, attrs: attrs, size: len(body), fd: fd}
+		m := &message{header: h, attrs: attrs, size: len(body), fd: fd, fdLost: fdLost}
 		switch h.typ {
 		case msgStatus, msgData:
 			s.deliver(m, perr)
@@ -674,6 +687,11 @@ func (s *session) deliver(m *message, perr error) {
 		r.fail(perr)
 		return
 	}
+	if m.fd != nil && !r.wantFD.Load() {
+		// Like libubus, close descriptors nobody asked for at once:
+		// a hostile object owner must not be able to make us hold them.
+		s.c.dropFD(m)
+	}
 	if r.onReader != nil {
 		r.onReader(s, m)
 	}
@@ -682,6 +700,8 @@ func (s *session) deliver(m *message, perr error) {
 
 // request collects the replies to one outgoing message.
 type request struct {
+	wantFD   atomic.Bool
+	fdKept   bool // guarded by mu
 	seq      uint16
 	match    peerMatch
 	onReader func(*session, *message)
@@ -722,6 +742,14 @@ func (r *request) push(m *message) {
 		r.err = ErrMemoryBudget
 		r.c.dropFD(m)
 	default:
+		if m.fd != nil {
+			// One descriptor per request: only the final status has one.
+			if r.fdKept {
+				r.c.dropFD(m)
+			} else {
+				r.fdKept = true
+			}
+		}
 		r.queue = append(r.queue, m)
 		r.bytes += cost(m.size)
 	}
