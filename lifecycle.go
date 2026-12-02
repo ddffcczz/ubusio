@@ -66,6 +66,9 @@ type testHooks struct {
 	// afterTake runs after a queued job was taken for execution, before
 	// it runs.
 	afterTake func()
+	// afterLookup runs in a call by path between the lookup and the
+	// invocation.
+	afterLookup func()
 	// beforeResult runs in Shutdown after it stopped waiting, before it
 	// decides its result.
 	beforeResult func(ctx context.Context)

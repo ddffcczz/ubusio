@@ -286,7 +286,8 @@ func TestNoReconnectWhileDraining(t *testing.T) {
 	await(t, started, "handler")
 	res := shutdownAsync(c, ctx)
 	waitFor(t, func() bool { return draining(c) })
-	srv = restart(t, srv)
+	before := srv.DialCount()
+	srv.DropClients() // the daemon stays reachable
 	waitFor(t, func() bool { return c.ID() == 0 })
 	close(lost)
 	if err := recvErr(t, callErr, "handler call"); !errors.Is(err, ErrShuttingDown) {
@@ -296,8 +297,9 @@ func TestNoReconnectWhileDraining(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
-	if n := srv.DialCount(); n != 0 {
-		t.Fatalf("%d dials while draining", n)
+	// Only "other" reconnects, if anybody: it has no reconnect option.
+	if n := srv.DialCount(); n != before {
+		t.Fatalf("%d dials while draining", n-before)
 	}
 }
 
@@ -392,9 +394,11 @@ func TestShutdownBeforeInstall(t *testing.T) {
 	srv := startServer(t)
 	ctx := ctxT(t)
 	var armed atomic.Bool
+	var installed atomic.Int32
 	res := make(chan error, 1)
 	var c *Conn
 	c = dialT(t, srv, WithReconnect(func(int) time.Duration { return 50 * time.Millisecond }),
+		OnReconnect(func(*Conn, error) { installed.Add(1) }),
 		withHooks(testHooks{beforeInstall: func() {
 			if armed.Swap(false) {
 				go func() { res <- c.Shutdown(context.Background()) }()
@@ -416,6 +420,10 @@ func TestShutdownBeforeInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := delivered.Load()
+	time.Sleep(50 * time.Millisecond)
+	if installed.Load() != 0 {
+		t.Fatal("the restored session was installed after Shutdown started")
+	}
 	waitFor(t, func() bool { return srv.ClientCount() == 0 })
 	if srv.PatternCount() != 0 || srv.MonitorCount() != 0 {
 		t.Fatalf("patterns %d, monitors %d", srv.PatternCount(), srv.MonitorCount())
@@ -440,10 +448,15 @@ func TestLateInvokesAllAnswered(t *testing.T) {
 	await(t, started, "handler")
 	res := shutdownAsync(c, ctx)
 	waitFor(t, func() bool { return draining(c) })
+	// Let the refusals pile up behind a write in progress.
+	wlock := c.sessionNow().wlock
+	wlock <- struct{}{}
 	const n = 100
 	for i := 0; i < n; i++ {
 		peer.send(msgInvoke, uint16(100+i), obj.ID(), body)
 	}
+	time.Sleep(300 * time.Millisecond)
+	<-wlock
 	got := map[uint16]bool{}
 	for len(got) < n {
 		m := peer.recv()
@@ -518,6 +531,13 @@ func TestFailedRegistrationsLeaveNoQueues(t *testing.T) {
 		}
 		if _, err := c.Monitor(ctx, func(MonitorEvent) {}); err == nil {
 			t.Fatal("Monitor")
+		}
+	}
+	// Registrations without queued work are not known to the pool either.
+	srv.SetNonRoot(false)
+	for i := 0; i < 100; i++ {
+		if _, err := c.Listen(ctx, func(Event) {}, "y"); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if n := queuesWithBacklog(c); n != 0 {
@@ -946,4 +966,115 @@ func TestOverloadIsNotADroppedReply(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 	release()
+}
+
+// A descriptor handed to the caller's code is never closed by the
+// library afterwards: not on Close and not when the session is lost.
+func TestFDOwnershipTransferred(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	server, client := dialT(t, srv), dialT(t, srv)
+	replyR, replyW := pipeT(t)
+	taken := make(chan *os.File, 1)
+	if _, err := server.AddObject(ctx, "fd", []Method{{Name: "m", Handler: func(_ context.Context, r *Request) error {
+		taken <- r.TakeFD()
+		return r.SetReplyFD(replyW)
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	argR, argW := pipeT(t)
+	_, got, err := client.CallFD(ctx, "fd", "m", nil, argW)
+	if err != nil || got == nil {
+		t.Fatal(got, err)
+	}
+	defer got.Close()
+	held := <-taken
+	defer held.Close()
+	restart(t, srv) // both sessions are lost
+	client.Close()
+	server.Close()
+	for name, p := range map[string][2]*os.File{"CallFD": {replyR, got}, "TakeFD": {argR, held}} {
+		if _, err := p[1].WriteString("x"); err != nil {
+			t.Fatalf("%s: the library closed a descriptor it handed over: %v", name, err)
+		}
+		p[0].SetReadDeadline(time.Now().Add(quick))
+		if _, err := p[0].Read(make([]byte, 1)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+// A registration in flight when Shutdown starts is waited for and
+// completes.
+func TestShutdownWaitsForRegistrationInFlight(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv)
+	seen, release := srv.Hold("register")
+	defer release()
+	listen := make(chan error, 1)
+	go func() { _, err := c.Listen(ctx, func(Event) {}, "x"); listen <- err }()
+	await(t, seen, "registration")
+	res := shutdownAsync(c, ctx)
+	waitFor(t, func() bool { return draining(c) })
+	select {
+	case err := <-res:
+		t.Fatalf("Shutdown returned with a request in flight: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	if err := recvErr(t, listen, "Listen"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, res, "Shutdown"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A call admitted before Shutdown completes, also between its lookup and
+// its invocation.
+func TestShutdownWaitsForCallBetweenRequests(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	at, proceed := make(chan struct{}), make(chan struct{})
+	c := dialT(t, srv, withHooks(testHooks{afterLookup: func() {
+		close(at)
+		<-proceed
+	}}))
+	other := dialT(t, srv)
+	if _, err := other.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error { return nil }}}); err != nil {
+		t.Fatal(err)
+	}
+	call := make(chan error, 1)
+	go func() { _, err := c.Call(ctx, "svc", "m", nil); call <- err }()
+	await(t, at, "lookup")
+	res := shutdownAsync(c, ctx)
+	waitFor(t, func() bool { return draining(c) })
+	select {
+	case err := <-res:
+		t.Fatalf("Shutdown returned between the requests of a call: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(proceed)
+	if err := recvErr(t, call, "call"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, res, "Shutdown"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A descriptor that arrived together with lost ancillary data is closed,
+// not returned.
+func TestFDLostClosesReceivedFile(t *testing.T) {
+	r, w := pipeT(t)
+	d, err := dupFile(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := &fdExchange{recv: d, lost: true}
+	if f, err := x.result(nil); f != nil || !errors.Is(err, ErrFDLost) {
+		t.Fatal(f, err)
+	}
+	closedProbe(t, r, w)
 }

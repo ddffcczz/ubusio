@@ -285,6 +285,19 @@ func (s *Server) waitResume() {
 	}
 }
 
+// DropClients disconnects every client; the server keeps accepting.
+func (s *Server) DropClients() {
+	s.mu.Lock()
+	cls := make([]*client, 0, len(s.clients))
+	for _, c := range s.clients {
+		cls = append(cls, c)
+	}
+	s.mu.Unlock()
+	for _, c := range cls {
+		c.kill()
+	}
+}
+
 // Path returns the socket path.
 func (s *Server) Path() string { return s.path }
 

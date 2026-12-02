@@ -64,7 +64,7 @@ func within(t *testing.T, d time.Duration, what string, fn func()) {
 // Close never waits for user handlers, so it can be called from inside
 // any kind of handler.
 func TestCloseFromHandlers(t *testing.T) {
-	for _, kind := range []string{"method", "listener", "subscriber", "monitor", "onsubscribers"} {
+	for _, kind := range []string{"method", "listener", "subscriber", "monitor", "onsubscribers", "ontargetremoved"} {
 		t.Run(kind, func(t *testing.T) {
 			srv := startServer(t)
 			ctx := ctxT(t)
@@ -98,6 +98,17 @@ func TestCloseFromHandlers(t *testing.T) {
 			case "onsubscribers":
 				c.AddObject(ctx, "svc2", nil, OnSubscribers(func(bool) { fire() }))
 				other.Subscribe(ctx, "svc2", func(context.Context, *Request) error { return nil })
+			case "ontargetremoved":
+				obj, _ := other.AddObject(ctx, "gone", nil)
+				sub, err := c.NewSubscriber(ctx, func(context.Context, *Request) error { return nil },
+					OnTargetRemoved(func(uint32, string) { fire() }))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sub.Subscribe(ctx, "gone"); err != nil {
+					t.Fatal(err)
+				}
+				obj.Close()
 			}
 			select {
 			case <-closed:

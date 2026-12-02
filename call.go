@@ -132,6 +132,9 @@ func (c *Conn) callEach(ctx context.Context, path, method string, args any, fn f
 			return err
 		}
 	}
+	if h := c.opts.hooks.afterLookup; h != nil {
+		h()
+	}
 	fromDaemon, err := c.invoke(ctx, id, method, data, fn, fdx)
 	if cached && fromDaemon && errors.Is(err, StatusNotFound) {
 		c.cacheDrop(path, id)
