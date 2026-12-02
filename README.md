@@ -1,5 +1,10 @@
 # ubusio
 
+[![CI](https://github.com/ddffcczz/ubusio/actions/workflows/ci.yml/badge.svg)](https://github.com/ddffcczz/ubusio/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/ddffcczz/ubusio.svg)](https://pkg.go.dev/github.com/ddffcczz/ubusio)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go Version](https://img.shields.io/badge/Go-1.23+-00ADD8.svg)](go.mod)
+
 A pure-Go client and server library for [ubus](https://openwrt.org/docs/techref/ubus),
 the OpenWrt micro bus.
 
