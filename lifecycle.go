@@ -19,7 +19,8 @@ import (
 // Lock order: regSem -> operation lock of a registration (see ops.go) ->
 // recon.mu -> Conn.mu -> reg.mu -> (Object.pmu | orderedQueue.mu) ->
 // workerPool.mu -> tracker.mu. session.mu may be taken under Conn.mu and
-// nothing is locked under it; request.mu is a leaf as well. No network I/O happens under Conn.mu; I/O
+// nothing is locked under it; under request.mu only the descriptor
+// tracker, a leaf, is locked. No network I/O happens under Conn.mu; I/O
 // under regSem and operation locks is bounded by a context, and Close and
 // Shutdown never wait for them longer than their own context.
 type lifeState uint8

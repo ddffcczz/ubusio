@@ -80,9 +80,11 @@ the caller's context bounds only how long the caller waits.
   monitor slot may still be taken: a new `AddObject` of the same path can
   fail briefly, a new `Monitor` waits. This also holds for an answer that
   arrives after the request timeout. Until the change ends, `Shutdown`
-  waits for it: at the latest a request timeout after the caller gave up,
-  plus up to two seconds to undo what was done (without a request timeout:
-  when ubusd answers).
+  waits for it, as long as its own context allows. The registration itself
+  is given up at the latest a request timeout after its caller; undoing
+  it, and withdrawing it while `Shutdown` is under way, are further
+  requests with that timeout each, so the whole can take up to about three
+  request timeouts (without a request timeout: until ubusd answers).
 - A creation in flight when `Shutdown` starts completes; its listener or
   monitor is then removed at ubusd like the others.
 - A removal whose caller gave up goes on; a further `Close` or `Remove`

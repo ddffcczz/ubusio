@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -964,6 +965,74 @@ func TestIDClaim(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := removals(); n != 1 {
 		t.Fatalf("%d removals", n)
+	}
+}
+
+// A refused add_object leaves no route to the id that came before the
+// refusal.
+func TestRefusedAddObjectUnbound(t *testing.T) {
+	path := evilServer(t, func(nc *net.UnixConn) {
+		var hb [frameHeaderLen]byte
+		h, _, err := readFrame(nc, hb[:], 1<<20)
+		if err != nil {
+			return
+		}
+		nc.Write(frameOf(msgData, h.seq, h.peer, func(m *msgBuilder) { m.u32(attrObjID, 777) }))
+		nc.Write(frameOf(msgStatus, h.seq, h.peer, func(m *msgBuilder) { m.u32(attrStatus, uint32(StatusInvalidArgument)) }))
+		readFrame(nc, hb[:], 1<<20) // until the client leaves
+	})
+	c, err := Dial(ctxT(t), WithSocketPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.AddObject(ctxT(t), "svc", nil); !errors.Is(err, StatusInvalidArgument) {
+		t.Fatal(err)
+	}
+	c.reg.mu.Lock()
+	defer c.reg.mu.Unlock()
+	if r, ok := c.reg.byID[777]; ok {
+		t.Fatalf("still routed to %T", r)
+	}
+}
+
+// Only the peer a request was sent to can answer it late.
+func TestLateReplyFromOtherPeerIgnored(t *testing.T) {
+	c := dialT(t, startServer(t))
+	s := c.sessionNow()
+	var seen atomic.Int32
+	r, err := s.newRequest(peerIs(0), func(*session, *message) { seen.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.removeRequest(r, false)
+	s.deliver(&message{header: header{typ: msgData, seq: r.seq, peer: 5}}, nil)
+	if seen.Load() != 0 {
+		t.Fatal("answer of another peer accepted")
+	}
+	s.deliver(&message{header: header{typ: msgData, seq: r.seq}}, nil)
+	if seen.Load() != 1 {
+		t.Fatal("late answer ignored")
+	}
+}
+
+// A reply refused by the memory budget does not keep its descriptor.
+func TestRefusedReplyClosesDescriptor(t *testing.T) {
+	c := dialT(t, startServer(t))
+	r, err := c.sessionNow().newRequest(peerIs(0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := c.budget.limit - c.Stats().BufferedBytes
+	if !c.reserve(int(n)) {
+		t.Fatal("cannot fill the budget")
+	}
+	defer c.budget.give(int(n))
+	pr, pw := pipeT(t)
+	defer pw.Close()
+	r.push(&message{fd: pr})
+	if err := pr.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("descriptor left open (%v)", err)
 	}
 }
 

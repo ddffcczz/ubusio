@@ -170,10 +170,13 @@ func TestFDHostileServer(t *testing.T) {
 		var hb [frameHeaderLen]byte
 		writeWithRights(nc, frameOf(msgNotify, 1, 0, func(m *msgBuilder) { m.u32(attrObjID, 1) }), w1)
 		writeWithRights(nc, frameOf(msgInvoke, 2, 7, func(m *msgBuilder) { m.u32(attrObjID, 12345); m.str(attrMethod, "x") }), w2)
-		for i := 0; i < 2; i++ { // two calls
+		for i := 0; i < 2; { // two calls
 			h, _, err := readFrame(nc, hb[:], 1<<20)
 			if err != nil {
 				return
+			}
+			if h.typ != msgInvoke {
+				continue // the client refusing the INVOKE above
 			}
 			if i == 0 {
 				// DATA with a descriptor, then a plain STATUS.
@@ -190,6 +193,7 @@ func TestFDHostileServer(t *testing.T) {
 				time.Sleep(30 * time.Millisecond)
 				writeWithRights(nc, f[frameHeaderLen:], w4)
 			}
+			i++
 		}
 	})
 	c, err := Dial(ctxT(t), WithSocketPath(path))

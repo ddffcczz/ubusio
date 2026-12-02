@@ -646,8 +646,12 @@ func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byt
 		err = fmt.Errorf("%w: no object id in reply", ErrProtocol)
 	}
 	var st Status
-	if id, ok := claim.abandon(); ok && !errors.As(err, &st) && s != nil {
-		c.discardObject(s, id) // read, but the final status never came
+	if id, ok := claim.abandon(); ok && s != nil {
+		if errors.As(err, &st) {
+			c.reg.unbind(s, id) // refused: there is no object to remove
+		} else {
+			c.discardObject(s, id) // read, but the final status never came
+		}
 	}
 	return 0, err
 }

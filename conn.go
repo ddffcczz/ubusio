@@ -755,7 +755,7 @@ type request struct {
 	onReader func(*session, *message)
 	signal   chan struct{}
 
-	mu    sync.Mutex // a leaf: nothing else is locked under it
+	mu    sync.Mutex // only the descriptor tracker is locked under it
 	queue []*message
 	bytes int
 	err   error
