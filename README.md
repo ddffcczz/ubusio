@@ -18,10 +18,13 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 ## Status
 
 **Pre-1.0.** The API may still change before v1.0.0. All features
-below are implemented, covered by unit tests against an in-process
-stand-in for ubusd, and verified against the real ubusd, ubus CLI and
-libubus of OpenWrt 21.02 and 25.12 on arm64, arm/v7 and amd64 (see
-[compat/](compat/)).
+below are implemented and covered by unit tests against an in-process
+stand-in for ubusd. The unit and compatibility tests of the current tree
+pass on an OpenWrt 25.12.5 arm64 router against private instances of its
+ubusd, with its ubus CLI and libubus. The full bench across OpenWrt 21.02
+and 25.12 on arm64, arm/v7 and amd64 (see [compat/](compat/)) predates the
+changes listed as Unreleased in [CHANGELOG.md](CHANGELOG.md) and has not
+been repeated for them.
 
 | Area | State |
 |---|---|
@@ -30,10 +33,10 @@ libubus of OpenWrt 21.02 and 25.12 on arm64, arm/v7 and amd64 (see
 | Exporting objects and method handlers | implemented |
 | Events: listen (patterns), send | implemented |
 | Subscriptions and notifications (both sides) | implemented |
-| File descriptor passing (SCM_RIGHTS) | implemented, stand-in tests; real-daemon scenario in [compat/](compat/) not yet run |
-| Traffic monitor (`ubus monitor`, root only) | implemented, stand-in tests; real-daemon scenario in [compat/](compat/) not yet run |
+| File descriptor passing (SCM_RIGHTS) | implemented; real ubusd of 25.12.5 (arm64) verified, 21.02 not yet run |
+| Traffic monitor (`ubus monitor`, root only) | implemented; real ubusd of 25.12.5 (arm64) verified, 21.02 not yet run |
 | Reconnect with restoration of objects, listeners and subscriptions | implemented |
-| Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/), passing for 21.02 and 25.12 |
+| Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/); current tree: 25.12.5 arm64; 21.02 last run before the Unreleased changes |
 
 ## Usage
 
@@ -183,7 +186,9 @@ More in [example_test.go](example_test.go) and the package documentation.
 
 Verified with the compatibility bench (Go test binaries for arm64,
 arm/v7 and amd64 against ubusd, the ubus CLI and libubus built from the
-upstream commits each release packages):
+upstream commits each release packages). The states below are those of
+that bench before the changes listed as Unreleased; since then only
+25.12.5 on arm64 has been verified, on a router (`compat/bundle.sh`):
 
 | OpenWrt release | Default socket path | State |
 |---|---|---|

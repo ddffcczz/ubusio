@@ -17,7 +17,8 @@ unprivileged user, `kill -9` of ubusd with automatic reconnect and
 restoration, a slow listener under an event flood, notifications while
 ubusd is killed and restarted, a partial restore (path taken by another
 client) with retry, closing with full queues, cancellation during a
-stream of replies and the connection memory budget. The unit tests of
+stream of replies, the connection memory budget, file descriptor passing,
+the traffic monitor and graceful shutdown. The unit tests of
 every package also run on each architecture.
 
 The C side is built natively; test binaries for other architectures run

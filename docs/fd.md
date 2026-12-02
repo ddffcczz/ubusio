@@ -75,6 +75,7 @@ its final status; data replies cannot carry one.
 
 Tested against the in-process stand-in (which implements the forwarding
 and closing rules above) with real pipes, split headers, extra
-descriptors and leak checks. The C-peer scenario `TestCompatFD` and the
-`fdwrite`/`fdpipe` methods of `compat/peer.c` are written for the bench
-but have not been run against the real ubusd/libubus.
+descriptors and leak checks. `TestCompatFDGo` and the C-peer scenario
+`TestCompatFD` (the `fdwrite`/`fdpipe` methods of `compat/peer.c`) pass
+against the real ubusd and libubus of OpenWrt 25.12.5 on arm64; they have
+not been run against 21.02.

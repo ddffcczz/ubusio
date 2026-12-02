@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Verified: unit tests, compatibility tests (20 passed, none skipped) and a
+two minute lifecycle stress on an OpenWrt 25.12.5 arm64 router against its
+ubusd. Not repeated for these changes: the bench with OpenWrt 21.02,
+arm/v7 and amd64.
+
 - Lifecycle fixes after review: registration changes are carried through
   by the library (the caller's context bounds only the wait; an abandoned
   creation is undone, an abandoned removal goes on), so a registration
@@ -83,17 +88,16 @@
   `Request.TakeFD` and `Request.SetReplyFD` on the handler side.
   Descriptors are tracked and closed on every drop path and on
   `Conn.Close`. The receive path reads message headers with `recvmsg`
-  (about 10% per small message in a loopback benchmark). Stand-in tests
-  only; `TestCompatFD` has not been run against the real ubusd.
+  (about 10% per small message in a loopback benchmark). Covered by
+  `TestCompatFD` and `TestCompatFDGo` against the real ubusd.
 
 - `Conn.Monitor`: support for the ubus monitor interface (`ubus monitor`):
   typed `MonitorEvent`s with decoded message attributes, filters, bounded
   queue with drop counting (`Monitor.Dropped`,
   `Stats.DroppedMonitorMessages`), detection of reports lost by ubusd
   (`Monitor.Missed`), restoration after reconnect. Needs root. Protocol
-  notes in docs/monitor.md. Tested against the in-process stand-in; the
-  compat bench scenario `TestCompatMonitor` has not been run against the
-  real ubusd yet.
+  notes in docs/monitor.md. Covered by
+  `TestCompatMonitor` against the real ubusd.
 
 ## v0.1.2 (2026-12-02)
 
