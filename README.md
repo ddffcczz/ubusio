@@ -197,6 +197,7 @@ make fuzz    # run every fuzz target for FUZZTIME (default 30s)
 
 MIT, see [LICENSE](LICENSE).
 
-This is an independent implementation of the ubus wire protocol written
-from its public description; it contains no code from the ubus or libubox
-projects.
+ubusio is an independent implementation written from the public
+description of the ubus wire protocol; the upstream sources were consulted
+only to verify protocol facts and compatibility, and no code from ubus or
+libubox was copied.

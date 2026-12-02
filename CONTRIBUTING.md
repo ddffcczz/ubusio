@@ -13,15 +13,19 @@ Bug reports, protocol fixes and compatibility findings are welcome.
   real daemon of the supported OpenWrt releases (21.02 and 25.12, see
   [docs/compatibility.md](docs/compatibility.md)). If you find a difference
   between daemon versions, document it in that file.
-- **Independent implementation.** The code is written from the public
-  description of the protocol and from the observed behaviour of `ubusd`.
+- **Independent implementation.** ubusio is an independent implementation
+  written from the public description of the ubus wire protocol; the
+  upstream sources were consulted only to verify protocol facts and
+  compatibility, and no code from ubus or libubox was copied.
   - Do not copy, translate or paste source code, comments or tests from
     libubus, libubox or ubusd, not even in small parts.
   - Do not add or derive anything from the upstream fuzz corpora. Seed
     inputs (in a package's `testdata/`, where it has one, and in the
     `f.Add` calls of fuzz targets) must be written for this project.
   - Real `ubusd`, the `ubus` tool and libubus are used only as black boxes
-    by the compatibility bench (`compat/`), never as a source to port.
+    by the compatibility bench (`compat/`). Upstream sources may be read to
+    verify a protocol fact or a compatibility question, never as a source
+    to port.
 - **Licence.** By submitting a contribution you agree that it is licensed
   under the MIT licence of this repository (see [LICENSE](LICENSE)). No CLA
   and no sign-off are required at this stage.
