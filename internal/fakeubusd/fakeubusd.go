@@ -8,6 +8,7 @@ package fakeubusd
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
@@ -78,6 +79,13 @@ type Server struct {
 	// monitorDelay delays the reply to the monitor object's methods
 	// (nanoseconds), after the registration took effect.
 	monitorDelay atomic.Int64
+
+	dials   atomic.Int64
+	refuse  atomic.Bool
+	ops     []string         // guarded by mu
+	holds   map[string]*hold // guarded by mu
+	pauseMu sync.Mutex
+	paused  chan struct{} // non-nil while reading is paused
 
 	ln   net.Listener
 	path string
@@ -191,11 +199,103 @@ func (s *Server) MonitorCount() int {
 	return len(s.monitors)
 }
 
+// hold keeps back the answers of a held method.
+type hold struct {
+	queued []func()
+	seen   chan struct{}
+}
+
+// Hold keeps back the daemon's answer (for the built-in objects, whose
+// effect still happens at once) or the forwarding (for published objects)
+// of every following invocation of method. seen is closed when the first
+// one arrived; release sends what was kept back and ends the hold.
+func (s *Server) Hold(method string) (seen <-chan struct{}, release func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.holds == nil {
+		s.holds = map[string]*hold{}
+	}
+	h := &hold{seen: make(chan struct{})}
+	s.holds[method] = h
+	return h.seen, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.holds[method] == h {
+			delete(s.holds, method)
+		}
+		for _, f := range h.queued {
+			f()
+		}
+		h.queued = nil
+	}
+}
+
+// answer runs f, or keeps it back while method is held; s.mu held.
+func (s *Server) answer(method string, f func()) {
+	if h := s.holds[method]; h != nil {
+		if len(h.queued) == 0 {
+			close(h.seen)
+		}
+		h.queued = append(h.queued, f)
+		return
+	}
+	f()
+}
+
+// DialCount returns the number of connections accepted so far.
+func (s *Server) DialCount() int { return int(s.dials.Load()) }
+
+// SetRefuse makes the server close new connections without greeting them.
+func (s *Server) SetRefuse(v bool) { s.refuse.Store(v) }
+
+// OpsLog returns the messages handled so far, one string per message:
+// "<type> <seq>" followed by the method for invocations.
+func (s *Server) OpsLog() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.ops...)
+}
+
+// PauseRead stops reading from all clients until resume is called, so
+// that their writes eventually block.
+func (s *Server) PauseRead() (resume func()) {
+	s.pauseMu.Lock()
+	ch := make(chan struct{})
+	s.paused = ch
+	s.pauseMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.pauseMu.Lock()
+			if s.paused == ch {
+				s.paused = nil
+			}
+			s.pauseMu.Unlock()
+			close(ch)
+		})
+	}
+}
+
+func (s *Server) waitResume() {
+	s.pauseMu.Lock()
+	ch := s.paused
+	s.pauseMu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
 // Path returns the socket path.
 func (s *Server) Path() string { return s.path }
 
 // Close stops the server and disconnects every client.
 func (s *Server) Close() {
+	s.pauseMu.Lock()
+	if s.paused != nil {
+		close(s.paused) // resume would close it again: only used on shutdown
+		s.paused = nil
+	}
+	s.pauseMu.Unlock()
 	s.mu.Lock()
 	s.closed = true
 	cls := make([]*client, 0, len(s.clients))
@@ -253,6 +353,12 @@ func (s *Server) accept() {
 			s.mu.Unlock()
 			nc.Close()
 			return
+		}
+		s.dials.Add(1)
+		if s.refuse.Load() {
+			s.mu.Unlock()
+			nc.Close()
+			continue
 		}
 		c := &client{srv: s, id: s.newID(), nc: nc}
 		c.cond = sync.NewCond(&c.mu)
@@ -350,6 +456,7 @@ func (c *client) reader() {
 	defer c.srv.dropClient(c)
 	hdr := make([]byte, 12)
 	for {
+		c.srv.waitResume()
 		fd, err := c.readHeader(hdr)
 		if err != nil {
 			return
@@ -450,6 +557,11 @@ func (s *Server) handle(c *client, typ uint8, seq uint16, peer uint32, body []by
 	defer s.mu.Unlock()
 	// Like ubusd, keep descriptors only of INVOKE and STATUS messages.
 	defer fd.close()
+	op := fmt.Sprintf("%d %d", typ, seq)
+	if m, ok := a[attrMethod]; ok && typ == msgInvoke {
+		op += " " + cstr(m)
+	}
+	s.ops = append(s.ops, op)
 	var st uint32
 	switch typ {
 	case msgPing:
@@ -627,7 +739,7 @@ func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte, 
 				time.Sleep(time.Duration(d))
 			}
 		}
-		status(c, seq, peer, uint32(st))
+		s.answer(method, func() { status(c, seq, peer, uint32(st)) })
 		return 0
 	}
 	if id == eventObjectID {
@@ -644,14 +756,16 @@ func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte, 
 		default:
 			st = stInvalidCommand
 		}
-		status(c, seq, peer, st)
+		s.answer(method, func() { status(c, seq, peer, st) })
 		return 0
 	}
 	o := s.objects[id]
 	if o == nil || o.owner == nil {
 		return stNotFound
 	}
-	o.owner.sendFD(frame(msgInvoke, seq, c.id, s.invokeAttrs(o, method, a[attrData], false)), fd.take())
+	fwd := frame(msgInvoke, seq, c.id, s.invokeAttrs(o, method, a[attrData], false))
+	owner, passed := o.owner, fd.take()
+	s.answer(method, func() { owner.sendFD(fwd, passed) })
 	return 0
 }
 
