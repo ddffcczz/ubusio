@@ -45,8 +45,9 @@ const (
 
 // Well-known object ids inside ubusd.
 const (
-	systemObjectEvent = 1
-	systemObjectMax   = 1024
+	systemObjectEvent   = 1
+	systemObjectMonitor = 3
+	systemObjectMax     = 1024
 )
 
 const (

@@ -53,6 +53,7 @@ type Conn struct {
 		budgetExceeded       atomic.Uint64
 		droppedEvents        atomic.Uint64
 		droppedNotifications atomic.Uint64
+		droppedMonitor       atomic.Uint64
 		overloadedCalls      atomic.Uint64
 	}
 
@@ -114,6 +115,9 @@ type Stats struct {
 	// DroppedNotifications counts notifications not delivered because a
 	// subscriber's queue was full.
 	DroppedNotifications uint64
+	// DroppedMonitorMessages counts monitor messages not delivered
+	// because the monitor's queue was full.
+	DroppedMonitorMessages uint64
 	// OverloadedCalls counts incoming method calls answered with the
 	// overload status because the handler queue was full.
 	OverloadedCalls uint64
@@ -164,11 +168,12 @@ func (c *Conn) reserve(n int) bool {
 // Stats returns the connection's drop counters.
 func (c *Conn) Stats() Stats {
 	return Stats{
-		DroppedEvents:        c.stats.droppedEvents.Load(),
-		DroppedNotifications: c.stats.droppedNotifications.Load(),
-		OverloadedCalls:      c.stats.overloadedCalls.Load(),
-		BudgetExceeded:       c.stats.budgetExceeded.Load(),
-		BufferedBytes:        c.budget.used.Load(),
+		DroppedEvents:          c.stats.droppedEvents.Load(),
+		DroppedNotifications:   c.stats.droppedNotifications.Load(),
+		DroppedMonitorMessages: c.stats.droppedMonitor.Load(),
+		OverloadedCalls:        c.stats.overloadedCalls.Load(),
+		BudgetExceeded:         c.stats.budgetExceeded.Load(),
+		BufferedBytes:          c.budget.used.Load(),
 	}
 }
 
@@ -606,6 +611,11 @@ func (s *session) readLoop() {
 			s.close(ErrConnectionLost)
 			s.c.lost(s, err)
 			return
+		}
+		if h.typ == msgMonitor {
+			// Monitor messages use their own attribute numbering.
+			s.c.monitorMessage(s, h, body)
+			continue
 		}
 		attrs, perr := parseAttrs(body)
 		m := &message{header: h, attrs: attrs, size: len(body)}

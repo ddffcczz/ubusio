@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
 	"github.com/ddffcczz/ubusio/internal/blob"
@@ -31,6 +32,7 @@ const (
 	msgSubscribe    = 8
 	msgUnsubscribe  = 9
 	msgNotify       = 10
+	msgMonitor      = 11
 
 	attrStatus      = 1
 	attrObjPath     = 2
@@ -47,12 +49,14 @@ const (
 	attrGroup       = 13
 
 	stInvalidCommand   = 1
+	stMethodNotFound   = 3
 	stInvalidArgument  = 2
 	stNotFound         = 4
 	stPermissionDenied = 6
 
-	eventObjectID = 1
-	systemMax     = 1024
+	eventObjectID   = 1
+	monitorObjectID = 3
+	systemMax       = 1024
 
 	// MaxMsgLen mirrors the default UBUS_MAX_MSGLEN.
 	MaxMsgLen = 1 << 20
@@ -60,12 +64,15 @@ const (
 
 // Server is a fake ubusd listening on a unix socket.
 type Server struct {
-	// TxQueueLimit is the per-client output queue limit in bytes;
+	// txQueueLimit is the per-client output queue limit in bytes;
 	// messages beyond it are dropped silently, like ubusd does.
-	TxQueueLimit int
+	txQueueLimit atomic.Int64
 	// User and Group are reported as the caller identity in forwarded
 	// invocations when non-empty.
 	User, Group string
+	// nonRoot makes the monitor object refuse clients, like ubusd does
+	// for clients that are not root.
+	nonRoot atomic.Bool
 
 	ln   net.Listener
 	path string
@@ -77,6 +84,8 @@ type Server struct {
 	types    map[uint32][]byte
 	patterns []*pattern
 	eventSeq uint16
+	monitors []*monitor
+	monMu    sync.Mutex
 	wg       sync.WaitGroup
 	closed   bool
 }
@@ -90,6 +99,13 @@ type client struct {
 	txq  [][]byte
 	txl  int
 	dead bool
+}
+
+// monitor is a client that enabled monitoring; seq is the counter ubusd
+// keeps per monitor and puts into the header of every report.
+type monitor struct {
+	c   *client
+	seq uint16
 }
 
 type object struct {
@@ -115,19 +131,26 @@ func Listen(path string) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		TxQueueLimit: MaxMsgLen,
-		ln:           ln,
-		path:         path,
-		clients:      map[uint32]*client{},
-		objects:      map[uint32]*object{},
-		paths:        map[string]*object{},
-		types:        map[uint32][]byte{},
+		ln:      ln,
+		path:    path,
+		clients: map[uint32]*client{},
+		objects: map[uint32]*object{},
+		paths:   map[string]*object{},
+		types:   map[uint32][]byte{},
 	}
+	s.txQueueLimit.Store(MaxMsgLen)
 	s.objects[eventObjectID] = &object{id: eventObjectID}
 	s.wg.Add(1)
 	go s.accept()
 	return s, nil
 }
+
+// SetTxQueueLimit sets the per-client output queue limit in bytes.
+func (s *Server) SetTxQueueLimit(n int) { s.txQueueLimit.Store(int64(n)) }
+
+// SetNonRoot makes the monitor object refuse clients, like ubusd does
+// for clients that are not root.
+func (s *Server) SetNonRoot(v bool) { s.nonRoot.Store(v) }
 
 // Path returns the socket path.
 func (s *Server) Path() string { return s.path }
@@ -218,12 +241,18 @@ func (s *Server) newID() uint32 {
 }
 
 func (c *client) send(f []byte) {
+	c.srv.report(c, f[1], binary.BigEndian.Uint16(f[2:]), binary.BigEndian.Uint32(f[4:]), f[12:], true)
+	c.sendRaw(f)
+}
+
+// sendRaw queues a frame without reporting it to monitors.
+func (c *client) sendRaw(f []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.dead {
 		return
 	}
-	if c.txl+len(f) > c.srv.TxQueueLimit {
+	if int64(c.txl+len(f)) > c.srv.txQueueLimit.Load() {
 		return // dropped silently
 	}
 	c.txq = append(c.txq, f)
@@ -288,12 +317,14 @@ func (c *client) reader() {
 		if blob.Walk(body, func(a blob.Attr) error { attrs[a.ID] = a.Data; return nil }) != nil {
 			continue
 		}
+		c.srv.report(c, typ, seq, peer, body, false)
 		c.srv.handle(c, typ, seq, peer, body, attrs)
 	}
 }
 
 func (s *Server) dropClient(c *client) {
 	c.kill()
+	s.setMonitor(c, false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.clients, c.id)
@@ -526,6 +557,18 @@ func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte) 
 		return stInvalidArgument
 	}
 	method := cstr(m)
+	if id == monitorObjectID {
+		st := stMethodNotFound
+		switch {
+		case s.nonRoot.Load():
+			st = stPermissionDenied
+		case method == "add" || method == "remove":
+			s.setMonitor(c, method == "add")
+			st = 0
+		}
+		status(c, seq, peer, uint32(st))
+		return 0
+	}
 	if id == eventObjectID {
 		data, has := a[attrData]
 		if !has {
@@ -767,5 +810,46 @@ func (s *Server) dispatchEvent(from *client, id string, payload []byte) {
 		s.eventSeq++
 		p.obj.owner.send(frame(msgInvoke, s.eventSeq, 0,
 			attrs(nil).u32(attrObjID, p.obj.id).str(attrMethod, id).raw(attrData, payload)))
+	}
+}
+
+// --- monitor ---
+
+func (s *Server) setMonitor(c *client, on bool) {
+	s.monMu.Lock()
+	defer s.monMu.Unlock()
+	for i, m := range s.monitors {
+		if m.c == c {
+			s.monitors = append(s.monitors[:i:i], s.monitors[i+1:]...)
+			break
+		}
+	}
+	if on {
+		s.monitors = append(s.monitors, &monitor{c: c})
+	}
+}
+
+// report sends a monitor message about a message received from or sent
+// to client c to every monitor, like ubusd_monitor_message. body is the
+// attribute block of the message. The per-monitor counter advances even
+// when the report is dropped by a full queue.
+func (s *Server) report(c *client, typ uint8, seq uint16, peer uint32, body []byte, send bool) {
+	if typ == msgMonitor {
+		return
+	}
+	s.monMu.Lock()
+	defer s.monMu.Unlock()
+	if len(s.monitors) == 0 {
+		return
+	}
+	sendByte := uint8(0)
+	if send {
+		sendByte = 1
+	}
+	// Attribute ids start at 0 here (enum ubus_monitor_attr).
+	b := attrs(nil).u32(0, c.id).u32(1, peer).u8(2, sendByte).u32(3, uint32(seq)).u32(4, uint32(typ)).raw(5, body)
+	for _, m := range s.monitors {
+		m.seq++
+		m.c.sendRaw(frame(msgMonitor, m.seq, 0, b))
 	}
 }

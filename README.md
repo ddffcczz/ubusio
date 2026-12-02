@@ -30,6 +30,7 @@ libubus of OpenWrt 21.02 and 25.12 on arm64, arm/v7 and amd64 (see
 | Exporting objects and method handlers | implemented |
 | Events: listen (patterns), send | implemented |
 | Subscriptions and notifications (both sides) | implemented |
+| Traffic monitor (`ubus monitor`, root only) | implemented, stand-in tests; real-daemon scenario in [compat/](compat/) not yet run |
 | Reconnect with restoration of objects, listeners and subscriptions | implemented |
 | Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/), passing for 21.02 and 25.12 |
 
@@ -66,6 +67,12 @@ obj, err := conn.AddObject(ctx, "demo", []ubusio.Method{{
 l, err := conn.Listen(ctx, func(ev ubusio.Event) { /* ... */ }, "network.*")
 err = conn.Send(ctx, "demo.started", map[string]any{"pid": 1})
 
+// Like `ubus monitor`: every message ubusd receives or sends (root only).
+mon, err := conn.Monitor(ctx, func(ev ubusio.MonitorEvent) {
+	fmt.Println(ev.Client, ev.Type, ev.ToClient, ev.Path, ev.Method, ev.Data)
+}, ubusio.MonitorTypes(ubusio.MessageInvoke), ubusio.MonitorExcludeSelf())
+defer mon.Close()
+
 sub, err := conn.NewSubscriber(ctx, func(ctx context.Context, n *ubusio.Request) error {
 	return nil
 })
@@ -101,7 +108,7 @@ More in [example_test.go](example_test.go) and the package documentation.
 - **Memory.** Everything a connection has received but not yet consumed
   (replies, queued events, notifications and method calls) shares one
   budget, 4 MiB by default (`WithMemoryBudget`). Beyond it requests fail
-  with `ErrMemoryBudget`, events and notifications are dropped and method
+  with `ErrMemoryBudget`, events, notifications and monitor reports are dropped and method
   calls get the overload status, all counted in `Conn.Stats`. `CallMany`
   and `NotifyWait` accumulate at most 1024 replies / 4 MiB
   (`WithReplyLimits`, `ErrTooManyReplies`); `CallEach` streams without
@@ -111,7 +118,7 @@ More in [example_test.go](example_test.go) and the package documentation.
   When it is full, calls are answered with `StatusNoMemory`
   (configurable). Event listeners and subscribers receive their messages
   one at a time, in order; when they fall behind, excess messages are
-  dropped and counted (`Listener.Dropped`, `Subscriber.Dropped`,
+  dropped and counted (`Listener.Dropped`, `Subscriber.Dropped`, `Monitor.Dropped`,
   `Conn.Stats`).
 - **Events and notifications are best-effort.** ubusd silently drops
   messages for a client whose output queue exceeds 1 MiB, and the
@@ -119,7 +126,10 @@ More in [example_test.go](example_test.go) and the package documentation.
   Consumers that track state should resynchronise by querying
   periodically. Events are not delivered back to the connection that
   sent them.
-- **Registrations** (`AddObject`, `Listen`, `NewSubscriber`/`Subscribe`)
+- **Monitor.** `Conn.Monitor` needs root; ubusd keeps one monitor per
+  connection (`ErrMonitorActive`) and reports all traffic, including call
+  data. See [docs/monitor.md](docs/monitor.md).
+- **Registrations** (`AddObject`, `Listen`, `Monitor`, `NewSubscriber`/`Subscribe`)
   return handles with an idempotent `Close` and `CloseOnDone(ctx)`.
   The `ctx` passed to these calls bounds only the registration request
   (the convention of `net.Dialer.DialContext`), not the lifetime of the
@@ -137,8 +147,7 @@ More in [example_test.go](example_test.go) and the package documentation.
   subscriptions do so when `ubus.object.add` announces the object).
   Path subscriptions made here re-resolve the path and resubscribe when
   the remote service restarts.
-- **Not supported:** file descriptor passing, the monitor interface,
-  libubus channels.
+- **Not supported:** file descriptor passing, libubus channels.
 
 ## Goals
 

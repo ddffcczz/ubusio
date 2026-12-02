@@ -511,6 +511,7 @@ type registry struct {
 	objects     map[*Object]struct{}
 	listeners   map[*Listener]struct{}
 	subscribers map[*Subscriber]struct{}
+	monitor     *Monitor
 }
 
 func (r *registry) init() {

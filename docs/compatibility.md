@@ -13,7 +13,8 @@ Reference versions (upstream git commits as packaged by the releases):
 |---|---|---|---|
 | Default socket | `/var/run/ubus/ubus.sock` | `/var/run/ubus/ubus.sock` | Default path; falls back to `/var/run/ubus.sock` (path used up to 19.07; moved upstream in 2020-10) |
 | Message header (version, type, seq, peer) | identical | identical | — |
-| Message types HELLO … MONITOR (0–11) | identical | identical | MONITOR is not used |
+| Message types HELLO … MONITOR (0–11) | identical | identical | MONITOR messages are received by `Conn.Monitor` |
+| Monitor (`add`/`remove` on system object 3, reports with attribute ids 0–5), root only | identical | identical | `Conn.Monitor`, see [monitor.md](monitor.md); per-monitor counter is 32-bit in 21.02, 16-bit later (header field is 16-bit) |
 | Attributes STATUS … GROUP (1–13) | identical | identical | USER/GROUP are optional on input |
 | Caller user/group in INVOKE | sent by ubusd | sent by ubusd | exposed to handlers when present |
 | Status codes 0–10 | yes | yes | typed errors |

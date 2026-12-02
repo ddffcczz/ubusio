@@ -16,7 +16,7 @@ const (
 // after a reconnect are retried: up to attempts further tries, waiting
 // backoff(n) before try n (default 8 tries, exponential from 200ms to
 // 10s). Only registrations are retried (objects, event listeners,
-// subscribers and path subscriptions), never calls. Permission errors
+// the monitor, subscribers and path subscriptions), never calls. Permission errors
 // and invalid names are not retried.
 func WithRestoreRetry(attempts int, backoff Backoff) Option {
 	return func(o *options) {
@@ -32,7 +32,8 @@ func WithRestoreRetry(attempts int, backoff Backoff) Option {
 // RestoreFailure describes a registration that is not active on the
 // current connection because restoring it after a reconnect failed.
 type RestoreFailure struct {
-	// Kind is "object", "listener", "subscriber" or "subscription".
+	// Kind is "object", "listener", "monitor", "subscriber" or
+	// "subscription".
 	Kind string
 	// Name is the object path, the listener's patterns or the
 	// subscribed path (empty for a subscriber object).
@@ -128,6 +129,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 	for sub := range c.reg.subscribers {
 		subscribers = append(subscribers, sub)
 	}
+	mon := c.reg.monitor
 	c.reg.mu.Unlock()
 
 	var items []*restoreItem
@@ -158,6 +160,15 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 			alive: func() bool { return !l.closed.Load() },
 			done:  func(s *session) bool { _, ok := l.bind.idOn(s); return ok },
 			retry: l.register,
+		})
+	}
+	if mon != nil {
+		mon.bind.clear()
+		items = append(items, &restoreItem{
+			kind:  "monitor",
+			alive: func() bool { return !mon.closed.Load() },
+			done:  func(s *session) bool { _, ok := mon.bind.idOn(s); return ok },
+			retry: mon.register,
 		})
 	}
 	for _, sub := range subscribers {

@@ -171,13 +171,19 @@ func (c *Conn) Send(ctx context.Context, typ string, data any) error {
 // data attribute is always present: ubusd releases before mid-2021
 // crash on event requests without it.
 func (c *Conn) invokeSystem(ctx context.Context, s *session, method string, args blobmsg.Table) error {
+	return c.invokeInternal(ctx, s, systemObjectEvent, method, args)
+}
+
+// invokeInternal calls a method of one of ubusd's built-in objects (the
+// event object, the monitor object).
+func (c *Conn) invokeInternal(ctx context.Context, s *session, obj uint32, method string, args blobmsg.Table) error {
 	return c.do(ctx, exchange{
 		typ:   msgInvoke,
-		peer:  systemObjectEvent,
-		match: peerIs(systemObjectEvent),
+		peer:  obj,
+		match: peerIs(obj),
 		sess:  s,
 		build: func(m *msgBuilder) error {
-			m.u32(attrObjID, systemObjectEvent)
+			m.u32(attrObjID, obj)
 			m.str(attrMethod, method)
 			return m.nested(attrData, func(b []byte) ([]byte, error) { return blobmsg.AppendTable(b, args) })
 		},

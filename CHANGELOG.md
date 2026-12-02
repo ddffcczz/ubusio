@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `Conn.Monitor`: support for the ubus monitor interface (`ubus monitor`):
+  typed `MonitorEvent`s with decoded message attributes, filters, bounded
+  queue with drop counting (`Monitor.Dropped`,
+  `Stats.DroppedMonitorMessages`), detection of reports lost by ubusd
+  (`Monitor.Missed`), restoration after reconnect. Needs root. Protocol
+  notes in docs/monitor.md. Tested against the in-process stand-in; the
+  compat bench scenario `TestCompatMonitor` has not been run against the
+  real ubusd yet.
+
 ## v0.1.2 (2026-12-02)
 
 No code changes since v0.1.1.

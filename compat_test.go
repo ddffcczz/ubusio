@@ -846,3 +846,72 @@ func TestCompatMemoryBudget(t *testing.T) {
 		t.Fatalf("reply limit: %v", err)
 	}
 }
+
+// TestCompatMonitor checks the monitor interface against the real
+// daemon: reports of the traffic of the CLI and of the C peer, and
+// restoration after ubusd restarts. The bench runs as root, which ubusd
+// requires for monitoring.
+func TestCompatMonitor(t *testing.T) {
+	b := newBench(t, "")
+	c := b.dial(ubusio.WithReconnect(ubusio.ExponentialBackoff(20*time.Millisecond, 200*time.Millisecond)))
+	cx := ctx(t)
+	got := make(chan ubusio.MonitorEvent, 1024)
+	mon, err := c.Monitor(cx, func(ev ubusio.MonitorEvent) { got <- ev }, ubusio.MonitorExcludeSelf())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait := func(match func(ubusio.MonitorEvent) bool) ubusio.MonitorEvent {
+		t.Helper()
+		timeout := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-got:
+				if match(ev) {
+					return ev
+				}
+			case <-timeout:
+				t.Fatal("monitor event not received")
+			}
+		}
+	}
+	// The CLI sends an event: ubusd receives an invoke of the event
+	// object with the event type in the data.
+	if _, err := b.cli("send", "compat.mon.x", `{"a":1}`); err != nil {
+		t.Fatal(err)
+	}
+	ev := wait(func(ev ubusio.MonitorEvent) bool {
+		id, _ := ev.Data.String("id")
+		return ev.Type == ubusio.MessageInvoke && !ev.ToClient && ev.Method == "send" && id == "compat.mon.x"
+	})
+	if ev.Err != nil || ev.ObjectID != 1 {
+		t.Fatalf("event %+v", ev)
+	}
+	// A call to the C peer: invoke forwarded to the peer, data reply.
+	if _, err := c.Call(cx, "compat.c", "echo", map[string]any{"s": "mon"}); err != nil {
+		t.Fatal(err)
+	}
+	wait(func(ev ubusio.MonitorEvent) bool {
+		return ev.Type == ubusio.MessageInvoke && ev.ToClient && ev.Method == "echo"
+	})
+	if mon.Missed() != 0 {
+		t.Fatalf("missed %d", mon.Missed())
+	}
+
+	// After ubusd restarts the monitor is registered again.
+	b.killUbusd()
+	b.startUbusd()
+	eventually(t, func() bool { return c.ID() != 0 && len(c.RestoreStatus()) == 0 })
+	eventually(t, func() bool {
+		_, err := b.cli("send", "compat.mon.again", `{}`)
+		if err != nil {
+			return false
+		}
+		select {
+		case ev := <-got:
+			return ev.Method == "send"
+		case <-time.After(200 * time.Millisecond):
+			return false
+		}
+	})
+	mon.Close()
+}
