@@ -50,13 +50,20 @@ type RestoreFailure struct {
 
 // RestoreStatus returns the registrations that are currently not
 // restored on the connection. It is empty when everything is active.
+// A registration that its owner closed is no longer listed.
 func (c *Conn) RestoreStatus() []RestoreFailure {
 	c.restoreMu.Lock()
 	defer c.restoreMu.Unlock()
 	out := make([]RestoreFailure, 0, len(c.restoreFailed))
+	live := make([]*restoreItem, 0, len(c.restoreFailed))
 	for _, it := range c.restoreFailed {
+		if !it.alive() {
+			continue // closed by its owner since: nothing left to restore
+		}
+		live = append(live, it)
 		out = append(out, it.status())
 	}
+	c.restoreFailed = live
 	return out
 }
 

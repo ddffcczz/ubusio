@@ -119,3 +119,52 @@ func TestPermanentErrors(t *testing.T) {
 		t.Fatal("classification")
 	}
 }
+
+// A registration closed by its owner leaves RestoreStatus and is not
+// restored later.
+func TestClosedRegistrationLeavesRestoreStatus(t *testing.T) {
+	srv := startServer(t)
+	reconnected := make(chan error, 4)
+	c := dialT(t, srv,
+		WithReconnect(func(int) time.Duration { return 50 * time.Millisecond }),
+		fastRestore(50),
+		OnReconnect(func(_ *Conn, err error) { reconnected <- err }))
+	ctx := ctxT(t)
+	obj, err := c.AddObject(ctx, "contested", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mon, err := c.Monitor(ctx, func(MonitorEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, squatter := restartWithSquatter(t, srv, "contested")
+	srv.SetNonRoot(true) // the monitor cannot be restored either
+	<-reconnected
+	waitFor(t, func() bool { return len(c.RestoreStatus()) == 2 })
+
+	obj.Close()
+	if st := c.RestoreStatus(); len(st) != 1 || st[0].Kind != "monitor" {
+		t.Fatalf("after closing the object: %+v", st)
+	}
+	mon.Close()
+	if st := c.RestoreStatus(); len(st) != 0 {
+		t.Fatalf("after closing the monitor: %+v", st)
+	}
+
+	// Neither comes back when the obstacles go away or the connection is
+	// restored again.
+	squatter.Close()
+	srv.SetNonRoot(false)
+	time.Sleep(300 * time.Millisecond)
+	if srv.HasPath("contested") || srv.MonitorCount() != 0 {
+		t.Fatal("closed registrations were restored")
+	}
+	srv = restart(t, srv)
+	<-reconnected
+	waitFor(t, func() bool { return c.ID() != 0 })
+	time.Sleep(200 * time.Millisecond)
+	if srv.HasPath("contested") || srv.MonitorCount() != 0 || len(c.RestoreStatus()) != 0 {
+		t.Fatal("closed registrations came back after a reconnect")
+	}
+}
