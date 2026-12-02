@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- docs/size.md and scripts/size.sh: binary size analysis. ubusio adds
+  about 330 KB to a Go program that already links net and fmt; the rest of
+  a standalone client is the Go runtime, net and fmt. No code change.
+
 - Monitor: reports use at most a quarter of the memory budget; reports
   up to 1 MiB are accepted even with a smaller `WithMaxMessageSize`; a
   registration whose reply is lost is removed again; handler panics are

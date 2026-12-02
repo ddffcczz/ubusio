@@ -1,0 +1,33 @@
+// Command httpbase is base plus net/http (a daemon with an HTTP server).
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+func main() {
+	var mu sync.Mutex
+	if len(os.Args) > 5 {
+		http.ListenAndServe(os.Args[1], nil)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var d net.Dialer
+	c, err := d.DialContext(ctx, "unix", os.Args[0])
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil {
+		b, _ := json.Marshal(map[string]any{"error": strings.ToUpper(err.Error())})
+		fmt.Println(string(b))
+		return
+	}
+	c.Close()
+}
