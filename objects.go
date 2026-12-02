@@ -323,6 +323,7 @@ func (o *Object) Remove(ctx context.Context) error {
 		return nil
 	}
 	c := o.c
+	o.queue.close()
 	err := c.removal(func() { delete(c.reg.objects, o) },
 		func(s *session) error { return c.removeBound(ctx, s, &o.bind) })
 	return opError("remove object", o.path, "", err)
@@ -595,7 +596,7 @@ func (o *Object) setActive(active bool) {
 		return
 	}
 	fn := o.onSubs
-	o.queue.submit(func() { fn(active) })
+	o.queue.submit(func() { fn(active) }, nil)
 }
 
 func newIncoming(s *session, m *message) *Request {
@@ -626,7 +627,8 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 		c.replyAsync(s, m, c.opts.overloadStatus)
 		return
 	}
-	if !c.worker.trySubmit(func() { defer c.budget.give(size); c.runHandler(method.Handler, req, data) }) {
+	if !c.worker.trySubmit(func() { defer c.budget.give(size); c.runHandler(method.Handler, req, data) },
+		func() { c.budget.give(size); req.closeCallerFD() }) {
 		c.budget.give(size)
 		c.stats.overloadedCalls.Add(1)
 		c.replyAsync(s, m, c.opts.overloadStatus)

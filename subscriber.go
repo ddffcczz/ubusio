@@ -319,6 +319,7 @@ func (s *Subscriber) Close() error {
 		return nil
 	}
 	c := s.c
+	s.queue.close()
 	err := c.removal(func() { delete(c.reg.subscribers, s) },
 		func(sess *session) error { return c.removeBound(context.Background(), sess, &s.bind) })
 	return opError("subscriber close", "", "", err)
@@ -354,7 +355,7 @@ func (s *Subscriber) prepare() []*subscription {
 	if fn := s.onRemove; fn != nil {
 		for _, target := range ended {
 			target := target
-			s.queue.submit(func() { fn(target, "") })
+			s.queue.submit(func() { fn(target, "") }, nil)
 		}
 	}
 	return subs
@@ -414,7 +415,8 @@ func (s *Subscriber) deliver(sess *session, m *message) {
 		s.c.replyAsync(sess, m, s.c.opts.overloadStatus)
 		return
 	}
-	if !s.queue.submit(func() { defer s.c.budget.give(size); s.c.runHandler(s.handler, req, data) }) {
+	if !s.queue.submit(func() { defer s.c.budget.give(size); s.c.runHandler(s.handler, req, data) },
+		func() { s.c.budget.give(size) }) {
 		s.c.budget.give(size)
 		s.dropped.Add(1)
 		s.c.stats.droppedNotifications.Add(1)
@@ -436,7 +438,7 @@ func (s *Subscriber) targetRemoved(target uint32) {
 	path := sub.path
 	s.mu.Unlock()
 	if fn := s.onRemove; fn != nil {
-		s.queue.submit(func() { fn(target, path) })
+		s.queue.submit(func() { fn(target, path) }, nil)
 	}
 }
 

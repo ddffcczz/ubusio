@@ -286,6 +286,7 @@ func (m *Monitor) Close() error {
 		return nil
 	}
 	c := m.c
+	m.queue.close()
 	err := c.removal(func() {
 		if c.reg.monitor == m {
 			c.reg.monitor = nil
@@ -421,7 +422,7 @@ func (m *Monitor) deliver(s *session, h header, body []byte) {
 		return
 	}
 	release := func() { c.budget.give(size); m.queued.Add(-int64(size)) }
-	if !m.queue.submit(func() { defer release(); m.handle(f) }) {
+	if !m.queue.submit(func() { defer release(); m.handle(f) }, release) {
 		release()
 		m.drop()
 	}

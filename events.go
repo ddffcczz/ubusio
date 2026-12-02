@@ -112,6 +112,7 @@ func (l *Listener) Close() error {
 		return nil
 	}
 	c := l.c
+	l.queue.close()
 	err := c.removal(func() { delete(c.reg.listeners, l) },
 		func(s *session) error { return c.removeBound(context.Background(), s, &l.bind) })
 	return opError("listen close", "", "", err)
@@ -140,7 +141,7 @@ func (l *Listener) deliver(s *session, m *message) {
 		l.c.stats.droppedEvents.Add(1)
 		return
 	}
-	if !l.queue.submit(func() { defer l.c.budget.give(size); handle() }) {
+	if !l.queue.submit(func() { defer l.c.budget.give(size); handle() }, func() { l.c.budget.give(size) }) {
 		l.c.budget.give(size)
 		l.dropped.Add(1)
 		l.c.stats.droppedEvents.Add(1)
