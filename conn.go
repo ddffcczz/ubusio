@@ -334,9 +334,11 @@ type exchange struct {
 	// onReader, if set, sees every matching reply on the reader
 	// goroutine before it is queued. It must not block.
 	onReader func(*session, *message)
-	// orphan, if set, sees on the reader goroutine the replies that
-	// arrive after the request was given up. It must not block.
-	orphan func(*session, *message)
+	// unclaimed, if set, is offered every reply the caller will never
+	// consume: those still queued when the request is given up and those
+	// that arrive later. It reports true once it needs no more. It must
+	// not block.
+	unclaimed func(*session, *message) bool
 	// handle processes replies in the caller's goroutine until it
 	// reports completion. A nil handle means no reply is expected.
 	handle func(*session, *message) (bool, error)
@@ -384,7 +386,9 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 		if req, err = s.newRequest(x.match, x.onReader); err != nil {
 			return err
 		}
-		req.orphan = x.orphan
+		if f := x.unclaimed; f != nil {
+			req.setUnclaimed(func(m *message) bool { return f(s, m) })
+		}
 		defer func() { s.removeRequest(req, clean) }()
 		req.wantFD.Store(x.wantFD)
 		seq = req.seq
@@ -459,11 +463,9 @@ type session struct {
 	// stale holds sequence numbers of requests abandoned before their
 	// final status, with the time they may be reused: a late reply must
 	// not reach a new request.
-	stale map[uint16]time.Time
-	// orphans are the handlers for late replies of such requests.
-	orphans map[uint16]orphan
-	dead    bool
-	err     error
+	stale map[uint16]staleSeq
+	dead  bool
+	err   error
 
 	readerDone chan struct{}
 	deadCh     chan struct{} // closed when the session is closed
@@ -481,8 +483,7 @@ func newSession(c *Conn, nc *net.UnixConn) *session {
 		nc:         nc,
 		wlock:      make(chan struct{}, 1),
 		reqs:       make(map[uint16]*request),
-		stale:      make(map[uint16]time.Time),
-		orphans:    make(map[uint16]orphan),
+		stale:      make(map[uint16]staleSeq),
 		readerDone: make(chan struct{}),
 		deadCh:     make(chan struct{}),
 		out:        outbox{wake: make(chan struct{}, 1)},
@@ -577,12 +578,11 @@ func (s *session) busy(seq uint16) bool {
 	if _, ok := s.reqs[seq]; ok {
 		return true
 	}
-	if until, ok := s.stale[seq]; ok {
-		if time.Now().Before(until) {
+	if st, ok := s.stale[seq]; ok {
+		if time.Now().Before(st.until) {
 			return true
 		}
 		delete(s.stale, seq)
-		delete(s.orphans, seq)
 	}
 	return false
 }
@@ -593,33 +593,20 @@ func (s *session) removeRequest(r *request, clean bool) {
 	if s.reqs[r.seq] == r {
 		delete(s.reqs, r.seq)
 		if !clean {
-			s.stale[r.seq] = time.Now().Add(staleSeqTTL)
-			if r.orphan != nil {
-				s.orphans[r.seq] = orphan{match: r.match, reply: r.orphan}
+			st := staleSeq{until: time.Now().Add(staleSeqTTL)}
+			if r.wantsUnclaimed() {
+				st.r = r // late replies still reach it
 			}
+			s.stale[r.seq] = st
 		}
 	}
 	s.mu.Unlock()
 }
 
-// orphan handles the late replies to a request that was given up.
-type orphan struct {
-	match peerMatch
-	reply func(*session, *message)
-}
-
-// late passes a reply nobody waits for to its orphan handler, if any.
-func (s *session) late(m *message) {
-	s.mu.Lock()
-	o, ok := s.orphans[m.seq]
-	ok = ok && o.match(m.peer)
-	if ok && m.typ == msgStatus {
-		delete(s.orphans, m.seq)
-	}
-	s.mu.Unlock()
-	if ok {
-		o.reply(s, m)
-	}
+// staleSeq keeps the sequence number of an abandoned request out of use.
+type staleSeq struct {
+	until time.Time
+	r     *request // set while the request wants its late replies
 }
 
 // staleSeqTTL is how long the sequence number of an abandoned request is
@@ -739,10 +726,15 @@ func (s *session) readLoop() {
 func (s *session) deliver(m *message, perr error) {
 	s.mu.Lock()
 	r := s.reqs[m.seq]
-	s.mu.Unlock()
-	if r == nil && perr == nil {
-		s.late(m)
+	if r == nil {
+		if st := s.stale[m.seq]; st.r != nil && perr == nil && st.r.match(m.peer) {
+			s.mu.Unlock()
+			s.c.dropFD(m)
+			st.r.push(m) // given up: only unclaimed sees it
+			return
+		}
 	}
+	s.mu.Unlock()
 	if r == nil || !r.match(m.peer) {
 		s.c.dropFD(m)
 		return
@@ -770,23 +762,47 @@ type request struct {
 	seq      uint16
 	match    peerMatch
 	onReader func(*session, *message)
-	orphan   func(*session, *message)
 	signal   chan struct{}
 
-	mu    sync.Mutex
-	queue []*message
-	bytes int
-	err   error
-	c     *Conn
+	mu sync.Mutex
+	// unclaimed is offered the replies nobody will consume, until it
+	// reports true; released is set once the caller gave up.
+	unclaimed func(*message) bool
+	released  bool
+	queue     []*message
+	bytes     int
+	err       error
+	c         *Conn
+}
+
+func (r *request) setUnclaimed(f func(*message) bool) {
+	r.mu.Lock()
+	r.unclaimed = f
+	r.mu.Unlock()
+}
+
+func (r *request) wantsUnclaimed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.unclaimed != nil
+}
+
+// offer passes a reply nobody will consume to unclaimed; r.mu held.
+func (r *request) offer(m *message) {
+	if r.unclaimed != nil && r.unclaimed(m) {
+		r.unclaimed = nil
+	}
 }
 
 // release returns the budget of replies nobody will consume.
 func (r *request) release() {
 	r.mu.Lock()
+	r.released = true
 	r.c.budget.give(r.bytes)
 	r.bytes = 0
 	for _, m := range r.queue {
 		r.c.dropFD(m)
+		r.offer(m)
 	}
 	r.queue = nil
 	if r.err == nil {
@@ -803,11 +819,13 @@ var ErrTooManyReplies = errors.New("ubusio: too many replies")
 func (r *request) push(m *message) {
 	r.mu.Lock()
 	switch {
-	case r.err != nil:
+	case r.released || r.err != nil:
 		r.c.dropFD(m)
+		r.offer(m)
 	case !r.c.reserve(cost(m.size)):
 		r.err = ErrMemoryBudget
 		r.c.dropFD(m)
+		r.offer(m)
 	default:
 		if m.fd != nil {
 			// One descriptor per request: only the final status has one.

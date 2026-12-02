@@ -615,7 +615,6 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byte, withSig bool, recv any) (uint32, error) {
 	var id uint32
 	var got bool
-	var seen atomic.Uint32 // the id as soon as the reader has it
 	err := c.do(ctx, exchange{
 		typ:   msgAddObject,
 		match: peerIs(0),
@@ -631,17 +630,18 @@ func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byt
 		},
 		onReader: func(s *session, m *message) {
 			if m.typ == msgData && m.attrs.has[attrObjID] {
-				seen.Store(m.attrs.objID)
 				c.reg.bind(s, m.attrs.objID, recv)
 			}
 		},
-		// A reply that comes after we gave up: nobody will use the object.
-		orphan: func(s *session, m *message) {
+		// An id we will never read, because we gave up: nobody will use
+		// that object.
+		unclaimed: func(s *session, m *message) bool {
 			if m.typ != msgData || !m.attrs.has[attrObjID] {
-				return
+				return m.typ == msgStatus
 			}
 			id := m.attrs.objID
 			c.spawn(func() { c.discardObject(s, id) })
+			return true // one object per request
 		},
 		handle: func(_ *session, m *message) (bool, error) {
 			if m.typ == msgData {
@@ -657,8 +657,8 @@ func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byt
 		err = fmt.Errorf("%w: no object id in reply", ErrProtocol)
 	}
 	var st Status
-	if late := seen.Load(); err != nil && !errors.As(err, &st) && late != 0 && s != nil {
-		c.discardObject(s, late)
+	if err != nil && !errors.As(err, &st) && got && s != nil {
+		c.discardObject(s, id) // read, but the final status never came
 	}
 	return id, err
 }

@@ -104,7 +104,10 @@ func WithMaxInflight(n int) Option {
 }
 
 // WithRequestTimeout sets the timeout applied to requests whose context
-// has no deadline. Zero disables the implicit timeout.
+// has no deadline. Zero disables the implicit timeout; a registration or
+// removal that ubusd never answers then lasts, also after its caller gave
+// up, until the connection is lost or closed, and Shutdown waits for a
+// registration as long as its own context allows.
 func WithRequestTimeout(d time.Duration) Option {
 	return func(o *options) { o.requestTimeout = d }
 }

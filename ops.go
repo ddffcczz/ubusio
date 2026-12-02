@@ -40,19 +40,16 @@ func (c *Conn) spawn(fn func()) bool {
 }
 
 // opContext is the context of a registration change started for a caller
-// with context ctx. It ends with the connection; cancelling ctx does not
-// end it. If ctx has a deadline, the change is bounded by it or by the
-// request timeout, whichever is later; otherwise each request of the
-// change gets the request timeout as usual.
+// with context ctx. It ends with the connection. Neither cancelling ctx
+// nor its deadline cuts the change short: each request of it gets the
+// request timeout as usual. Only a deadline later than that extends it, to
+// what the caller is prepared to wait for.
 func (c *Conn) opContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	d, ok := ctx.Deadline()
-	if !ok {
-		return context.WithCancel(c.closedCtx)
+	t := c.opts.requestTimeout
+	if d, ok := ctx.Deadline(); ok && t > 0 && time.Until(d) > t {
+		return context.WithDeadline(c.closedCtx, d)
 	}
-	if least := time.Now().Add(c.opts.requestTimeout); least.After(d) {
-		d = least
-	}
-	return context.WithDeadline(c.closedCtx, d)
+	return context.WithCancel(c.closedCtx)
 }
 
 // cleanupContext bounds the removal of leftovers of a registration that
@@ -117,9 +114,17 @@ func (c *Conn) create(ctx context.Context, cr creation) error {
 		result              error
 		done                = make(chan struct{})
 	)
+	// The creation as a whole is outstanding work for Shutdown, also
+	// between its requests.
+	finish, err := c.countWork()
+	if err != nil {
+		c.regSem.RUnlock()
+		return err
+	}
 	opctx, cancel := c.opContext(ctx)
 	started := c.spawn(func() {
 		defer close(done)
+		defer finish()
 		defer c.regSem.RUnlock()
 		defer cancel()
 		if err := cr.op.Lock(opctx); err != nil {
@@ -153,6 +158,7 @@ func (c *Conn) create(ctx context.Context, cr creation) error {
 	})
 	if !started {
 		cancel()
+		finish()
 		c.regSem.RUnlock()
 		return ErrClosed
 	}

@@ -466,7 +466,7 @@ func TestDeadSessionWorkNotRun(t *testing.T) {
 		obj.pmu.Lock()
 		defer obj.pmu.Unlock()
 		// The one job left drains the subscriber's emptied queue.
-		return len(obj.pending) == 0 && len(c.worker.jobs) == 1 && c.Stats().BufferedBytes < 2*msgOverhead+64
+		return len(obj.pending) == 0 && len(c.worker.jobs) == 1 && c.Stats().BufferedBytes <= msgOverhead
 	})
 	close(unblock)
 	waitFor(t, func() bool { return c.worker.work.idle() && c.Stats().BufferedBytes == 0 })
@@ -799,6 +799,18 @@ func TestLateAddObjectReply(t *testing.T) {
 	})
 }
 
+// An object whose id arrived but whose status never did is removed.
+func TestAddObjectWithoutStatus(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
+	_, release := srv.Hold("add_object")
+	defer release()
+	if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return !srv.HasPath("svc") })
+}
+
 // A listener whose registration times out half way leaves nothing behind,
 // whether the request timeout or the caller's deadline ran out.
 func TestListenTimeoutCleansUp(t *testing.T) {
@@ -909,4 +921,103 @@ func TestFailedRemovalRetried(t *testing.T) {
 	if n := count("", removals) - before; n != 2 {
 		t.Fatalf("%d object removals", n)
 	}
+}
+
+// Each reply a caller will never consume is offered once, whether it was
+// queued when the request was given up or arrives later, and nothing more
+// after the offer was taken.
+func TestUnclaimedReplies(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv)
+	for _, queued := range []bool{true, false} {
+		s := c.sessionNow()
+		r, err := s.newRequest(peerIs(0), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var offered atomic.Int32
+		r.setUnclaimed(func(*message) bool { offered.Add(1); return true })
+		reply := func() { s.deliver(&message{header: header{typ: msgData, seq: r.seq}}, nil) }
+		if queued {
+			reply()
+		}
+		s.removeRequest(r, false)
+		if n := offered.Load(); queued && n != 1 {
+			t.Fatalf("queued reply offered %d times", n)
+		}
+		for i := 0; i < 100; i++ {
+			reply()
+		}
+		if n := offered.Load(); n != 1 {
+			t.Fatalf("queued %v: offered %d times", queued, n)
+		}
+		if b := c.Stats().BufferedBytes; b != 0 {
+			t.Fatalf("%d bytes buffered", b)
+		}
+	}
+}
+
+// A caller's deadline does not cut a removal short, with or without a
+// request timeout.
+func TestCallerDeadlineDoesNotBoundRemoval(t *testing.T) {
+	for _, timeout := range []time.Duration{0, 5 * time.Second} {
+		srv := startServer(t)
+		ctx := ctxT(t)
+		c := dialT(t, srv, WithRequestTimeout(timeout))
+		obj, err := c.AddObject(ctx, "svc", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := obj.op.Lock(ctx); err != nil { // a restore is busy with it
+			t.Fatal(err)
+		}
+		if err := obj.Remove(shortCtx(t, 50*time.Millisecond)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		obj.op.Unlock()
+		waitFor(t, func() bool { return !srv.HasPath("svc") })
+	}
+}
+
+// A creation counts as work from start to end, so that Shutdown cannot
+// close the connection between two of its requests.
+func TestRegistrationIsOutstandingWork(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv)
+	if err := c.monOp.Lock(ctxT(t)); err != nil { // no request is in flight
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() { _, err := c.Monitor(ctxT(t), func(MonitorEvent) {}); res <- err }()
+	pending(t, res, "Monitor")
+	idle := c.worker.work.idle()
+	c.monOp.Unlock()
+	if err := recvErr(t, res, "Monitor"); err != nil {
+		t.Fatal(err)
+	}
+	if idle {
+		t.Fatal("a registration under way is not counted")
+	}
+}
+
+// A caller with a distant deadline that gives up does not keep the
+// registration going longer than the request timeout.
+func TestAbandonedRegistrationEnds(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
+	seen, release := srv.Hold("register")
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	res := make(chan error, 1)
+	go func() { _, err := c.Listen(ctx, func(Event) {}, "a"); res <- err }()
+	await(t, seen, "register")
+	cancel()
+	if err := recvErr(t, res, "Listen"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := c.regSem.Lock(shortCtx(t, quick)); err != nil {
+		t.Fatal("the registration goes on")
+	}
+	c.regSem.Unlock()
 }

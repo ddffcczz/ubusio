@@ -114,6 +114,18 @@ func (c *Conn) registrable() error {
 	return c.stateError()
 }
 
+// countWork counts a new registration as outstanding work, unless the
+// connection no longer accepts them.
+func (c *Conn) countWork() (done func(), err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.stateError(); err != nil {
+		return nil, err
+	}
+	c.worker.work.add()
+	return c.worker.work.done, nil
+}
+
 // admit admits a public operation that sends requests. While draining,
 // only calls made with the context of a handler of this connection are
 // admitted. The operation counts as outstanding work until done is

@@ -17,6 +17,10 @@
   as the link is lost and counted when nobody is told. An object whose
   registration reply arrives late is removed. A monitor or listener
   registration completing during `Shutdown` is withdrawn like the others.
+  Late replies to an abandoned registration are acted on once. A
+  registration counts as outstanding work for `Shutdown` from start to
+  end, and the caller's deadline can extend a registration or removal but
+  never cut it short, also with `WithRequestTimeout(0)`.
 - `Conn.Shutdown(ctx)`: graceful close. While draining, external calls and
   new registrations fail with `ErrShuttingDown`, calls made with the
   context of a running handler of the connection and requests in flight

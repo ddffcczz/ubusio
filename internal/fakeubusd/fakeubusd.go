@@ -205,6 +205,10 @@ type hold struct {
 	seen   chan struct{}
 }
 
+// addObjectHold is the Hold name for the status of a successful
+// add_object; its data reply is still sent at once.
+const addObjectHold = "add_object"
+
 // Hold keeps back the daemon's answer (for the built-in objects, whose
 // effect still happens at once) or the forwarding (for published objects)
 // of every following invocation of method. seen is closed when the first
@@ -583,6 +587,10 @@ func (s *Server) handle(c *client, typ uint8, seq uint16, peer uint32, body []by
 		st = s.lookup(c, seq, peer, a)
 	case msgAddObject:
 		st = s.addObject(c, seq, peer, a)
+		if st == 0 {
+			s.answer(addObjectHold, func() { status(c, seq, peer, 0) })
+			return
+		}
 	case msgRemoveObject:
 		st = s.handleRemove(c, seq, peer, a)
 	case msgInvoke:

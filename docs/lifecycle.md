@@ -80,7 +80,8 @@ the caller's context bounds only how long the caller waits.
   monitor slot may still be taken: a new `AddObject` of the same path can
   fail briefly, a new `Monitor` waits. This also holds for an answer that
   arrives after the request timeout. Until the change ends, at the latest
-  a request timeout after the caller gave up, `Shutdown` waits for it.
+  a request timeout after the caller gave up (without a request timeout:
+  when ubusd answers), `Shutdown` waits for it.
 - A creation in flight when `Shutdown` starts completes; its listener or
   monitor is then removed at ubusd like the others.
 - A removal whose caller gave up goes on; a further `Close` or `Remove`
@@ -105,7 +106,8 @@ Method calls and notifications that were queued but not started when their
 session ended are discarded at once (with their queue slots, budget and
 descriptors) and never run on a reconnected link: nobody could receive
 their reply. Lost replies count in `Stats.DroppedReplies`, notifications
-that expect none in `Stats.DroppedNotifications`. Handlers
+that expect none in `Stats.DroppedNotifications`. Method calls sent
+without waiting for a reply are discarded without being counted. Handlers
 already running go on; their replies fail. Events and monitor reports
 already received are still delivered.
 
