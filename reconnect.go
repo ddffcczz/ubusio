@@ -397,6 +397,9 @@ func (c *Conn) registration(ctx context.Context, fn func(s *session) error) erro
 	if cur, _ := c.liveSession(); cur != s {
 		return ErrConnectionLost
 	}
+	if h := c.opts.hooks.registering; h != nil {
+		h()
+	}
 	return fn(s)
 }
 

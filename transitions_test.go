@@ -149,7 +149,13 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 		t.Error(err)
 		return
 	}
-	_, pw := pipeT(t)
+	pr, pw, err := os.Pipe() // closed per round: a long run has many
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer pr.Close()
+	defer pw.Close()
 	all, abandon := context.WithCancel(ctx)
 	defer abandon()
 	stop := make(chan struct{})
@@ -315,8 +321,10 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 	total.lateBegins += int(lateBegins.Load())
 
 	released.Do(func() { close(release) })
-	completers.Wait()
+	// Handlers start the completers: wait for the workers to be gone first,
+	// then no Add can race with the Wait.
 	expectNoLeakedGoroutines(t)
+	completers.Wait()
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
 		c.worker.work.mu.Lock()
 		n := c.worker.work.n

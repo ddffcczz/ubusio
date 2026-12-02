@@ -53,9 +53,12 @@ Each transition has one point in time at which it happens; everything
 else is ordered before or after it.
 
 - **Open -> Draining.** One critical section of the connection lock sets
-  the state and closes the gate for incoming work. Requests and
-  registrations of this process are admitted under the same lock, so each
-  is counted before the transition or sees Draining. An incoming call,
+  the state and closes the gate for incoming work. Requests of this
+  process are admitted and counted under the same lock: each is counted
+  before the transition or refused. Registrations and subscriptions are
+  counted under it too; one that had been accepted but had not reached
+  ubusd at the transition may still fail with `ErrShuttingDown`, and the
+  drain waits for it either way. An incoming call,
   notification or event is admitted by one step that checks the gate and
   counts the work: it is either counted, and then the drain waits for it,
   or refused. Deferring a request adds to work that is already counted.
@@ -66,7 +69,8 @@ else is ordered before or after it.
   an admission. All `Shutdown` calls that found the connection not yet
   closed therefore agree: either all return nil, or the connection was
   closed by force and each returns an error (its own context error, or
-  `ErrShutdownAborted`). A call that finds it already closed returns nil,
+  `ErrShutdownAborted`). This does not cover a call made with a handler
+  context, which does not wait and returns `ErrShutdownInHandler`. A call that finds it already closed returns nil,
   which then says nothing about a drain.
 - **Queue against forced close.** A queued item is taken by a worker or
   discarded by the close, never both. A worker that took one checks for
@@ -100,6 +104,7 @@ While draining:
 | the same with any other context, including a handler context kept after its handler returned (for a deferred request: after `Complete`) | `ErrShuttingDown` |
 | calls made from event listener, monitor, `OnSubscribers` and `OnTargetRemoved` callbacks | external (these callbacks get no context): `ErrShuttingDown` |
 | requests in flight when Shutdown started | complete normally |
+| `Subscribe`, `Watch`, `SubscribeID` under way when Shutdown started | the drain waits for them; they complete or fail with `ErrShuttingDown` |
 | link lost, or down | no reconnection; operations that need the link fail with `ErrShuttingDown` |
 | requests that still arrive for objects or subscribers | answered with `StatusNotFound` |
 | events and notifications without reply, monitor reports | dropped |

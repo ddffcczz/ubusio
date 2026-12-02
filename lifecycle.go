@@ -87,6 +87,9 @@ type testHooks struct {
 	// afterLookup runs in a call by path between the lookup and the
 	// invocation.
 	afterLookup func()
+	// registering runs in a subscription change after it passed the state
+	// checks, before its request is sent.
+	registering func()
 	// beforeReply runs in a session's reply writer before it writes a
 	// queued reply.
 	beforeReply func()
@@ -141,6 +144,17 @@ func (c *Conn) countWork() (done func(), err error) {
 	}
 	c.worker.work.add()
 	return c.worker.work.done, nil
+}
+
+// holdDrain makes a drain wait until the returned function is called, if
+// the connection still accepts new work. If it does not, there is nothing
+// to hold: the checks on the way of the operation refuse it.
+func (c *Conn) holdDrain() (release func()) {
+	done, err := c.countWork()
+	if err != nil {
+		return func() {}
+	}
+	return done
 }
 
 // admit admits a public operation that sends requests. While draining,

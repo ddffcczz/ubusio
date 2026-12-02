@@ -413,3 +413,52 @@ func TestTrackerGateAtomic(t *testing.T) {
 		}
 	}
 }
+
+// A subscription under way when Shutdown starts is waited for: it
+// completes, and is not cut off by the drain closing the connection.
+func TestShutdownWaitsForSubscription(t *testing.T) {
+	type subscribe func(ctx context.Context, s *Subscriber, id uint32) error
+	for name, do := range map[string]subscribe{
+		"Subscribe":   func(ctx context.Context, s *Subscriber, _ uint32) error { return s.Subscribe(ctx, "src") },
+		"Watch":       func(ctx context.Context, s *Subscriber, _ uint32) error { return s.Watch(ctx, "src") },
+		"SubscribeID": func(ctx context.Context, s *Subscriber, id uint32) error { return s.SubscribeID(ctx, id) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := startServer(t)
+			var armed atomic.Bool
+			at, resume := make(chan struct{}, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			c := dialT(t, srv, withHooks(testHooks{registering: func() {
+				if armed.CompareAndSwap(true, false) {
+					at <- struct{}{}
+					<-resume
+				}
+			}}))
+			defer unblock()
+			other := dialT(t, srv)
+			method := func(context.Context, *Request) error { return nil }
+			o, err := other.AddObject(ctxT(t), "src", []Method{{Name: "m", Handler: method}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := c.NewSubscriber(ctxT(t), method)
+			if err != nil {
+				t.Fatal(err)
+			}
+			armed.Store(true)
+			done := make(chan error, 1)
+			go func() { done <- do(ctxT(t), s, o.ID()) }()
+			await(t, at, "subscription")
+			res := shutdownAsync(c, ctxT(t))
+			waitFor(t, c.draining)
+			pending(t, res, "Shutdown")
+			unblock()
+			if err := recvErr(t, done, name); err != nil {
+				t.Fatal(err)
+			}
+			if err := recvErr(t, res, "Shutdown"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

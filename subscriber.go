@@ -133,6 +133,7 @@ func (s *Subscriber) subscribePath(ctx context.Context, path string, pending boo
 	if s.closed.Load() {
 		return opError("subscribe", path, "", ErrClosed)
 	}
+	defer s.c.holdDrain()() // Shutdown waits for a subscription under way
 	// Watch for the target appearing before looking it up, so that no
 	// registration can slip between the two.
 	if err := s.c.ensureWatcher(ctx); err != nil {
@@ -246,6 +247,7 @@ func (s *Subscriber) SubscribeID(ctx context.Context, id uint32) error {
 	if s.closed.Load() {
 		return opError("subscribe", "", "", ErrClosed)
 	}
+	defer s.c.holdDrain()() // Shutdown waits for a subscription under way
 	s.mu.Lock()
 	if _, ok := s.byID[id]; ok {
 		s.mu.Unlock()

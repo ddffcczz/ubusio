@@ -7,6 +7,8 @@ two minute lifecycle stress on an OpenWrt 25.12.5 arm64 router against its
 ubusd, before the last test and documentation changes. Not repeated for these changes: the bench with OpenWrt 21.02,
 arm/v7 and amd64.
 
+- Fixes: `Shutdown` waits for a `Subscribe`, `Watch` or `SubscribeID`
+  under way instead of closing the connection under it.
 - Fixes: no callback (event, monitor, `OnSubscribers`,
   `OnTargetRemoved`) begins any more once the connection was closed by
   force; `CallFD` and `TakeFD` do not return a descriptor that such a
