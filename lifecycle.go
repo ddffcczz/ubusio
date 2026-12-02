@@ -90,6 +90,12 @@ type testHooks struct {
 	// beforeReply runs in a session's reply writer before it writes a
 	// queued reply.
 	beforeReply func()
+	// closing runs when the connection has entered Closed, before the
+	// transport is torn down.
+	closing func()
+	// entered runs in Shutdown, under Conn.mu, with the life state the
+	// call found.
+	entered func(ctx context.Context, found lifeState)
 	// beforeResult runs in Shutdown after it stopped waiting, before it
 	// decides its result.
 	beforeResult func(ctx context.Context)
@@ -172,6 +178,9 @@ func (c *Conn) closeLocked(graceful bool) bool {
 // for library goroutines, all of which end once the contexts are
 // cancelled and the socket is closed, never for user handlers.
 func (c *Conn) teardown() {
+	if h := c.opts.hooks.closing; h != nil {
+		h()
+	}
 	c.mu.Lock()
 	s := c.sess
 	c.mu.Unlock()
@@ -240,13 +249,16 @@ func (c *Conn) Close() error {
 // all handlers, deferred requests and requests in flight are done, the
 // replies the library owes at that point are written, ubusd is given up
 // to five seconds to confirm that it has processed them, and the
-// transport is closed. Refusals of requests that keep arriving after that
+// transport is closed. That confirmation is best effort: if it does not
+// come, the connection is closed all the same, and replies ubusd had not
+// read may be lost. Refusals of requests that keep arriving after that
 // point are best effort and do not delay it.
 //
 // The result belongs to the caller:
 //
-//   - nil: the connection drained completely (or was closed before this
-//     call);
+//   - nil: all admitted work finished and the connection was closed by
+//     the drain, whether or not ubusd confirmed the last replies; or it
+//     was closed before this call, in whatever way;
 //   - an error wrapping ctx.Err(): the context of this call ended first;
 //     this call closed the connection by force, as Close does;
 //   - ErrShutdownAborted: while this call was waiting, the connection was
@@ -258,11 +270,17 @@ func (c *Conn) Close() error {
 // contexts cannot be told apart: a handler that calls Shutdown with an
 // unrelated context waits for itself until that context ends.
 //
-// A forced close ends the waiting for handlers, not their execution: as
-// after Close, running handlers go on and their side effects are neither
-// cancelled nor undone.
+// When the context of a call ends first, Shutdown guarantees that the
+// connection is closed when it returns. It does not guarantee that user
+// code has stopped executing, nor that its side effects stop: as after
+// Close, running handlers, and goroutines they started, go on, cancelling
+// their context only asks them to end, and what they do outside this
+// connection is neither prevented nor undone.
 func (c *Conn) Shutdown(ctx context.Context) error {
 	c.mu.Lock()
+	if h := c.opts.hooks.entered; h != nil {
+		h(ctx, c.life)
+	}
 	switch c.life {
 	case lifeClosed:
 		c.mu.Unlock()

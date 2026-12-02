@@ -20,8 +20,10 @@ connection closes.
 The library can stop **waiting** for user code; it cannot stop its
 **execution**: Go has no way to end another goroutine. `Close`, and a
 `Shutdown` whose context ends, close the connection without waiting for
-handlers. This guarantees neither that user code has stopped nor that
-what it does is cancelled:
+handlers. When the context of `Shutdown` ends, what `Shutdown`
+guarantees is that the connection is closed when it returns; it does not
+guarantee that user code has stopped executing, nor that its side
+effects stop. The same holds for `Close`:
 
 - a running handler runs on until it returns, also after `Close` or
   `Shutdown` have returned;
@@ -44,6 +46,33 @@ or starting around a close.)
 An application that must know its handlers have finished, for example
 before releasing what they use, has to track that itself, for instance
 with a `sync.WaitGroup`, and wait for it.
+
+## Where the transitions take effect
+
+Each transition has one point in time at which it happens; everything
+else is ordered before or after it.
+
+- **Open -> Draining.** One critical section of the connection lock sets
+  the state and closes the gate for incoming work. Requests and
+  registrations of this process are admitted under the same lock, so each
+  is counted before the transition or sees Draining. An incoming call,
+  notification or event is admitted by one step that checks the gate and
+  counts the work: it is either counted, and then the drain waits for it,
+  or refused. Deferring a request adds to work that is already counted.
+- **Draining -> Closed.** Happens once, under the connection lock, by the
+  drain, by `Close` or by a `Shutdown` whose context ended; whoever comes
+  second changes nothing. The drain does it only if no work is
+  outstanding in that same critical section, so a drain cannot overtake
+  an admission. All `Shutdown` calls that found the connection not yet
+  closed therefore agree: either all return nil, or the connection was
+  closed by force and each returns an error (its own context error, or
+  `ErrShutdownAborted`). A call that finds it already closed returns nil,
+  which then says nothing about a drain.
+- **Queue against forced close.** A queued item is taken by a worker or
+  discarded by the close, never both. A worker that took one checks for
+  the close as the last step before calling your function; a close that
+  takes effect after that check does not stop this one start. Its budget
+  and descriptor are released once either way.
 
 ## Conn.Close
 
@@ -89,7 +118,12 @@ When handlers, deferred requests and requests in flight are done, the
 replies owed at that moment are written, the library waits (at most five
 seconds) until ubusd confirms with a round trip that it has processed
 them, and the transport is closed. Without this ubusd could drop a client
-that has closed without reading its last replies.
+that has closed without reading its last replies. The round trip is best
+effort: if ubusd does not answer within the five seconds (it has stopped
+reading, or dropped the answer because the output queue of this client is
+full), the connection is closed all the same, `Shutdown` still returns
+nil, and the last replies may be lost. A `Shutdown` whose context ends
+during that wait returns its context error as at any other time.
 Requests that keep arriving after that point are still refused, best
 effort: a peer that never stops calling cannot delay the shutdown.
 
@@ -97,7 +131,7 @@ effort: a peer that never stops calling cannot delay the shutdown.
 
 | Situation of this call | Result |
 |---|---|
-| the drain completed | nil (also if this caller's context ended afterwards) |
+| the drain completed | nil (also if this caller's context ended afterwards); it does not prove that ubusd confirmed the last replies |
 | the connection was already closed before the call | nil |
 | this caller's context ended first | error wrapping its `ctx.Err()`; this caller closed the connection by force |
 | another caller's context ended and closed the connection while this one waited | `ErrShutdownAborted` |

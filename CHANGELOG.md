@@ -2,17 +2,19 @@
 
 ## Unreleased
 
-Verified: unit tests, compatibility tests (20 passed, none skipped) and a
+Verified: unit tests, compatibility tests (21 passed, none skipped) and a
 two minute lifecycle stress on an OpenWrt 25.12.5 arm64 router against its
-ubusd. Not repeated for these changes: the bench with OpenWrt 21.02,
+ubusd, before the last test and documentation changes. Not repeated for these changes: the bench with OpenWrt 21.02,
 arm/v7 and amd64.
 
 - Fixes: no callback (event, monitor, `OnSubscribers`,
   `OnTargetRemoved`) begins any more once the connection was closed by
   force; `CallFD` and `TakeFD` do not return a descriptor that such a
-  close has already closed; `Shutdown` waits until ubusd has processed the
-  last replies before closing, so that they cannot be lost with the
-  connection.
+  close has already closed; before closing, a drain waits for ubusd to
+  confirm that it has processed the last replies, so that they are not
+  lost with the connection. The wait is best effort and bounded by five
+  seconds: with a daemon that does not answer, `Shutdown` returns nil after
+  it, and a `Shutdown` with a shorter context returns its context error.
 - Lifecycle fixes after review: registration changes are carried through
   by the library (the caller's context bounds only the wait; an abandoned
   creation is undone, an abandoned removal goes on), so a registration
@@ -33,6 +35,10 @@ arm/v7 and amd64.
   end, and the caller's deadline can extend a registration or removal but
   never cut it short, also with `WithRequestTimeout(0)`. A refused
   `add_object` leaves no route to an id that preceded the refusal.
+- Tests: the check for leaked goroutines no longer depends on the name of
+  the checkout directory; added tests of racing state transitions with
+  hanging handlers, of starts during `Close`, of the round trip that ends
+  a drain and of the atomicity of the admission gate.
 - `Conn.Shutdown(ctx)`: graceful close. While draining, external calls and
   new registrations fail with `ErrShuttingDown`, calls made with the
   context of a running handler of the connection and requests in flight

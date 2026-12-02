@@ -209,6 +209,9 @@ type hold struct {
 // add_object; its data reply is still sent at once.
 const addObjectHold = "add_object"
 
+// pingHold is the Hold name for the whole answer to a ping.
+const pingHold = "ping"
+
 // Hold keeps back the daemon's answer (for the built-in objects, whose
 // effect still happens at once) or the forwarding (for published objects)
 // of every following invocation of method. seen is closed when the first
@@ -582,7 +585,11 @@ func (s *Server) handle(c *client, typ uint8, seq uint16, peer uint32, body []by
 	var st uint32
 	switch typ {
 	case msgPing:
-		c.send(frame(msgData, seq, peer, nil))
+		s.answer(pingHold, func() {
+			c.send(frame(msgData, seq, peer, nil))
+			status(c, seq, peer, 0)
+		})
+		return
 	case msgLookup:
 		st = s.lookup(c, seq, peer, a)
 	case msgAddObject:

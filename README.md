@@ -150,6 +150,8 @@ More in [example_test.go](example_test.go) and the package documentation.
   ends, stop *waiting* for handlers; they cannot stop their execution. A
   running handler goes on after they return, cancelling its context only
   asks it to end, and its side effects are neither prevented nor undone.
+  When the context of `Shutdown` ends, it guarantees that the connection
+  is closed, not that user code or its side effects have stopped.
   Track your handlers if you need to know they have finished. See
   [docs/lifecycle.md](docs/lifecycle.md).
 - **Registrations** (`AddObject`, `Listen`, `Monitor`, `NewSubscriber`/`Subscribe`)

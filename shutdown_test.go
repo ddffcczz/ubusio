@@ -3,6 +3,7 @@ package ubusio
 import (
 	"context"
 	"errors"
+	"path"
 	"regexp"
 	"runtime"
 	"strings"
@@ -17,7 +18,10 @@ import (
 func libraryGoroutines() []string {
 	buf := make([]byte, 1<<20)
 	buf = buf[:runtime.Stack(buf, true)]
-	re := regexp.MustCompile(`(?m)^\s+\S*/ubusio/([a-z_0-9]+)\.go:\d+`)
+	// The directory of this package as stacks print it, whatever the
+	// checkout is called (also a module cache path or a -trimpath build).
+	_, self, _, _ := runtime.Caller(0)
+	re := regexp.MustCompile(`(?m)^\s+` + regexp.QuoteMeta(path.Dir(self)) + `/([a-z_0-9]+)\.go:\d+`)
 	var out []string
 	for _, g := range strings.Split(string(buf), "\n\n") {
 		if strings.Contains(g, "runtime.Stack") {

@@ -30,8 +30,10 @@ func (g *gate) hook() {
 	}
 }
 
-// No callback begins once Close has returned, also not for work a worker
-// had already picked from its queue.
+// No callback begins once the connection entered Closed, neither while
+// Close is still tearing down (the session is still alive then) nor after
+// it returned, also not for work a worker had already picked from its
+// queue.
 func TestNoHandlerStartsAfterClose(t *testing.T) {
 	type setup func(t *testing.T, c, other *Conn, run func()) (trigger func())
 	method := func(context.Context, *Request) error { return nil }
@@ -93,27 +95,66 @@ func TestNoHandlerStartsAfterClose(t *testing.T) {
 			}
 			return func() { other.Lookup(ctxT(t), "nothing") }
 		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			srv := startServer(t)
-			g := newGate()
-			c := dialT(t, srv, withHooks(testHooks{afterTake: g.hook}))
-			other := dialT(t, srv)
-			var ran atomic.Int32
-			trigger := prepare(t, c, other, func() { ran.Add(1) })
-			g.armed.Store(true)
-			trigger()
-			await(t, g.at, "worker")
-			closed := make(chan error, 1)
-			go func() { closed <- c.Close() }()
-			recvErr(t, closed, "Close")
-			before := ran.Load()
-			close(g.go_)
-			time.Sleep(200 * time.Millisecond)
-			if n := ran.Load() - before; n != 0 {
-				t.Fatalf("%d callbacks began after Close returned", n)
+		"target gone at restore": func(t *testing.T, c, other *Conn, run func()) func() {
+			o, err := other.AddObject(ctxT(t), "src", []Method{{Name: "m", Handler: method}})
+			if err != nil {
+				t.Fatal(err)
 			}
-		})
+			s, err := c.NewSubscriber(ctxT(t), method, OnTargetRemoved(func(uint32, string) { run() }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SubscribeID(ctxT(t), o.ID()); err != nil {
+				t.Fatal(err)
+			}
+			return nil // the caller drops the connections
+		},
+	} {
+		for _, when := range []string{"during Close", "after Close"} {
+			t.Run(name+"/"+when, func(t *testing.T) {
+				srv := startServer(t)
+				g := newGate()
+				var pause atomic.Bool
+				entered, resume := make(chan struct{}), make(chan struct{})
+				c := dialT(t, srv, quickBackoff(), withHooks(testHooks{
+					afterTake: g.hook,
+					closing: func() {
+						if pause.CompareAndSwap(true, false) {
+							close(entered)
+							<-resume
+						}
+					},
+				}))
+				other := dialT(t, srv)
+				var ran atomic.Int32
+				trigger := prepare(t, c, other, func() { ran.Add(1) })
+				if trigger == nil {
+					trigger = srv.DropClients
+				}
+				g.armed.Store(true)
+				trigger()
+				await(t, g.at, "worker")
+				pause.Store(when == "during Close")
+				closed := make(chan error, 1)
+				go func() { closed <- c.Close() }()
+				if when == "during Close" {
+					await(t, entered, "teardown")
+				} else {
+					recvErr(t, closed, "Close")
+				}
+				before := ran.Load()
+				close(g.go_)
+				time.Sleep(200 * time.Millisecond)
+				n := ran.Load() - before
+				if when == "during Close" {
+					close(resume)
+					recvErr(t, closed, "Close")
+				}
+				if n != 0 {
+					t.Fatalf("%d callbacks began %s", n, when)
+				}
+			})
+		}
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -282,5 +283,133 @@ func TestShutdownWaitsForDaemonToTakeReplies(t *testing.T) {
 	}
 	if err := recvErr(t, answered, "call"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The round trip that ends a drain begins only after the replies owed at
+// that point have been written, so that it covers them.
+func TestDrainConfirmsAfterOwedReplies(t *testing.T) {
+	srv := startServer(t)
+	var armed atomic.Bool
+	writing, resume := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	c := dialT(t, srv, withHooks(testHooks{beforeReply: func() {
+		if armed.Load() {
+			select {
+			case writing <- struct{}{}:
+			default:
+			}
+			<-resume
+		}
+	}}))
+	defer unblock() // before the cleanups, which close c
+	caller := dialT(t, srv)
+	reqs := make(chan *Request, 1)
+	o, err := c.AddObject(ctxT(t), "svc", []Method{{Name: "m", Handler: func(_ context.Context, r *Request) error {
+		r.Defer()
+		reqs <- r
+		return nil
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go caller.CallID(ctxT(t), o.ID(), "m", nil)
+	r := <-reqs
+	res := shutdownAsync(c, ctxT(t))
+	waitFor(t, c.draining)
+	pinged, release := srv.Hold("ping")
+	defer release()
+	armed.Store(true)
+	refused := make(chan error, 1)
+	go func() { _, err := caller.CallID(ctxT(t), o.ID(), "m", nil); refused <- err }()
+	await(t, writing, "owed refusal")
+	if err := r.Complete(nil); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	select {
+	case <-pinged:
+		t.Fatal("round trip began before the owed reply was written")
+	case <-time.After(200 * time.Millisecond):
+	}
+	armed.Store(false)
+	unblock()
+	await(t, pinged, "round trip")
+	pending(t, res, "Shutdown")
+	release()
+	if err := recvErr(t, res, "Shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, refused, "refused call"); !errors.Is(err, StatusNotFound) {
+		t.Fatal(err)
+	}
+}
+
+// A daemon that never answers delays a drain by confirmTimeout at most,
+// also without any other deadline; the result is then nil although
+// nothing was confirmed. A shorter context of the caller ends the wait.
+func TestDrainRoundTripIsBounded(t *testing.T) {
+	t.Run("no deadline", func(t *testing.T) {
+		srv := startServer(t)
+		c := dialT(t, srv, WithRequestTimeout(0))
+		_, release := srv.Hold("ping")
+		defer release()
+		begin := time.Now()
+		res := shutdownAsync(c, context.Background())
+		select {
+		case err := <-res:
+			if d := time.Since(begin); err != nil || d < confirmTimeout {
+				t.Fatalf("err %v after %v", err, d)
+			}
+		case <-time.After(confirmTimeout + quick):
+			t.Fatal("Shutdown hangs on a silent daemon")
+		}
+	})
+	t.Run("caller deadline", func(t *testing.T) {
+		srv := startServer(t)
+		c := dialT(t, srv)
+		_, release := srv.Hold("ping")
+		defer release()
+		err := c.Shutdown(shortCtx(t, 100*time.Millisecond))
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	})
+}
+
+// Admission is one step: once the gate is closed and the work found done,
+// nothing more is admitted, however the two race.
+func TestTrackerGateAtomic(t *testing.T) {
+	for round := 0; round < 2000; round++ {
+		var tr tracker
+		var wg sync.WaitGroup
+		var admitted atomic.Int64
+		start := make(chan struct{})
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for tr.tryAdd() {
+					admitted.Add(1)
+					tr.done()
+				}
+			}()
+		}
+		close(start)
+		runtime.Gosched()
+		tr.closeGate()
+		for !tr.idle() {
+			runtime.Gosched()
+		}
+		// Idle and closed: it must stay idle.
+		for i := 0; i < 100; i++ {
+			if !tr.idle() {
+				t.Fatalf("round %d: work admitted after the gate was closed and the tracker idle", round)
+			}
+		}
+		wg.Wait()
+		if !tr.idle() {
+			t.Fatalf("round %d: not idle", round)
+		}
 	}
 }
