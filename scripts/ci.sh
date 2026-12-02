@@ -72,4 +72,15 @@ for target in linux/amd64 linux/386 linux/arm64 linux/arm/5 linux/arm/7 linux/mi
 	CGO_ENABLED=0 GOOS=$os GOARCH=$arch GOARM=$arm go test -c -o "$outdir/" ./...
 done
 
+# Platforms without SCM_RIGHTS must keep compiling (library, tests and
+# stand-in); they are only built and vetted.
+echo "== other platforms (build and vet only)"
+for target in windows/amd64 plan9/amd64 freebsd/amd64 darwin/arm64; do
+	os=${target%%/*}
+	arch=${target#*/}
+	echo "   $target"
+	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build ./...
+	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go vet ./...
+done
+
 echo "== ok"
