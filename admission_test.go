@@ -462,3 +462,33 @@ func TestShutdownWaitsForSubscription(t *testing.T) {
 		})
 	}
 }
+
+// Conn.Subscribe is one operation for Shutdown too: the drain does not
+// close the connection between its two steps.
+func TestShutdownWaitsForConnSubscribe(t *testing.T) {
+	srv := startServer(t)
+	at, resume := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	c := dialT(t, srv, withHooks(testHooks{subscriberMade: func() {
+		at <- struct{}{}
+		<-resume
+	}}))
+	defer unblock()
+	other := dialT(t, srv)
+	method := func(context.Context, *Request) error { return nil }
+	if _, err := other.AddObject(ctxT(t), "src", []Method{{Name: "m", Handler: method}}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := c.Subscribe(ctxT(t), "src", method); done <- err }()
+	await(t, at, "subscriber")
+	res := shutdownAsync(c, ctxT(t))
+	pending(t, res, "Shutdown")
+	unblock()
+	if err := recvErr(t, done, "Subscribe"); !errors.Is(err, ErrShuttingDown) {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, res, "Shutdown"); err != nil {
+		t.Fatal(err)
+	}
+}

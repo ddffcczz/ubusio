@@ -90,6 +90,9 @@ type testHooks struct {
 	// registering runs in a subscription change after it passed the state
 	// checks, before its request is sent.
 	registering func()
+	// subscriberMade runs in Conn.Subscribe between creating the
+	// subscriber and subscribing it.
+	subscriberMade func()
 	// beforeReply runs in a session's reply writer before it writes a
 	// queued reply.
 	beforeReply func()

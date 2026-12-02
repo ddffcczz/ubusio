@@ -323,9 +323,13 @@ func (s *Subscriber) CloseOnDone(ctx context.Context) {
 // established. The registration lasts until Close (or the connection is
 // closed); use CloseOnDone to tie it to a context.
 func (c *Conn) Subscribe(ctx context.Context, path string, h Handler, opts ...SubscriberOption) (*Subscriber, error) {
+	defer c.holdDrain()() // one operation: no drain closes between its steps
 	s, err := c.NewSubscriber(ctx, h, opts...)
 	if err != nil {
 		return nil, err
+	}
+	if h := c.opts.hooks.subscriberMade; h != nil {
+		h()
 	}
 	if err := s.Subscribe(ctx, path); err != nil {
 		s.Close()

@@ -53,12 +53,15 @@ Each transition has one point in time at which it happens; everything
 else is ordered before or after it.
 
 - **Open -> Draining.** One critical section of the connection lock sets
-  the state and closes the gate for incoming work. Requests of this
-  process are admitted and counted under the same lock: each is counted
-  before the transition or refused. Registrations and subscriptions are
-  counted under it too; one that had been accepted but had not reached
-  ubusd at the transition may still fail with `ErrShuttingDown`, and the
-  drain waits for it either way. An incoming call,
+  the state and closes the gate for incoming work. Calls, lookups, sends
+  and notifications of this process are admitted and counted under the
+  same lock: each is counted before the transition or refused.
+  Registrations and subscriptions are counted under it too; one that had
+  been accepted but had not reached ubusd at the transition may still
+  fail with `ErrShuttingDown`, and the drain waits for it either way.
+  Removals (`Close`, `Remove`, `Unsubscribe`) are not refused while
+  draining and the drain does not wait for each of them: closing the
+  connection removes what is left. An incoming call,
   notification or event is admitted by one step that checks the gate and
   counts the work: it is either counted, and then the drain waits for it,
   or refused. Deferring a request adds to work that is already counted.
@@ -104,7 +107,7 @@ While draining:
 | the same with any other context, including a handler context kept after its handler returned (for a deferred request: after `Complete`) | `ErrShuttingDown` |
 | calls made from event listener, monitor, `OnSubscribers` and `OnTargetRemoved` callbacks | external (these callbacks get no context): `ErrShuttingDown` |
 | requests in flight when Shutdown started | complete normally |
-| `Subscribe`, `Watch`, `SubscribeID` under way when Shutdown started | the drain waits for them; they complete or fail with `ErrShuttingDown` |
+| `Subscribe`, `Watch`, `SubscribeID` under way when Shutdown started | the drain waits for them; they end as they otherwise would (also with an ordinary request error, e.g. a lost link) or fail with `ErrShuttingDown` |
 | link lost, or down | no reconnection; operations that need the link fail with `ErrShuttingDown` |
 | requests that still arrive for objects or subscribers | answered with `StatusNotFound` |
 | events and notifications without reply, monitor reports | dropped |
