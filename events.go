@@ -55,6 +55,7 @@ func (c *Conn) Listen(ctx context.Context, handler func(Event), patterns ...stri
 	l := &Listener{c: c, patterns: append([]string(nil), patterns...), handler: handler}
 	l.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
 	if err := c.startListener(ctx, l); err != nil {
+		l.queue.close()
 		return nil, err
 	}
 	return l, nil
@@ -114,8 +115,10 @@ func (l *Listener) Close() error {
 	}
 	c := l.c
 	l.queue.close()
-	err := c.removal(func() { delete(c.reg.listeners, l) },
-		func(s *session) error { return c.removeBound(context.Background(), s, &l.bind) })
+	ctx, cancel := c.withTimeout(context.Background())
+	defer cancel()
+	err := c.removal(ctx, func() { delete(c.reg.listeners, l) },
+		func(s *session) error { return c.removeBound(ctx, s, &l.bind) })
 	return opError("listen close", "", "", err)
 }
 
@@ -142,10 +145,12 @@ func (l *Listener) deliver(s *session, m *message) {
 		l.c.stats.droppedEvents.Add(1)
 		return
 	}
-	if !l.queue.submit(func() { defer l.c.budget.give(size); handle() }, func() { l.c.budget.give(size) }) {
+	if res := l.queue.submit(func() { defer l.c.budget.give(size); handle() }, func() { l.c.budget.give(size) }); res != submitted {
 		l.c.budget.give(size)
-		l.dropped.Add(1)
-		l.c.stats.droppedEvents.Add(1)
+		if res == submitFull {
+			l.dropped.Add(1)
+			l.c.stats.droppedEvents.Add(1)
+		}
 	}
 }
 
@@ -155,6 +160,11 @@ func (c *Conn) Send(ctx context.Context, typ string, data any) error {
 	if !validName(typ) {
 		return opError("send", typ, "", ErrInvalidName)
 	}
+	done, err := c.admit(ctx)
+	if err != nil {
+		return opError("send", typ, "", err)
+	}
+	defer done()
 	// Validate that data is table-like before embedding it.
 	if _, err := blobmsg.Marshal(data); err != nil {
 		return opError("send", typ, "", err)
@@ -162,7 +172,7 @@ func (c *Conn) Send(ctx context.Context, typ string, data any) error {
 	if data == nil {
 		data = blobmsg.Table{}
 	}
-	err := c.invokeSystem(ctx, nil, "send", blobmsg.Table{
+	err = c.invokeSystem(ctx, nil, "send", blobmsg.Table{
 		{Name: "id", Value: typ},
 		{Name: "data", Value: data},
 	})

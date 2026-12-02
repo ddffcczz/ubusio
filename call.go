@@ -115,6 +115,11 @@ func (c *Conn) callEach(ctx context.Context, path, method string, args any, fn f
 	if err := fdx.check(); err != nil {
 		return opError("call", path, method, err)
 	}
+	done, err := c.admit(ctx)
+	if err != nil {
+		return opError("call", path, method, err)
+	}
+	defer done()
 	ctx, cancel := c.withTimeout(ctx)
 	defer cancel()
 
@@ -123,14 +128,14 @@ func (c *Conn) callEach(ctx context.Context, path, method string, args any, fn f
 		cached = false
 	}
 	if !cached {
-		if id, err = c.Lookup(ctx, path); err != nil {
+		if id, err = c.lookupID(ctx, path); err != nil {
 			return err
 		}
 	}
 	fromDaemon, err := c.invoke(ctx, id, method, data, fn, fdx)
 	if cached && fromDaemon && errors.Is(err, StatusNotFound) {
 		c.cacheDrop(path, id)
-		if id, err = c.Lookup(ctx, path); err != nil {
+		if id, err = c.lookupID(ctx, path); err != nil {
 			return err
 		}
 		_, err = c.invoke(ctx, id, method, data, fn, fdx)
@@ -171,6 +176,11 @@ func (c *Conn) callIDEach(ctx context.Context, id uint32, method string, args an
 	if err := fdx.check(); err != nil {
 		return opError("call", "", method, err)
 	}
+	done, err := c.admit(ctx)
+	if err != nil {
+		return opError("call", "", method, err)
+	}
+	defer done()
 	_, err = c.invoke(ctx, id, method, data, fn, fdx)
 	return opError("call", "", method, err)
 }

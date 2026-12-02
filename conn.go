@@ -26,10 +26,15 @@ type Conn struct {
 
 	inflight chan struct{}
 
-	mu      sync.Mutex
-	sess    *session
-	closed  bool
-	closeCh chan struct{}
+	// mu guards the life and link state (see lifecycle.go), sess,
+	// graceful and everConnected.
+	mu       sync.Mutex
+	life     lifeState
+	link     linkState
+	sess     *session
+	graceful bool
+	closeCh  chan struct{} // closed on entering Closed
+	torn     chan struct{} // closed when teardown has finished
 
 	cacheMu sync.Mutex
 	idCache map[string]uint32
@@ -38,19 +43,17 @@ type Conn struct {
 	worker *workerPool
 	recon  reconnector
 
-	handlerCtx    context.Context
-	handlerCancel context.CancelFunc
-	statusSem     chan struct{}
+	// closedCtx ends when the connection closes: it bounds the transport
+	// and draining. handlerCtx, given to handlers, is derived from it.
+	// reconnectCtx ends when Shutdown starts, or on Close: it bounds
+	// dialing, restoring, repairing and resubscribing.
+	closedCtx       context.Context
+	closedCancel    context.CancelFunc
+	handlerCtx      context.Context
+	reconnectCtx    context.Context
+	reconnectCancel context.CancelFunc
 
-	// draining is set by Shutdown: no new registrations, requests and
-	// events routed to us are refused or dropped. stopRecon stops
-	// reconnecting.
-	draining  atomic.Bool
-	stopRecon atomic.Bool
-	sdMu      sync.Mutex
-	sdOnce    sync.Once
-	sdDone    chan struct{}
-	sdErr     error
+	writers sync.WaitGroup // outbox writers of all sessions
 
 	watcherMu sync.Mutex
 	watcher   *Listener
@@ -67,12 +70,15 @@ type Conn struct {
 		droppedNotifications atomic.Uint64
 		droppedMonitor       atomic.Uint64
 		fdsLost              atomic.Uint64
+		droppedReplies       atomic.Uint64
 		overloadedCalls      atomic.Uint64
 	}
 
-	// regLock is held shared by registration changes and exclusively
-	// while registrations are restored on a new session.
-	regLock       sync.RWMutex
+	// regSem is held shared by registration changes and exclusively
+	// while registrations are restored on a new session. monOp
+	// serialises adding and removing the monitor at ubusd.
+	regSem        rwSem
+	monOp         ctxMutex
 	everConnected bool
 }
 
@@ -83,8 +89,13 @@ func Dial(ctx context.Context, opts ...Option) (*Conn, error) {
 	if c.opts.lazy {
 		return c, nil
 	}
-	if err := c.attempt(ctx); err != nil {
-		c.shutdown()
+	err := c.recon.take(c)
+	if err == nil {
+		err = c.dialFor(ctx)
+		c.recon.release()
+	}
+	if err != nil {
+		c.Close()
 		return nil, err
 	}
 	return c, nil
@@ -100,14 +111,17 @@ func newConn(opts []Option) *Conn {
 		decoder:  blobmsg.Decoder{MaxDepth: o.maxDepth, MaxSize: o.maxMessageSize},
 		inflight: make(chan struct{}, o.maxInflight),
 		closeCh:  make(chan struct{}),
+		torn:     make(chan struct{}),
+		monOp:    newCtxMutex(),
 		idCache:  make(map[string]uint32),
 	}
 	c.reg.init()
 	c.worker = newWorkerPool(o.handlerWorkers, o.handlerQueue)
-	base, cancel := context.WithCancel(context.Background())
-	// The marker lets Shutdown recognise a call made from a handler.
-	c.handlerCtx, c.handlerCancel = context.WithValue(base, handlerKey{}, c), cancel
-	c.statusSem = make(chan struct{}, 32)
+	c.worker.afterTake = o.hooks.afterTake
+	c.closedCtx, c.closedCancel = context.WithCancel(context.Background())
+	// The marker lets the library recognise calls made from a handler.
+	c.handlerCtx = context.WithValue(c.closedCtx, handlerKey{}, c)
+	c.reconnectCtx, c.reconnectCancel = context.WithCancel(c.closedCtx)
 	limit := o.memoryBudget
 	if min := o.maxMessageSize + readSlack; limit < min {
 		limit = min
@@ -144,6 +158,16 @@ type Stats struct {
 	// was exhausted (see WithMemoryBudget); they are also counted in the
 	// fields above where applicable.
 	BudgetExceeded uint64
+	// DroppedReplies counts status replies that the library itself owed
+	// to a caller (request refused because the object or the connection
+	// is going away, unknown method, overload) and did not write: the
+	// reply queue of the session (256 replies) was full, the session or
+	// the connection ended first, or the write failed. Each lost reply
+	// counts once. Replies of handlers (Reply, Complete) are not counted:
+	// their errors are returned to the handler. OverloadedCalls counts
+	// calls refused for overload whether or not that reply got out, so a
+	// lost overload reply appears in both.
+	DroppedReplies uint64
 	// BufferedBytes is the message data currently buffered.
 	BufferedBytes int64
 }
@@ -190,6 +214,7 @@ func (c *Conn) Stats() Stats {
 		DroppedEvents:          c.stats.droppedEvents.Load(),
 		DroppedNotifications:   c.stats.droppedNotifications.Load(),
 		DroppedMonitorMessages: c.stats.droppedMonitor.Load(),
+		DroppedReplies:         c.stats.droppedReplies.Load(),
 		FDsLost:                c.stats.fdsLost.Load(),
 		OverloadedCalls:        c.stats.overloadedCalls.Load(),
 		BudgetExceeded:         c.stats.budgetExceeded.Load(),
@@ -202,44 +227,10 @@ func (c *Conn) Stats() Stats {
 func (c *Conn) ID() uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.sess == nil || c.sess.isDead() {
+	if c.life == lifeClosed || c.link != linkUp || c.sess.isDead() {
 		return 0
 	}
 	return c.sess.id
-}
-
-// Close closes the connection at once. Pending requests fail with
-// ErrClosed, the context passed to handlers is cancelled, queued handler
-// work is discarded (its memory budget and descriptors released),
-// automatic reconnection stops and a connection attempt in progress is
-// aborted. Close never waits for user handlers, so it may be called from
-// inside any handler; a handler that ignores its context keeps running
-// and its replies fail. It is idempotent and safe for concurrent use.
-// See Shutdown for the graceful variant.
-func (c *Conn) Close() error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
-	c.closed = true
-	close(c.closeCh)
-	s := c.sess
-	c.mu.Unlock()
-	c.handlerCancel()
-	if s != nil {
-		s.close(ErrClosed)
-		<-s.readerDone
-	}
-	c.recon.wait()
-	c.shutdown()
-	return nil
-}
-
-func (c *Conn) shutdown() {
-	c.handlerCancel()
-	c.fds.closeAll()
-	c.worker.stop()
 }
 
 func (c *Conn) isClosed() bool {
@@ -262,6 +253,8 @@ func (c *Conn) dial(ctx context.Context) (*session, error) {
 		nc.Close()
 		return nil, err
 	}
+	c.writers.Add(1)
+	go s.writeLoop()
 	go s.readLoop()
 	return s, nil
 }
@@ -286,16 +279,16 @@ func isNotExist(err error) bool {
 // reconnect mode.
 func (c *Conn) session(ctx context.Context) (*session, error) {
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, ErrClosed
-	}
-	s := c.sess
+	life, link, s := c.life, c.link, c.sess
 	c.mu.Unlock()
-	if s != nil && !s.isDead() {
+	switch {
+	case life == lifeClosed:
+		return nil, ErrClosed
+	case link == linkUp && !s.isDead():
 		return s, nil
-	}
-	if (!c.opts.lazy && c.opts.reconnect == nil) || c.stopRecon.Load() {
+	case life == lifeDraining:
+		return nil, ErrShuttingDown
+	case !c.opts.lazy && c.opts.reconnect == nil:
 		return nil, ErrConnectionLost
 	}
 	return c.recon.connectNow(ctx, c)
@@ -464,6 +457,8 @@ type session struct {
 	err   error
 
 	readerDone chan struct{}
+	deadCh     chan struct{} // closed when the session is closed
+	out        outbox
 
 	// bigMonitor is set while ubusd may send monitor reports on this
 	// session (from before "add" until "remove" was answered): they may
@@ -479,6 +474,8 @@ func newSession(c *Conn, nc *net.UnixConn) *session {
 		reqs:       make(map[uint16]*request),
 		stale:      make(map[uint16]time.Time),
 		readerDone: make(chan struct{}),
+		deadCh:     make(chan struct{}),
+		out:        outbox{wake: make(chan struct{}, 1)},
 	}
 }
 
@@ -525,6 +522,7 @@ func (s *session) close(err error) {
 	s.err = err
 	reqs := s.reqs
 	s.reqs = make(map[uint16]*request)
+	close(s.deadCh)
 	s.mu.Unlock()
 	s.nc.Close()
 	for _, r := range reqs {
@@ -601,6 +599,8 @@ func (s *session) write(ctx context.Context, frame []byte, fd *os.File) error {
 	case s.wlock <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-s.deadCh:
+		return ErrConnectionLost
 	}
 	defer func() { <-s.wlock }()
 	if s.isDead() {

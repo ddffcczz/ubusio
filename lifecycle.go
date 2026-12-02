@@ -1,0 +1,303 @@
+package ubusio
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// A connection has two independent states under Conn.mu.
+//
+// Its life goes Open -> Draining -> Closed. Only the first Shutdown
+// enters Draining; only closeLocked enters Closed.
+//
+// Its link goes Down -> Connecting -> Up. Connecting is entered only by
+// the holder of the reconnector's token and only while Open, a session
+// is installed only while Open, and Up -> Down is done only by the
+// session's reader (lost).
+//
+// Lock order: regSem -> monOp -> recon.mu -> Conn.mu -> reg.mu ->
+// (Object.pmu | orderedQueue.mu) -> workerPool.mu -> tracker.mu. No
+// network I/O happens under Conn.mu; I/O under regSem and monOp is
+// bounded by a context, and Close and Shutdown never wait for them.
+type lifeState uint8
+
+const (
+	lifeOpen lifeState = iota
+	lifeDraining
+	lifeClosed
+)
+
+type linkState uint8
+
+const (
+	linkDown linkState = iota
+	linkConnecting
+	linkUp
+)
+
+// Errors of the connection lifecycle.
+var (
+	// ErrShuttingDown is returned while Shutdown is in progress, for new
+	// registrations, for calls that are not made with the context of a
+	// running handler of the connection, and for requests that would need
+	// a new connection.
+	ErrShuttingDown = errors.New("ubusio: connection is shutting down")
+	// ErrShutdownInHandler is returned by Shutdown when it is called with
+	// the context of a handler of the same connection: waiting would wait
+	// for the caller itself. Shutdown has been started and completes on
+	// its own; use Close to force it.
+	ErrShutdownInHandler = errors.New("ubusio: Shutdown called from a handler")
+	// ErrShutdownAborted is returned by a Shutdown that was waiting when
+	// the connection was closed by force: by Close, or by another
+	// Shutdown whose context ended.
+	ErrShutdownAborted = errors.New("ubusio: shutdown aborted: connection closed by force")
+)
+
+// handlerKey marks the context passed to method handlers; its value is
+// the connection.
+type handlerKey struct{}
+
+// testHooks let tests stop the library at precise points.
+type testHooks struct {
+	// beforeInstall runs after a restore, before the new session is
+	// installed.
+	beforeInstall func()
+	// afterTake runs after a queued job was taken for execution, before
+	// it runs.
+	afterTake func()
+	// beforeResult runs in Shutdown after it stopped waiting, before it
+	// decides its result.
+	beforeResult func(ctx context.Context)
+}
+
+// stateError is the error of an operation refused by the life state;
+// c.mu held.
+func (c *Conn) stateError() error {
+	switch c.life {
+	case lifeClosed:
+		return ErrClosed
+	case lifeDraining:
+		return ErrShuttingDown
+	}
+	return nil
+}
+
+// registrable reports whether new registrations are accepted.
+func (c *Conn) registrable() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stateError()
+}
+
+// admit admits a public operation that sends requests. While draining,
+// only calls made with the context of a handler of this connection are
+// admitted. The operation counts as outstanding work until done is
+// called.
+func (c *Conn) admit(ctx context.Context) (done func(), err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.stateError(); err != nil {
+		if c.life != lifeDraining || ctx.Value(handlerKey{}) != c {
+			return nil, err
+		}
+	}
+	c.worker.work.add()
+	return c.worker.work.done, nil
+}
+
+// closeLocked enters Closed; c.mu held. It reports whether this call did
+// it: that caller must run teardown after releasing c.mu. graceful
+// records that a drain completed.
+func (c *Conn) closeLocked(graceful bool) bool {
+	if c.life == lifeClosed {
+		return false
+	}
+	c.life = lifeClosed
+	c.graceful = graceful
+	c.reconnectCancel()
+	c.closedCancel() // cancels the handler context too
+	close(c.closeCh)
+	return true
+}
+
+// teardown closes the transport and releases everything. It waits only
+// for library goroutines, all of which end once the contexts are
+// cancelled and the socket is closed, never for user handlers.
+func (c *Conn) teardown() {
+	c.mu.Lock()
+	s := c.sess
+	c.mu.Unlock()
+	if s != nil {
+		s.close(ErrClosed)
+		<-s.readerDone
+	}
+	c.recon.wait()
+	c.writers.Wait()
+	c.fds.closeAll()
+	c.worker.stop()
+	close(c.torn)
+}
+
+// Close closes the connection at once. Pending requests fail with
+// ErrClosed, the context passed to handlers is cancelled, queued handler
+// work is discarded (its memory budget and descriptors released), replies
+// not yet written are dropped, automatic reconnection stops and a
+// connection attempt in progress is aborted. Blocked socket reads and
+// writes are interrupted. Close never waits for user handlers, so it may
+// be called from inside any handler; a handler that ignores its context
+// keeps running and its replies fail. It is idempotent and safe for
+// concurrent use. See Shutdown for the graceful variant.
+func (c *Conn) Close() error {
+	c.mu.Lock()
+	first := c.closeLocked(false)
+	c.mu.Unlock()
+	if first {
+		c.teardown()
+	}
+	<-c.torn
+	return nil
+}
+
+// Shutdown closes the connection gracefully. When it starts:
+//
+//   - new registrations fail with ErrShuttingDown;
+//   - new calls, sends and notifications fail with ErrShuttingDown unless
+//     they are made with the context of a running handler of this
+//     connection (or one derived from it). Event listener, subscriber
+//     OnTargetRemoved, OnSubscribers and monitor callbacks receive no
+//     context, so their calls count as external;
+//   - no new handler invocation is accepted: requests that still arrive
+//     are answered with StatusNotFound, events and notifications are
+//     dropped;
+//   - reconnection stops: if the connection is or gets lost, operations
+//     that need it fail with ErrShuttingDown;
+//   - event listeners and the monitor are removed at ubusd and
+//     subscriptions ended (best effort). Published objects stay until the
+//     connection closes, because ubusd drops the replies of a removed
+//     object.
+//
+// The connection keeps working otherwise: running and queued handlers
+// finish and send their replies, requests in flight and the calls handlers
+// make receive theirs. When all handlers, deferred requests, requests in
+// flight and replies owed are done, the transport is closed.
+//
+// The result belongs to the caller:
+//
+//   - nil: the connection drained completely (or was closed before this
+//     call);
+//   - an error wrapping ctx.Err(): the context of this call ended first;
+//     this call closed the connection by force, as Close does;
+//   - ErrShutdownAborted: while this call was waiting, the connection was
+//     closed by force, by Close or by another Shutdown whose context
+//     ended.
+//
+// Called with the context of a handler of this connection, Shutdown
+// starts draining and returns ErrShutdownInHandler without waiting. Other
+// contexts cannot be told apart: a handler that calls Shutdown with an
+// unrelated context waits for itself until that context ends. The
+// library cannot stop a handler that ignores its context.
+func (c *Conn) Shutdown(ctx context.Context) error {
+	c.mu.Lock()
+	switch c.life {
+	case lifeClosed:
+		c.mu.Unlock()
+		<-c.torn
+		return nil
+	case lifeOpen:
+		c.life = lifeDraining
+		c.reconnectCancel()
+		c.worker.work.closeGate()
+		go c.drain()
+	}
+	c.mu.Unlock()
+	if ctx.Value(handlerKey{}) == c {
+		return ErrShutdownInHandler
+	}
+
+	select {
+	case <-c.closeCh:
+	case <-ctx.Done():
+	}
+	if h := c.opts.hooks.beforeResult; h != nil {
+		h(ctx)
+	}
+	var err error
+	forced := false
+	c.mu.Lock()
+	switch {
+	case c.life == lifeClosed && c.graceful:
+		// The drain completed, whatever happened to ctx since.
+	case ctx.Err() != nil:
+		forced = c.closeLocked(false)
+		err = fmt.Errorf("ubusio: shutdown: %w (connection closed)", ctx.Err())
+	default:
+		err = ErrShutdownAborted
+	}
+	c.mu.Unlock()
+	if forced {
+		c.teardown()
+	}
+	<-c.torn
+	return err
+}
+
+// drain is the goroutine that performs a graceful shutdown. Its context
+// ends only when the connection is closed.
+func (c *Conn) drain() {
+	c.unregisterAll(c.closedCtx)
+	if !c.worker.work.wait(c.closeCh) {
+		return // closed by force
+	}
+	c.mu.Lock()
+	first := c.closeLocked(true)
+	c.mu.Unlock()
+	if first {
+		c.teardown()
+	}
+}
+
+// unregisterAll stops ubusd from routing new events, notifications and
+// monitor reports to the connection, best effort and without touching the
+// registrations' own state: queued work still runs.
+func (c *Conn) unregisterAll(ctx context.Context) {
+	ctx, cancel := c.withTimeout(ctx)
+	defer cancel()
+	if c.regSem.RLock(ctx) != nil {
+		return
+	}
+	defer c.regSem.RUnlock()
+	s, _ := c.liveSession()
+	if s == nil {
+		return
+	}
+	c.reg.mu.Lock()
+	listeners := make([]*Listener, 0, len(c.reg.listeners))
+	for l := range c.reg.listeners {
+		listeners = append(listeners, l)
+	}
+	subscribers := make([]*Subscriber, 0, len(c.reg.subscribers))
+	for sub := range c.reg.subscribers {
+		subscribers = append(subscribers, sub)
+	}
+	mon := c.reg.monitor
+	c.reg.mu.Unlock()
+
+	for _, l := range listeners {
+		c.removeBound(ctx, s, &l.bind)
+	}
+	for _, sub := range subscribers {
+		sub.mu.Lock()
+		targets := make([]uint32, 0, len(sub.byID))
+		for id := range sub.byID {
+			targets = append(targets, id)
+		}
+		sub.mu.Unlock()
+		for _, id := range targets {
+			sub.watchMsg(ctx, s, msgUnsubscribe, id)
+		}
+	}
+	if mon != nil {
+		mon.unregister(ctx, s)
+	}
+}

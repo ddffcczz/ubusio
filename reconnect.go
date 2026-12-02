@@ -69,118 +69,159 @@ func OnDisconnect(fn func(c *Conn, err error)) Option {
 	return func(o *options) { o.onDisconnect = fn }
 }
 
-// reconnector serialises connection attempts and runs the background
-// reconnect loop.
+// reconnector serialises connection attempts: whoever holds the token
+// (running) is the only one that may connect. In reconnect mode only the
+// background loop dials; in lazy mode without it the waiting caller does.
 type reconnector struct {
 	mu      sync.Mutex
 	running bool
-	changed chan struct{}
+	changed chan struct{} // closed on every change of the connection
 	wg      sync.WaitGroup
 }
 
-// wait returns once no connection attempt or reconnect loop is running.
-// It must be called after closeCh was closed: the barrier on r.mu
-// guarantees that no new attempt registers with wg afterwards.
+// wait returns once no connection attempt, reconnect loop or repair is
+// running. It must be called after the connection entered Closed: the
+// barrier on r.mu guarantees that nothing new registers with wg.
 func (r *reconnector) wait() {
 	r.mu.Lock()
 	r.mu.Unlock()
 	r.wg.Wait()
 }
 
-// broadcast wakes everybody waiting for a connection state change;
-// r.mu must be held.
-func (r *reconnector) broadcast() {
-	if r.changed != nil {
-		close(r.changed)
-	}
-	r.changed = make(chan struct{})
-}
-
-// connectNow returns a live session, connecting on demand in lazy mode
-// or waiting for the background loop in reconnect mode.
-func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error) {
-	for {
-		if s, err := c.liveSession(); s != nil || err != nil {
-			return s, err
-		}
-		r.mu.Lock()
-		if r.changed == nil {
-			r.changed = make(chan struct{})
-		}
-		if r.running {
-			ch := r.changed
-			r.mu.Unlock()
-			select {
-			case <-ch:
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-c.closeCh:
-				return nil, ErrClosed
-			}
-		}
-		if c.isClosed() {
-			r.mu.Unlock()
-			return nil, ErrClosed
-		}
-		r.running = true
-		r.wg.Add(1)
-		r.mu.Unlock()
-
-		err := c.attempt(ctx)
-
-		r.mu.Lock()
-		r.running = false
-		r.broadcast()
-		r.mu.Unlock()
-		r.wg.Done()
-		if err != nil {
-			if c.isClosed() {
-				return nil, ErrClosed
-			}
-			if c.opts.reconnect == nil {
-				return nil, err
-			}
-			// Reconnect mode: keep waiting for the background loop,
-			// bounded by the caller's context.
-			r.kick(c)
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-		}
-	}
-}
-
-// kick starts the background loop unless an attempt is already running.
-func (r *reconnector) kick(c *Conn) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.running || c.isClosed() || c.stopRecon.Load() {
-		return
-	}
-	r.running = true
+// changedCh returns the channel closed at the next change; r.mu held.
+func (r *reconnector) changedCh() chan struct{} {
 	if r.changed == nil {
 		r.changed = make(chan struct{})
 	}
-	r.wg.Add(1)
-	go r.loop(c)
+	return r.changed
 }
 
-func (r *reconnector) loop(c *Conn) {
+// broadcast wakes everybody waiting for a change; r.mu held.
+func (r *reconnector) broadcast() {
+	if r.changed != nil {
+		close(r.changed)
+		r.changed = nil
+	}
+}
+
+// take acquires the token if it is free and the connection is Open.
+func (r *reconnector) take(c *Conn) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := c.registrable(); err != nil {
+		return err
+	}
+	r.running = true
+	r.wg.Add(1)
+	return nil
+}
+
+// release returns the token.
+func (r *reconnector) release() {
+	r.mu.Lock()
+	r.running = false
+	r.broadcast()
+	r.mu.Unlock()
+	r.wg.Done()
+}
+
+// connectNow returns a live session, waiting for the background loop in
+// reconnect mode (starting it if needed) or connecting itself in lazy
+// mode.
+func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error) {
+	for {
+		r.mu.Lock()
+		c.mu.Lock()
+		life, link, s, first := c.life, c.link, c.sess, !c.everConnected
+		c.mu.Unlock()
+		var err error
+		switch {
+		case life == lifeClosed:
+			err = ErrClosed
+		case link == linkUp && !s.isDead():
+			r.mu.Unlock()
+			return s, nil
+		case life == lifeDraining:
+			err = ErrShuttingDown
+		}
+		if err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+		// With the link still Up the reader of the dead session has yet
+		// to report it: wait for that.
+		if link != linkUp && !r.running {
+			if c.opts.reconnect != nil {
+				r.startLocked(c, first)
+			} else {
+				r.running = true
+				r.wg.Add(1)
+				r.mu.Unlock()
+				err := c.dialFor(ctx)
+				r.release()
+				if err != nil {
+					if serr := c.registrable(); serr != nil {
+						return nil, serr
+					}
+					return nil, err
+				}
+				continue
+			}
+		}
+		ch := r.changedCh()
+		r.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.reconnectCtx.Done():
+			// Draining or closed: the loop above reports which.
+		}
+	}
+}
+
+// dialFor is an attempt made for a caller: bounded by its context and
+// aborted when reconnecting ends.
+func (c *Conn) dialFor(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(c.reconnectCtx, cancel)()
+	return c.attempt(ctx)
+}
+
+// startLocked starts the background loop; r.mu held, token free. With
+// immediate the first attempt is made without delay (first use of a lazy
+// connection).
+func (r *reconnector) startLocked(c *Conn, immediate bool) {
+	if c.registrable() != nil {
+		return
+	}
+	r.running = true
+	r.wg.Add(1)
+	go r.loop(c, immediate)
+}
+
+func (r *reconnector) loop(c *Conn, immediate bool) {
 	defer r.wg.Done()
 	for attempt := 1; ; attempt++ {
 		if r.done(c) {
 			return
 		}
-		t := time.NewTimer(c.opts.reconnect(attempt))
-		select {
-		case <-t.C:
-		case <-c.closeCh:
-			t.Stop()
-			r.finish()
-			return
+		if !immediate {
+			t := time.NewTimer(c.opts.reconnect(attempt))
+			select {
+			case <-t.C:
+			case <-c.reconnectCtx.Done():
+				t.Stop()
+				r.mu.Lock()
+				r.running = false
+				r.broadcast()
+				r.mu.Unlock()
+				return
+			}
 		}
-		ctx, cancel := context.WithTimeout(c.handlerCtx, c.attemptTimeout())
+		immediate = false
+		ctx, cancel := context.WithTimeout(c.reconnectCtx, c.attemptTimeout())
 		err := c.attempt(ctx)
 		cancel()
 		r.mu.Lock()
@@ -192,25 +233,21 @@ func (r *reconnector) loop(c *Conn) {
 	}
 }
 
-// done ends the loop when a live session exists or the connection is
-// closed. The check runs under r.mu, so a session dying right after it
-// finds running == false and kick starts a new loop.
+// done ends the loop, giving up the token, when the link is up or the
+// connection is not Open. The check runs under r.mu, so a session lost
+// right after it finds the token free and starts a new loop.
 func (r *reconnector) done(c *Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if s, _ := c.liveSession(); s == nil && !c.isClosed() && !c.stopRecon.Load() {
+	c.mu.Lock()
+	over := c.life != lifeOpen || c.link == linkUp
+	c.mu.Unlock()
+	if !over {
 		return false
 	}
 	r.running = false
 	r.broadcast()
 	return true
-}
-
-func (r *reconnector) finish() {
-	r.mu.Lock()
-	r.running = false
-	r.broadcast()
-	r.mu.Unlock()
 }
 
 func (c *Conn) attemptTimeout() time.Duration {
@@ -220,49 +257,70 @@ func (c *Conn) attemptTimeout() time.Duration {
 	return DefaultRequestTimeout
 }
 
-// liveSession returns the current session if it is alive, or ErrClosed.
+// liveSession returns the current session if the link is up, or
+// ErrClosed.
 func (c *Conn) liveSession() (*session, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.life == lifeClosed {
 		return nil, ErrClosed
 	}
-	if c.sess != nil && !c.sess.isDead() {
+	if c.link == linkUp && !c.sess.isDead() {
 		return c.sess, nil
 	}
 	return nil, nil
 }
 
 // attempt dials, restores the registrations on the new session and
-// installs it. Registration changes are blocked meanwhile.
-func (c *Conn) attempt(ctx context.Context) error {
-	// Close aborts an attempt in progress (dial and restore) at once.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(c.handlerCtx, cancel)()
-	s, err := c.dial(ctx)
-	if err != nil {
+// installs it. The caller holds the reconnector's token; ctx ends when
+// reconnecting does. Registration changes are blocked while restoring.
+func (c *Conn) attempt(ctx context.Context) (err error) {
+	c.mu.Lock()
+	if err := c.stateError(); err != nil {
+		c.mu.Unlock()
 		return err
 	}
-	c.regLock.Lock()
-	failed := c.restore(ctx, s)
-	c.mu.Lock()
-	if c.closed {
+	c.link = linkConnecting
+	c.mu.Unlock()
+	var s *session
+	defer func() {
+		if err == nil {
+			return
+		}
+		c.mu.Lock()
+		if c.link == linkConnecting {
+			c.link = linkDown
+		}
 		c.mu.Unlock()
-		c.regLock.Unlock()
-		s.close(ErrClosed)
-		return ErrClosed
+		if s != nil {
+			s.close(err)
+		}
+	}()
+
+	if s, err = c.dial(ctx); err != nil {
+		return err
 	}
-	if s.isDead() {
+	if err = c.regSem.Lock(ctx); err != nil {
+		return err
+	}
+	defer c.regSem.Unlock()
+	failed := c.restore(ctx, s)
+	if h := c.opts.hooks.beforeInstall; h != nil {
+		h()
+	}
+	c.mu.Lock()
+	if err = c.stateError(); err == nil && s.isDead() {
+		err = ErrConnectionLost
+	}
+	if err != nil {
 		c.mu.Unlock()
-		c.regLock.Unlock()
-		return ErrConnectionLost
+		return err
 	}
 	reconnected := c.everConnected
 	c.everConnected = true
 	c.sess = s
+	c.link = linkUp
 	c.mu.Unlock()
-	c.regLock.Unlock()
 	c.cacheReset()
 	c.setRestoreStatus(failed)
 	if len(failed) > 0 {
@@ -274,22 +332,27 @@ func (c *Conn) attempt(ctx context.Context) error {
 	return nil
 }
 
-// lost is called by the reader of a session that ended.
+// lost is called by the reader of a session that ended: the only way
+// from link Up to Down.
 func (c *Conn) lost(s *session, err error) {
-	if c.isClosed() {
-		return
-	}
+	r := &c.recon
+	r.mu.Lock()
 	c.mu.Lock()
-	current := c.sess == s
-	c.mu.Unlock()
-	if !current {
+	if c.sess != s || c.link != linkUp {
+		c.mu.Unlock()
+		r.mu.Unlock()
 		return
 	}
-	if c.opts.onDisconnect != nil {
-		go c.opts.onDisconnect(c, err)
+	c.link = linkDown
+	life := c.life
+	c.mu.Unlock()
+	r.broadcast()
+	if life == lifeOpen && c.opts.reconnect != nil && !r.running {
+		r.startLocked(c, false)
 	}
-	if c.opts.reconnect != nil {
-		c.recon.kick(c)
+	r.mu.Unlock()
+	if life != lifeClosed && c.opts.onDisconnect != nil {
+		go c.opts.onDisconnect(c, err)
 	}
 }
 
@@ -297,15 +360,20 @@ func (c *Conn) lost(s *session, err error) {
 // registration lock held shared, so that it cannot interleave with a
 // restore.
 func (c *Conn) registration(ctx context.Context, fn func(s *session) error) error {
-	if c.draining.Load() {
-		return ErrShuttingDown
+	if err := c.registrable(); err != nil {
+		return err
 	}
 	s, err := c.session(ctx)
 	if err != nil {
 		return err
 	}
-	c.regLock.RLock()
-	defer c.regLock.RUnlock()
+	if err := c.regSem.RLock(ctx); err != nil {
+		return err
+	}
+	defer c.regSem.RUnlock()
+	if err := c.registrable(); err != nil {
+		return err
+	}
 	if cur, _ := c.liveSession(); cur != s {
 		return ErrConnectionLost
 	}
@@ -316,14 +384,20 @@ func (c *Conn) registration(ctx context.Context, fn func(s *session) error) erro
 // fn on the current session if there is one, both under the shared
 // registration lock so that no restore can re-create the entry in
 // between. Without a live connection there is nothing to remove on the
-// daemon side.
-func (c *Conn) removal(forget func(), fn func(s *session) error) error {
-	c.regLock.RLock()
-	defer c.regLock.RUnlock()
+// daemon side. If ctx ends while a restore holds the lock, the entry is
+// still forgotten.
+func (c *Conn) removal(ctx context.Context, forget func(), fn func(s *session) error) error {
+	lockErr := c.regSem.RLock(ctx)
+	if lockErr == nil {
+		defer c.regSem.RUnlock()
+	}
 	if forget != nil {
 		c.reg.mu.Lock()
 		forget()
 		c.reg.mu.Unlock()
+	}
+	if lockErr != nil {
+		return lockErr
 	}
 	s, err := c.liveSession()
 	if s == nil {

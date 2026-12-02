@@ -201,7 +201,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 
 	var failed []*restoreItem
 	for _, it := range items {
-		if !it.run(ctx, s) {
+		if it.alive() && !it.run(ctx, s) {
 			failed = append(failed, it)
 		}
 	}
@@ -224,7 +224,7 @@ func joinPatterns(p []string) string {
 func (r *reconnector) startRepair(c *Conn, s *session, items []*restoreItem) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c.isClosed() {
+	if c.registrable() != nil {
 		return
 	}
 	r.wg.Add(1)
@@ -249,17 +249,20 @@ func (c *Conn) repair(s *session, items []*restoreItem) {
 		t := time.NewTimer(c.opts.restoreBackoff(attempt))
 		select {
 		case <-t.C:
-		case <-c.closeCh:
+		case <-c.reconnectCtx.Done():
 			t.Stop()
 			return
 		case <-s.readerDone:
 			t.Stop()
 			return // the next session restores everything again
 		}
-		ctx, cancel := context.WithTimeout(c.handlerCtx, c.attemptTimeout())
-		c.regLock.RLock()
+		ctx, cancel := context.WithTimeout(c.reconnectCtx, c.attemptTimeout())
+		if c.regSem.RLock(ctx) != nil {
+			cancel()
+			return
+		}
 		if cur, _ := c.liveSession(); cur != s {
-			c.regLock.RUnlock()
+			c.regSem.RUnlock()
 			cancel()
 			return
 		}
@@ -272,7 +275,7 @@ func (c *Conn) repair(s *session, items []*restoreItem) {
 				still = append(still, it)
 			}
 		}
-		c.regLock.RUnlock()
+		c.regSem.RUnlock()
 		cancel()
 		pending = still
 		c.setRestoreStatus(pending)

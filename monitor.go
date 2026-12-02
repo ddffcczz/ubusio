@@ -226,6 +226,7 @@ func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...
 		return nil
 	})
 	if err != nil {
+		m.queue.close()
 		return nil, opError("monitor", "", "", err)
 	}
 	return m, nil
@@ -234,35 +235,57 @@ func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...
 // register enables monitoring on session s. The binding is set first:
 // reports follow the reply of ubusd immediately.
 func (m *Monitor) register(ctx context.Context, s *session) error {
+	c := m.c
+	if err := c.monOp.Lock(ctx); err != nil {
+		return err
+	}
+	defer c.monOp.Unlock()
 	m.seqMu.Lock()
 	m.seqSess, m.lastSeq = s, 0
 	m.seqMu.Unlock()
 	m.bind.set(s, systemObjectMonitor)
 	s.bigMonitor.Store(true)
-	err := m.c.invokeInternal(ctx, s, systemObjectMonitor, "add", nil)
+	err := c.invokeInternal(ctx, s, systemObjectMonitor, "add", nil)
 	if err != nil {
 		m.bind.clear()
 		var st Status
-		if !errors.As(err, &st) {
-			// ubusd may have accepted the request before the context
-			// ended or the connection broke: take the monitor away again
-			// so that it does not stream into a client nobody serves.
-			m.c.removeMonitorLater(s)
+		if !errors.As(err, &st) && !s.isDead() {
+			// ubusd may have accepted the request before ctx ended: take
+			// the monitor away again, still under monOp so that it cannot
+			// remove a later registration. ctx may be over, so this is
+			// bounded by the connection's life and its own timeout.
+			cctx, cancel := context.WithTimeout(c.closedCtx, compensateTimeout)
+			defer cancel()
+			c.removeMonitor(cctx, s)
 		}
 	}
 	return err
 }
 
-// removeMonitorLater sends a best-effort "remove" on s.
-func (c *Conn) removeMonitorLater(s *session) {
-	if s.isDead() {
-		return
+// compensateTimeout bounds the removal of a monitor whose registration
+// failed ambiguously.
+const compensateTimeout = 2 * time.Second
+
+// removeMonitor disables monitoring on session s; c.monOp held.
+func (c *Conn) removeMonitor(ctx context.Context, s *session) error {
+	err := c.invokeInternal(ctx, s, systemObjectMonitor, "remove", nil)
+	if err == nil {
+		s.bigMonitor.Store(false)
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(c.handlerCtx, 2*time.Second)
-		defer cancel()
-		c.invokeInternal(ctx, s, systemObjectMonitor, "remove", nil)
-	}()
+	return err
+}
+
+// unregister removes the monitor from ubusd if it is registered on s.
+func (m *Monitor) unregister(ctx context.Context, s *session) error {
+	if err := m.c.monOp.Lock(ctx); err != nil {
+		return err
+	}
+	defer m.c.monOp.Unlock()
+	if _, ok := m.bind.idOn(s); !ok {
+		return nil
+	}
+	m.bind.clear()
+	return m.c.removeMonitor(ctx, s)
 }
 
 // Dropped returns the number of reports dropped locally because the
@@ -289,21 +312,13 @@ func (m *Monitor) Close() error {
 	}
 	c := m.c
 	m.queue.close()
-	err := c.removal(func() {
+	ctx, cancel := c.withTimeout(context.Background())
+	defer cancel()
+	err := c.removal(ctx, func() {
 		if c.reg.monitor == m {
 			c.reg.monitor = nil
 		}
-	}, func(s *session) error {
-		if _, ok := m.bind.idOn(s); !ok {
-			return nil
-		}
-		m.bind.clear()
-		err := c.invokeInternal(context.Background(), s, systemObjectMonitor, "remove", nil)
-		if err == nil {
-			s.bigMonitor.Store(false)
-		}
-		return err
-	})
+	}, func(s *session) error { return m.unregister(ctx, s) })
 	return opError("monitor close", "", "", err)
 }
 
@@ -428,9 +443,11 @@ func (m *Monitor) deliver(s *session, h header, body []byte) {
 		return
 	}
 	release := func() { c.budget.give(size); m.queued.Add(-int64(size)) }
-	if !m.queue.submit(func() { defer release(); m.handle(f) }, release) {
+	if res := m.queue.submit(func() { defer release(); m.handle(f) }, release); res != submitted {
 		release()
-		m.drop()
+		if res == submitFull {
+			m.drop()
+		}
 	}
 }
 

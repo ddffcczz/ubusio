@@ -199,7 +199,8 @@ func (o *Object) take(q *queuedCall) bool {
 	return ok
 }
 
-// discardPending refuses every call that has not started.
+// discardPending refuses every call that has not started. The replies are
+// queued on their sessions' outboxes.
 func (o *Object) discardPending() {
 	o.pmu.Lock()
 	pending := o.pending
@@ -208,7 +209,7 @@ func (o *Object) discardPending() {
 	for q := range pending {
 		o.c.budget.give(q.size)
 		q.req.closeCallerFD()
-		q.req.Complete(StatusNotFound)
+		q.req.refuse(StatusNotFound)
 	}
 }
 
@@ -271,10 +272,12 @@ func (c *Conn) pinned(ctx context.Context, b *bound) (*session, uint32, error) {
 		if err != nil {
 			return nil, 0, err
 		}
-		c.regLock.RLock()
+		if err := c.regSem.RLock(ctx); err != nil {
+			return nil, 0, err
+		}
 		id, ok := b.idOn(s)
 		cur, _ := c.liveSession()
-		c.regLock.RUnlock()
+		c.regSem.RUnlock()
 		if ok {
 			return s, id, nil
 		}
@@ -340,6 +343,12 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 		f(o)
 	}
 	o.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
+	ok := false
+	defer func() {
+		if !ok {
+			o.queue.close()
+		}
+	}()
 
 	err = c.registration(ctx, func(s *session) error {
 		id, err := c.addObject(ctx, s, path, o.sig, true, o)
@@ -355,6 +364,7 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 	if err != nil {
 		return nil, opError("add object", path, "", err)
 	}
+	ok = true
 	return o, nil
 }
 
@@ -385,10 +395,18 @@ func (o *Object) Remove(ctx context.Context) error {
 	}
 	c := o.c
 	o.queue.close()
-	// Before the object goes: ubusd drops replies of removed objects.
+	// Refuse the waiting calls first: ubusd drops replies of removed
+	// objects, so they must be on the wire before the removal.
 	o.discardPending()
-	err := c.removal(func() { delete(c.reg.objects, o) },
-		func(s *session) error { return c.removeBound(ctx, s, &o.bind) })
+	ctx, cancel := c.withTimeout(ctx)
+	defer cancel()
+	err := c.removal(ctx, func() { delete(c.reg.objects, o) }, func(s *session) error {
+		flushErr := s.flush(ctx)
+		if err := c.removeBound(ctx, s, &o.bind); err != nil {
+			return err
+		}
+		return flushErr
+	})
 	return opError("remove object", o.path, "", err)
 }
 
@@ -402,6 +420,11 @@ func (o *Object) Notify(ctx context.Context, method string, data any) error {
 	if err != nil {
 		return opError("notify", o.path, method, err)
 	}
+	done, err := o.c.admit(ctx)
+	if err != nil {
+		return opError("notify", o.path, method, err)
+	}
+	defer done()
 	s, id, err := o.c.pinned(ctx, &o.bind)
 	if err != nil {
 		return opError("notify", o.path, method, err)
@@ -442,6 +465,11 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 	if err != nil {
 		return nil, opError("notify", o.path, method, err)
 	}
+	done, err := o.c.admit(ctx)
+	if err != nil {
+		return nil, opError("notify", o.path, method, err)
+	}
+	defer done()
 	s, id, err := o.c.pinned(ctx, &o.bind)
 	if err != nil {
 		return nil, opError("notify", o.path, method, err)
@@ -629,17 +657,6 @@ func (r *registry) lookup(s *session, id uint32) any {
 // reader goroutine and must not block.
 func (c *Conn) incoming(s *session, m *message) {
 	a := &m.attrs
-	if c.draining.Load() {
-		// Shutdown has begun: no new work. Requests that were already
-		// routed to us are refused, events and notifications dropped.
-		if m.typ == msgInvoke {
-			switch c.reg.lookup(s, a.objID).(type) {
-			case *Object, *Subscriber:
-				c.replyAsync(s, m, StatusNotFound)
-			}
-		}
-		return
-	}
 	switch m.typ {
 	case msgInvoke:
 		switch recv := c.reg.lookup(s, a.objID).(type) {
@@ -650,9 +667,7 @@ func (c *Conn) incoming(s *session, m *message) {
 		case *Subscriber:
 			recv.deliver(s, m)
 		default:
-			if m.peer != 0 && !a.noReply {
-				c.replyAsync(s, m, StatusNotFound)
-			}
+			c.reply(s, m, StatusNotFound)
 		}
 	case msgNotify:
 		if o, ok := c.reg.lookup(s, a.objID).(*Object); ok && a.has[attrActive] {
@@ -670,7 +685,11 @@ func (o *Object) setActive(active bool) {
 		return
 	}
 	fn := o.onSubs
-	o.queue.submit(func() { fn(active) }, nil)
+	o.queue.submit(func() {
+		if !o.removed.Load() {
+			fn(active)
+		}
+	}, nil)
 }
 
 func newIncoming(s *session, m *message) *Request {
@@ -689,7 +708,7 @@ func newIncoming(s *session, m *message) *Request {
 func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 	method := o.methods[m.attrs.method]
 	if method == nil {
-		c.replyAsync(s, m, StatusMethodNotFound)
+		c.reply(s, m, StatusMethodNotFound)
 		return
 	}
 	req := newIncoming(s, m)
@@ -698,13 +717,13 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 	size := cost(len(data))
 	if !c.reserve(size) {
 		c.stats.overloadedCalls.Add(1)
-		c.replyAsync(s, m, c.opts.overloadStatus)
+		c.reply(s, m, c.opts.overloadStatus)
 		return
 	}
 	q := &queuedCall{req: req, size: size}
 	if !o.accept(q) {
 		c.budget.give(size)
-		c.replyAsync(s, m, StatusNotFound)
+		c.reply(s, m, StatusNotFound)
 		return
 	}
 	run := func() {
@@ -712,6 +731,14 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 			return // discarded by Remove
 		}
 		defer c.budget.give(size)
+		if h := c.opts.hooks.afterTake; h != nil {
+			h()
+		}
+		if o.removed.Load() {
+			req.closeCallerFD()
+			req.refuse(StatusNotFound)
+			return
+		}
 		c.runHandler(method.Handler, req, data)
 	}
 	drop := func() {
@@ -720,11 +747,15 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 			req.closeCallerFD()
 		}
 	}
-	if !c.worker.trySubmitWork(run, drop) {
+	if res := c.worker.trySubmitWork(run, drop); res != submitted {
 		if o.take(q) { // else Remove refused it already
 			c.budget.give(size)
-			c.stats.overloadedCalls.Add(1)
-			c.replyAsync(s, m, c.opts.overloadStatus)
+			if res == submitFull {
+				c.stats.overloadedCalls.Add(1)
+				c.reply(s, m, c.opts.overloadStatus)
+			} else {
+				c.reply(s, m, StatusNotFound) // shutting down
+			}
 		}
 		return // m.fd is closed with the message
 	}
@@ -757,23 +788,4 @@ func (c *Conn) callHandler(h Handler, req *Request) (err error) {
 		}
 	}()
 	return h(c.handlerCtx, req)
-}
-
-// replyAsync sends a status reply without blocking the reader. When too
-// many such replies are already in flight the reply is dropped and the
-// caller runs into its timeout.
-func (c *Conn) replyAsync(s *session, m *message, st Status) {
-	if m.attrs.noReply || m.peer == 0 {
-		return
-	}
-	select {
-	case c.statusSem <- struct{}{}:
-	default:
-		return
-	}
-	req := newIncoming(s, m)
-	go func() {
-		defer func() { <-c.statusSem }()
-		req.sendStatus(st, nil)
-	}()
 }

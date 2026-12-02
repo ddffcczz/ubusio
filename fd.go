@@ -203,14 +203,17 @@ func (x *fdExchange) sendFile() *os.File {
 // data of the final status was lost, a descriptor that did arrive cannot
 // be trusted to be the intended one: it is closed.
 func (x *fdExchange) result(err error) (*os.File, error) {
-	if err != nil || !x.lost {
-		return x.recv, err
+	if err == nil && x.lost {
+		err = ErrFDLost
 	}
-	if x.recv != nil {
-		x.recv.Close()
-		x.recv = nil
+	if err != nil {
+		if x.recv != nil {
+			x.recv.Close()
+			x.recv = nil
+		}
+		return nil, err
 	}
-	return nil, ErrFDLost
+	return x.recv, nil
 }
 
 // check validates the descriptor to send before anything is done.

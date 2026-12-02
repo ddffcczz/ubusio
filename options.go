@@ -48,6 +48,7 @@ type options struct {
 	lazy            bool
 	onReconnect     func(*Conn, error)
 	onDisconnect    func(*Conn, error)
+	hooks           testHooks
 }
 
 func defaultOptions() options {

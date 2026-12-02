@@ -81,6 +81,7 @@ func (c *Conn) NewSubscriber(ctx context.Context, h Handler, opts ...SubscriberO
 		return nil
 	})
 	if err != nil {
+		s.queue.close()
 		return nil, opError("subscriber", "", "", err)
 	}
 	return s, nil
@@ -323,15 +324,19 @@ func (s *Subscriber) Close() error {
 	}
 	c := s.c
 	s.queue.close()
-	err := c.removal(func() { delete(c.reg.subscribers, s) },
-		func(sess *session) error { return c.removeBound(context.Background(), sess, &s.bind) })
+	ctx, cancel := c.withTimeout(context.Background())
+	defer cancel()
+	err := c.removal(ctx, func() { delete(c.reg.subscribers, s) },
+		func(sess *session) error { return c.removeBound(ctx, sess, &s.bind) })
 	return opError("subscriber close", "", "", err)
 }
 
 // unsubscribeRaw ends a subscription on the daemon side; a target that is
 // already gone counts as unsubscribed.
 func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
-	err := s.c.removal(nil, func(sess *session) error { return s.watchMsg(ctx, sess, msgUnsubscribe, target) })
+	ctx, cancel := s.c.withTimeout(ctx)
+	defer cancel()
+	err := s.c.removal(ctx, nil, func(sess *session) error { return s.watchMsg(ctx, sess, msgUnsubscribe, target) })
 	if errors.Is(err, StatusNotFound) {
 		err = nil
 	}
@@ -358,7 +363,11 @@ func (s *Subscriber) prepare() []*subscription {
 	if fn := s.onRemove; fn != nil {
 		for _, target := range ended {
 			target := target
-			s.queue.submit(func() { fn(target, "") }, nil)
+			s.queue.submit(func() {
+				if !s.closed.Load() {
+					fn(target, "")
+				}
+			}, nil)
 		}
 	}
 	return subs
@@ -409,21 +418,33 @@ func (s *Subscriber) deliver(sess *session, m *message) {
 	req := newIncoming(sess, m)
 	data := m.attrs.data
 	if s.closed.Load() {
+		s.c.reply(sess, m, StatusNotFound)
 		return
 	}
 	size := cost(len(data))
 	if !s.c.reserve(size) {
 		s.dropped.Add(1)
 		s.c.stats.droppedNotifications.Add(1)
-		s.c.replyAsync(sess, m, s.c.opts.overloadStatus)
+		s.c.reply(sess, m, s.c.opts.overloadStatus)
 		return
 	}
-	if !s.queue.submit(func() { defer s.c.budget.give(size); s.c.runHandler(s.handler, req, data) },
-		func() { s.c.budget.give(size) }) {
+	run := func() {
+		defer s.c.budget.give(size)
+		if s.closed.Load() {
+			req.refuse(StatusNotFound)
+			return
+		}
+		s.c.runHandler(s.handler, req, data)
+	}
+	if res := s.queue.submit(run, func() { s.c.budget.give(size) }); res != submitted {
 		s.c.budget.give(size)
-		s.dropped.Add(1)
-		s.c.stats.droppedNotifications.Add(1)
-		s.c.replyAsync(sess, m, s.c.opts.overloadStatus)
+		if res == submitFull {
+			s.dropped.Add(1)
+			s.c.stats.droppedNotifications.Add(1)
+			s.c.reply(sess, m, s.c.opts.overloadStatus)
+		} else {
+			s.c.reply(sess, m, StatusNotFound)
+		}
 	}
 }
 
@@ -441,7 +462,11 @@ func (s *Subscriber) targetRemoved(target uint32) {
 	path := sub.path
 	s.mu.Unlock()
 	if fn := s.onRemove; fn != nil {
-		s.queue.submit(func() { fn(target, path) }, nil)
+		s.queue.submit(func() {
+			if !s.closed.Load() {
+				fn(target, path)
+			}
+		}, nil)
 	}
 }
 
@@ -456,7 +481,7 @@ func (s *Subscriber) objectAdded(path string) {
 		return
 	}
 	go func() {
-		ctx, cancel := s.c.withTimeout(s.c.handlerCtx)
+		ctx, cancel := s.c.withTimeout(s.c.reconnectCtx)
 		defer cancel()
 		s.resync(ctx, sub)
 	}()

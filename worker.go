@@ -1,10 +1,6 @@
 package ubusio
 
-import (
-	"context"
-	"sync"
-	"sync/atomic"
-)
+import "sync"
 
 // job is a unit of handler work. drop, if set, is called instead of run
 // when the job is discarded without running (the pool stopped or the
@@ -34,54 +30,80 @@ func (j job) finish() {
 }
 
 // tracker counts outstanding work and lets Shutdown wait for it to reach
-// zero.
+// zero. Closing the gate refuses new handler work: the check and the
+// count happen together, so no work slips in after the close.
 type tracker struct {
-	n       atomic.Int64
-	waiting atomic.Bool
-	mu      sync.Mutex
-	waiters []chan struct{}
+	mu     sync.Mutex
+	n      int
+	closed bool          // gate
+	idle   chan struct{} // closed when n reaches zero
 }
 
-func (t *tracker) add() { t.n.Add(1) }
+// add counts work that is part of what is already running: requests in
+// flight, deferred requests, replies owed.
+func (t *tracker) add() {
+	t.mu.Lock()
+	t.n++
+	t.mu.Unlock()
+}
+
+// tryAdd counts new handler work unless the gate is closed.
+func (t *tracker) tryAdd() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.n++
+	return true
+}
 
 func (t *tracker) done() {
-	if t.n.Add(-1) == 0 && t.waiting.Load() {
+	t.mu.Lock()
+	t.n--
+	if t.n == 0 && t.idle != nil {
+		close(t.idle)
+		t.idle = nil
+	}
+	t.mu.Unlock()
+}
+
+func (t *tracker) closeGate() {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+}
+
+// wait returns true when no work is outstanding, false if stop is closed
+// first.
+func (t *tracker) wait(stop <-chan struct{}) bool {
+	for {
 		t.mu.Lock()
-		for _, w := range t.waiters {
-			close(w)
+		if t.n == 0 {
+			t.mu.Unlock()
+			return true
 		}
-		t.waiters = nil
-		t.waiting.Store(false)
+		if t.idle == nil {
+			t.idle = make(chan struct{})
+		}
+		idle := t.idle
 		t.mu.Unlock()
+		select {
+		case <-idle:
+		case <-stop:
+			return false
+		}
 	}
 }
 
-// wait returns nil when no work is outstanding, ctx.Err() when ctx ends
-// first, and nil when stop is closed.
-func (t *tracker) wait(ctx context.Context, stop <-chan struct{}) error {
-	for {
-		t.mu.Lock()
-		if t.n.Load() == 0 {
-			t.mu.Unlock()
-			return nil
-		}
-		w := make(chan struct{})
-		t.waiters = append(t.waiters, w)
-		t.waiting.Store(true)
-		t.mu.Unlock()
-		// done() may have run between the check and the registration.
-		if t.n.Load() == 0 {
-			return nil
-		}
-		select {
-		case <-w:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-stop:
-			return nil
-		}
-	}
-}
+// submitResult tells why work was not accepted.
+type submitResult uint8
+
+const (
+	submitted     submitResult = iota
+	submitFull                 // no room: overload
+	submitRefused              // shutting down or receiver closed
+)
 
 // workerPool runs handler jobs on a fixed number of goroutines with a
 // bounded queue. Jobs that must keep their relative order (deliveries to
@@ -93,10 +115,12 @@ type workerPool struct {
 	mu      sync.Mutex // guards stopped, queues and sends to jobs
 	stopped bool
 	stopCh  chan struct{}
-	queues  map[*orderedQueue]struct{} // open ordered queues
+	queues  map[*orderedQueue]struct{} // ordered queues with a backlog
 
-	// work counts user handler work: running, queued and deferred.
+	// work counts what Shutdown waits for.
 	work tracker
+	// afterTake is a test hook.
+	afterTake func()
 }
 
 func newWorkerPool(workers, queue int) *workerPool {
@@ -143,21 +167,20 @@ func (p *workerPool) trySubmit(run, drop func()) bool {
 	}
 }
 
-// trySubmitWork is trySubmit for user handler work: the job is counted
-// until it has run or been discarded.
-func (p *workerPool) trySubmitWork(run, drop func()) bool {
+// trySubmitWork is trySubmit for new user handler work: the job is
+// counted until it has run or been discarded.
+func (p *workerPool) trySubmitWork(run, drop func()) submitResult {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped {
-		return false
+	if p.stopped || !p.work.tryAdd() {
+		return submitRefused
 	}
-	p.work.add()
 	select {
 	case p.jobs <- job{run: run, drop: drop, counted: p}:
-		return true
+		return submitted
 	default:
 		p.work.done()
-		return false
+		return submitFull
 	}
 }
 
@@ -182,15 +205,17 @@ func (p *workerPool) stop() {
 		}
 		break
 	}
-	queues := p.queues
-	p.queues = nil
+	queues := make([]*orderedQueue, 0, len(p.queues))
+	for q := range p.queues {
+		queues = append(queues, q)
+	}
 	p.mu.Unlock()
 	for _, j := range queued {
 		j.discard()
 	}
 	// Receivers waiting behind a running job release their backlog now,
 	// not when that job ends.
-	for q := range queues {
+	for _, q := range queues {
 		q.close()
 	}
 }
@@ -209,11 +234,13 @@ func (p *workerPool) wait() { p.wg.Wait() }
 
 // orderedQueue serialises the jobs of one receiver (an event listener or
 // a subscriber) on the shared pool: at most one of its jobs runs at a
-// time, in submission order. Its backlog is bounded by limit.
+// time, in submission order. Its backlog is bounded by limit. The pool
+// knows the queue exactly while it has a backlog, to release it when the
+// pool stops.
 //
-// Closing the queue (the receiver was closed) discards the backlog; a job
-// that was already taken from it may finish, and no other job starts
-// after close returns.
+// Closing the queue (the receiver was closed) discards the backlog. The
+// closed check and the pick of the next job happen together, so no job is
+// taken after close returns.
 type orderedQueue struct {
 	pool  *workerPool
 	limit int
@@ -225,88 +252,118 @@ type orderedQueue struct {
 }
 
 func newOrderedQueue(pool *workerPool, limit int) *orderedQueue {
-	q := &orderedQueue{pool: pool, limit: limit}
-	pool.mu.Lock()
-	if pool.stopped {
-		q.closed = true
-	} else {
-		if pool.queues == nil {
-			pool.queues = make(map[*orderedQueue]struct{})
-		}
-		pool.queues[q] = struct{}{}
-	}
-	pool.mu.Unlock()
-	return q
+	return &orderedQueue{pool: pool, limit: limit}
 }
 
-// submit queues a job. It reports false (and does not call drop) when
-// the receiver's backlog is full, the receiver is closed or the pool
-// cannot take more work.
-func (q *orderedQueue) submit(run, drop func()) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed || len(q.pending) >= q.limit {
+// track records that the queue has a backlog; false if the pool stopped.
+// q.mu held.
+func (q *orderedQueue) track() bool {
+	p := q.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
 		return false
 	}
-	q.pool.work.add()
+	if p.queues == nil {
+		p.queues = make(map[*orderedQueue]struct{})
+	}
+	p.queues[q] = struct{}{}
+	return true
+}
+
+// untrack records that the backlog is empty; q.mu held.
+func (q *orderedQueue) untrack() {
+	q.pool.mu.Lock()
+	delete(q.pool.queues, q)
+	q.pool.mu.Unlock()
+}
+
+// submit queues a job of new handler work. Unless it returns submitted,
+// drop is not called.
+func (q *orderedQueue) submit(run, drop func()) submitResult {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return submitRefused
+	}
+	if len(q.pending) >= q.limit {
+		return submitFull
+	}
+	if !q.pool.work.tryAdd() {
+		return submitRefused
+	}
+	if !q.track() {
+		q.pool.work.done()
+		return submitRefused
+	}
 	q.pending = append(q.pending, job{run: run, drop: drop, counted: q.pool})
 	if q.running {
-		return true
+		return submitted
 	}
 	if !q.pool.trySubmit(q.drain, q.discardAll) {
 		q.pending = q.pending[:len(q.pending)-1]
+		if len(q.pending) == 0 {
+			q.untrack()
+		}
 		q.pool.work.done()
-		return false
+		return submitFull
 	}
 	q.running = true
-	return true
+	return submitted
+}
+
+// takeAllLocked empties the backlog; q.mu held.
+func (q *orderedQueue) takeAllLocked() []job {
+	pending := q.pending
+	q.pending = nil
+	q.untrack()
+	return pending
+}
+
+func discardJobs(jobs []job) {
+	for _, j := range jobs {
+		j.discard()
+	}
 }
 
 // close discards the backlog and refuses further jobs.
 func (q *orderedQueue) close() {
 	q.mu.Lock()
 	q.closed = true
+	pending := q.takeAllLocked()
 	q.mu.Unlock()
-	q.pool.mu.Lock()
-	delete(q.pool.queues, q)
-	q.pool.mu.Unlock()
-	q.discardAll()
+	discardJobs(pending)
 }
 
 // discardAll drops every queued job.
 func (q *orderedQueue) discardAll() {
 	q.mu.Lock()
-	pending := q.pending
-	q.pending = nil
+	pending := q.takeAllLocked()
+	q.running = false
 	q.mu.Unlock()
-	for _, j := range pending {
-		j.discard()
-	}
+	discardJobs(pending)
 }
 
 func (q *orderedQueue) drain() {
 	for {
 		q.mu.Lock()
-		if len(q.pending) == 0 {
+		if q.closed || len(q.pending) == 0 || q.pool.isStopped() {
+			pending := q.takeAllLocked()
 			q.running = false
 			q.mu.Unlock()
-			return
-		}
-		if q.pool.isStopped() {
-			// Discard the backlog of a stopped connection.
-			pending := q.pending
-			q.pending = nil
-			q.running = false
-			q.mu.Unlock()
-			for _, j := range pending {
-				j.discard()
-			}
+			discardJobs(pending)
 			return
 		}
 		j := q.pending[0]
 		q.pending[0] = job{}
 		q.pending = q.pending[1:]
+		if len(q.pending) == 0 {
+			q.untrack()
+		}
 		q.mu.Unlock()
+		if h := q.pool.afterTake; h != nil {
+			h()
+		}
 		j.run()
 		j.finish()
 	}

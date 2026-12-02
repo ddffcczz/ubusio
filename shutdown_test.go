@@ -133,7 +133,7 @@ func TestCloseShutdownConcurrent(t *testing.T) {
 	within(t, 10*time.Second, "concurrent Close/Shutdown", wg.Wait)
 	close(errs)
 	for err := range errs {
-		if err != nil && !errors.Is(err, ErrShutdownInHandler) {
+		if err != nil && !errors.Is(err, ErrShutdownAborted) {
 			t.Fatalf("Shutdown: %v", err)
 		}
 	}
@@ -288,7 +288,7 @@ func TestShutdownRefusesNewInvokes(t *testing.T) {
 	}
 	// The object is still published (nothing was withdrawn yet) but the
 	// connection is draining: a request that is already on its way.
-	server.draining.Store(true)
+	server.worker.work.closeGate()
 	_, err := caller.Call(ctx, "svc", "m", nil)
 	if !errors.Is(err, StatusNotFound) {
 		t.Fatalf("got %v", err)

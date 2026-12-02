@@ -41,6 +41,16 @@ func (c *Conn) Lookup(ctx context.Context, path string) (uint32, error) {
 	if !validName(path) {
 		return 0, opError("lookup", path, "", ErrInvalidName)
 	}
+	done, err := c.admit(ctx)
+	if err != nil {
+		return 0, opError("lookup", path, "", err)
+	}
+	defer done()
+	return c.lookupID(ctx, path)
+}
+
+// lookupID is Lookup for an operation that is already admitted.
+func (c *Conn) lookupID(ctx context.Context, path string) (uint32, error) {
 	objs, err := c.lookup(ctx, nil, path, false)
 	if err != nil {
 		return 0, opError("lookup", path, "", err)
@@ -80,6 +90,11 @@ func (c *Conn) Objects(ctx context.Context, pattern string) ([]ObjectInfo, error
 	if pattern != "" && !validName(pattern) {
 		return nil, opError("lookup", pattern, "", ErrInvalidName)
 	}
+	done, err := c.admit(ctx)
+	if err != nil {
+		return nil, opError("lookup", pattern, "", err)
+	}
+	defer done()
 	objs, err := c.lookup(ctx, nil, pattern, true)
 	if err != nil {
 		if err == StatusNotFound {
