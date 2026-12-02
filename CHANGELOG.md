@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2 (2026-12-02)
+
+No code changes since v0.1.1.
+
+- Added GitHub Actions CI (`scripts/ci.sh`), `SECURITY.md` and README
+  badges (CI, Go Reference, version, licence, Go version).
+- LICENSE names the copyright holder in full.
+- README status wording: "Pre-1.0".
+
 ## v0.1.1 (2026-12-02)
 
 Fixes:
