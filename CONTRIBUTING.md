@@ -53,7 +53,12 @@ make ci           # gofmt check, vet, race tests, cross-build (scripts/ci.sh)
 make compat       # tests against real ubusd/libubus (Linux, see compat/README.md)
 ```
 
-`make ci` must pass before you open a pull request.
+`make ci` must pass before you open a pull request. It also prints the
+statement coverage per package and in total (without `internal/fakeubusd`,
+a test-only stand-in) and fails when it drops below the minimums set in
+`scripts/ci.sh` (84% total, 84% for the root package and `blobmsg`, 92% for
+`internal/blob`). New code should come with tests that keep coverage at
+least where it is; raise the minimums when coverage grows.
 
 ## Tests
 

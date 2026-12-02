@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- CI prints statement coverage per package and in total (without the
+  test-only `internal/fakeubusd`) and fails below minimums set in
+  `scripts/ci.sh`.
+
 - File descriptor passing (SCM_RIGHTS): `Conn.CallFD`/`CallIDFD` send a
   descriptor with a call and return the one attached to the final status;
   `Request.TakeFD` and `Request.SetReplyFD` on the handler side.
