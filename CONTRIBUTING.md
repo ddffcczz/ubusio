@@ -40,7 +40,8 @@ Bug reports, protocol fixes and compatibility findings are welcome.
 | `internal/fakeubusd` | In-process stand-in for `ubusd` used by unit tests |
 | `compat/` | Tests against the real `ubusd`, `ubus` tool and libubus (Linux only, see [compat/README.md](compat/README.md)) |
 | `compat/benchgo`, `compat/benchc.c`, `compat/bench.sh` | Benchmark of ubusio against libubus (`make bench`, see [docs/benchmarks.md](docs/benchmarks.md)) |
-| `scripts/` | `ci.sh`, the local and CI gate |
+| `compat/size/` | Programs measured by `scripts/size.sh` (see [docs/size.md](docs/size.md)) |
+| `scripts/` | `ci.sh`, the local and CI gate; `size.sh` |
 | `SECURITY.md` | How to report security problems |
 | `docs/` | Protocol and compatibility notes |
 
@@ -64,7 +65,7 @@ make bench        # ubusio vs libubus benchmark (Linux, see docs/benchmarks.md)
 
 `make ci` must pass before you open a pull request. It also prints the
 statement coverage per package and in total (without `internal/fakeubusd`,
-a test-only stand-in, and the `compat/benchgo` driver) and fails when it drops below the minimums set in
+a test-only stand-in, and the programs in `compat/`) and fails when it drops below the minimums set in
 `scripts/ci.sh` (84% total, 84% for the root package and `blobmsg`, 92% for
 `internal/blob`). New code should come with tests that keep coverage at
 least where it is; raise the minimums when coverage grows.

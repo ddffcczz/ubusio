@@ -18,7 +18,8 @@ go vet ./...
 # Minimum statement coverage, percent. Set a few points below the measured
 # values (root 86.6, blobmsg 86.2, internal/blob 95.0, total 86.6) so that
 # noise does not fail the build but a real drop does. internal/fakeubusd is
-# a test-only stand-in and compat/benchgo a benchmark driver; both are excluded.
+# a test-only stand-in, compat/ holds benchmark and size programs; both are
+# excluded.
 MIN_TOTAL=${MIN_TOTAL:-84}
 MIN_PKG="ubusio:84 ubusio/blobmsg:84 ubusio/internal/blob:92"
 
@@ -35,10 +36,10 @@ fi
 cat "$workdir/test.log"
 
 echo "== coverage"
-grep 'coverage:' "$workdir/test.log" | grep -v -e fakeubusd -e benchgo || true
-grep -v -e '/internal/fakeubusd/' -e '/compat/benchgo/' "$workdir/cover.out" >"$workdir/cover-nofake.out"
+grep 'coverage:' "$workdir/test.log" | grep -v -e fakeubusd -e /compat/ || true
+grep -v -e '/internal/fakeubusd/' -e '/compat/' "$workdir/cover.out" >"$workdir/cover-nofake.out"
 total=$(go tool cover -func="$workdir/cover-nofake.out" | awk '/^total:/ { sub("%", "", $3); print $3 }')
-echo "total (without internal/fakeubusd and compat/benchgo): $total% (minimum $MIN_TOTAL%)"
+echo "total (without internal/fakeubusd and compat/): $total% (minimum $MIN_TOTAL%)"
 fail=0
 if ! awk -v t="$total" -v m="$MIN_TOTAL" 'BEGIN { exit !(t + 0 >= m + 0) }'; then
 	echo "coverage below minimum: total $total% < $MIN_TOTAL%" >&2
