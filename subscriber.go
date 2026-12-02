@@ -109,7 +109,8 @@ func (s *Subscriber) withdraw() {
 func (s *Subscriber) ID() uint32 { return s.bind.ID() }
 
 // Dropped returns the number of notifications dropped because the
-// handler could not keep up.
+// handler could not keep up, or because their session ended before they
+// were handled (those expecting no reply).
 func (s *Subscriber) Dropped() uint64 { return s.dropped.Load() }
 
 // Subscribe subscribes to the object at path, which must exist. ctx
@@ -452,14 +453,23 @@ func (s *Subscriber) deliver(sess *session, m *message) {
 		s.c.runHandler(s.handler, req, data, func() bool {
 			// Not on a closed subscriber, and not for a session that has
 			// ended since the notification arrived.
-			if s.closed.Load() || req.sess.isDead() {
+			if req.sess.isDead() {
+				s.sessionGone(req)
+				return false
+			}
+			if s.closed.Load() {
 				req.refuse(StatusNotFound)
 				return false
 			}
 			return true
 		})
 	}
-	if res := s.queue.submit(run, func() { s.c.budget.give(size) }); res != submitted {
+	if res := s.queue.submitFrom(sess, run, func() {
+		s.c.budget.give(size)
+		if req.sess.isDead() {
+			s.sessionGone(req)
+		}
+	}); res != submitted {
 		s.c.budget.give(size)
 		if res == submitFull {
 			s.dropped.Add(1)
@@ -469,6 +479,20 @@ func (s *Subscriber) deliver(sess *session, m *message) {
 			s.c.reply(sess, m, StatusNotFound)
 		}
 	}
+}
+
+// sessionGone accounts for a notification that is not handled because its
+// session ended.
+func (s *Subscriber) sessionGone(req *Request) {
+	if s.c.closedCtx.Err() != nil || s.closed.Load() {
+		return
+	}
+	if req.NoReply {
+		s.dropped.Add(1)
+		s.c.stats.droppedNotifications.Add(1)
+		return
+	}
+	req.refuse(StatusNotFound) // counted as a dropped reply
 }
 
 // targetRemoved handles ubusd's notice that a target went away (reader

@@ -215,7 +215,8 @@ func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...
 			m.closed.Store(true)
 			m.queue.close()
 		},
-		undo: func(ctx context.Context, _ *session) { m.removeLocked(ctx) },
+		undo:    func(ctx context.Context, _ *session) { m.removeLocked(ctx) },
+		quiesce: func(ctx context.Context, _ *session) { m.removeLocked(ctx) },
 	})
 	if err != nil {
 		m.queue.close()

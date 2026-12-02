@@ -22,11 +22,7 @@ func withHooks(h testHooks) Option { return func(o *options) { o.hooks = h } }
 // quick is the upper bound for things that must not wait for anything.
 const quick = 3 * time.Second
 
-func draining(c *Conn) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.life == lifeDraining
-}
+func draining(c *Conn) bool { return c.draining() }
 
 func await(t testing.TB, ch <-chan struct{}, what string) {
 	t.Helper()

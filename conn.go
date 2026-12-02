@@ -142,7 +142,8 @@ type Stats struct {
 	// queue was full.
 	DroppedEvents uint64
 	// DroppedNotifications counts notifications not delivered because a
-	// subscriber's queue was full.
+	// subscriber's queue was full, or, for those that expect no reply,
+	// because their session ended before they were handled.
 	DroppedNotifications uint64
 	// DroppedMonitorMessages counts monitor messages not delivered
 	// because the monitor's queue was full.
@@ -333,6 +334,9 @@ type exchange struct {
 	// onReader, if set, sees every matching reply on the reader
 	// goroutine before it is queued. It must not block.
 	onReader func(*session, *message)
+	// orphan, if set, sees on the reader goroutine the replies that
+	// arrive after the request was given up. It must not block.
+	orphan func(*session, *message)
 	// handle processes replies in the caller's goroutine until it
 	// reports completion. A nil handle means no reply is expected.
 	handle func(*session, *message) (bool, error)
@@ -380,6 +384,7 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 		if req, err = s.newRequest(x.match, x.onReader); err != nil {
 			return err
 		}
+		req.orphan = x.orphan
 		defer func() { s.removeRequest(req, clean) }()
 		req.wantFD.Store(x.wantFD)
 		seq = req.seq
@@ -455,8 +460,10 @@ type session struct {
 	// final status, with the time they may be reused: a late reply must
 	// not reach a new request.
 	stale map[uint16]time.Time
-	dead  bool
-	err   error
+	// orphans are the handlers for late replies of such requests.
+	orphans map[uint16]orphan
+	dead    bool
+	err     error
 
 	readerDone chan struct{}
 	deadCh     chan struct{} // closed when the session is closed
@@ -475,6 +482,7 @@ func newSession(c *Conn, nc *net.UnixConn) *session {
 		wlock:      make(chan struct{}, 1),
 		reqs:       make(map[uint16]*request),
 		stale:      make(map[uint16]time.Time),
+		orphans:    make(map[uint16]orphan),
 		readerDone: make(chan struct{}),
 		deadCh:     make(chan struct{}),
 		out:        outbox{wake: make(chan struct{}, 1)},
@@ -574,6 +582,7 @@ func (s *session) busy(seq uint16) bool {
 			return true
 		}
 		delete(s.stale, seq)
+		delete(s.orphans, seq)
 	}
 	return false
 }
@@ -585,9 +594,32 @@ func (s *session) removeRequest(r *request, clean bool) {
 		delete(s.reqs, r.seq)
 		if !clean {
 			s.stale[r.seq] = time.Now().Add(staleSeqTTL)
+			if r.orphan != nil {
+				s.orphans[r.seq] = orphan{match: r.match, reply: r.orphan}
+			}
 		}
 	}
 	s.mu.Unlock()
+}
+
+// orphan handles the late replies to a request that was given up.
+type orphan struct {
+	match peerMatch
+	reply func(*session, *message)
+}
+
+// late passes a reply nobody waits for to its orphan handler, if any.
+func (s *session) late(m *message) {
+	s.mu.Lock()
+	o, ok := s.orphans[m.seq]
+	ok = ok && o.match(m.peer)
+	if ok && m.typ == msgStatus {
+		delete(s.orphans, m.seq)
+	}
+	s.mu.Unlock()
+	if ok {
+		o.reply(s, m)
+	}
 }
 
 // staleSeqTTL is how long the sequence number of an abandoned request is
@@ -664,6 +696,9 @@ func (s *session) readLoop() {
 		h, body, fd, fdLost, err := readFrameConn(s.nc, hb[:], oob, s.c.opts.maxMessageSize, &s.bigMonitor)
 		if err != nil {
 			s.close(ErrConnectionLost)
+			// Nothing more is queued for this session: release what
+			// waits for a worker, before a successor exists.
+			s.c.worker.prune(s)
 			s.c.lost(s, err)
 			return
 		}
@@ -705,6 +740,9 @@ func (s *session) deliver(m *message, perr error) {
 	s.mu.Lock()
 	r := s.reqs[m.seq]
 	s.mu.Unlock()
+	if r == nil && perr == nil {
+		s.late(m)
+	}
 	if r == nil || !r.match(m.peer) {
 		s.c.dropFD(m)
 		return
@@ -732,6 +770,7 @@ type request struct {
 	seq      uint16
 	match    peerMatch
 	onReader func(*session, *message)
+	orphan   func(*session, *message)
 	signal   chan struct{}
 
 	mu    sync.Mutex

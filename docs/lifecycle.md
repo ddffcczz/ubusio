@@ -78,7 +78,11 @@ the caller's context bounds only how long the caller waits.
 - A creation (`AddObject`, `Listen`, `NewSubscriber`, `Monitor`) whose
   caller gave up is undone when ubusd answers. Until then the path or the
   monitor slot may still be taken: a new `AddObject` of the same path can
-  fail briefly, a new `Monitor` waits.
+  fail briefly, a new `Monitor` waits. This also holds for an answer that
+  arrives after the request timeout. Until the change ends, at the latest
+  a request timeout after the caller gave up, `Shutdown` waits for it.
+- A creation in flight when `Shutdown` starts completes; its listener or
+  monitor is then removed at ubusd like the others.
 - A removal whose caller gave up goes on; a further `Close` or `Remove`
   waits for it and returns its result. A failed removal is tried again by
   the next one. Losing the connection removes the registration too.
@@ -98,8 +102,10 @@ registration leaves `RestoreStatus`.
 ## Work of a lost session
 
 Method calls and notifications that were queued but not started when their
-session ended are discarded (with their budget and descriptors) and never
-run on a reconnected link: nobody could receive their reply. Handlers
+session ended are discarded at once (with their queue slots, budget and
+descriptors) and never run on a reconnected link: nobody could receive
+their reply. Lost replies count in `Stats.DroppedReplies`, notifications
+that expect none in `Stats.DroppedNotifications`. Handlers
 already running go on; their replies fail. Events and monitor reports
 already received are still delivered.
 

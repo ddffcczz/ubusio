@@ -13,6 +13,8 @@ type job struct {
 	// handler work, which Conn.Shutdown waits for); nil for the pool's
 	// own bookkeeping jobs.
 	counted *workerPool
+	// from is set for work that must not start once its session ended.
+	from *session
 }
 
 func (j job) discard() {
@@ -176,18 +178,50 @@ func (p *workerPool) trySubmit(run, drop func()) bool {
 
 // trySubmitWork is trySubmit for new user handler work: the job is
 // counted until it has run or been discarded.
-func (p *workerPool) trySubmitWork(run, drop func()) submitResult {
+func (p *workerPool) trySubmitWork(from *session, run, drop func()) submitResult {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped || !p.work.tryAdd() {
 		return submitRefused
 	}
 	select {
-	case p.jobs <- job{run: run, drop: drop, counted: p}:
+	case p.jobs <- job{run: run, drop: drop, counted: p, from: from}:
 		return submitted
 	default:
 		p.work.done()
 		return submitFull
+	}
+}
+
+// prune discards the queued work of the ended session s, so that it does
+// not hold queue slots, budget or descriptors until a worker is free. The
+// order of the other jobs in the shared queue may change.
+func (p *workerPool) prune(s *session) {
+	p.mu.Lock()
+	var keep, dead []job
+	for n := len(p.jobs); n > 0; n-- {
+		select {
+		case j := <-p.jobs:
+			if j.from == s {
+				dead = append(dead, j)
+			} else {
+				keep = append(keep, j)
+			}
+		default:
+		}
+	}
+	for _, j := range keep {
+		// There is room: only holders of p.mu send.
+		p.jobs <- j
+	}
+	queues := make([]*orderedQueue, 0, len(p.queues))
+	for q := range p.queues {
+		queues = append(queues, q)
+	}
+	p.mu.Unlock()
+	discardJobs(dead)
+	for _, q := range queues {
+		q.prune(s)
 	}
 }
 
@@ -288,6 +322,12 @@ func (q *orderedQueue) untrack() {
 // submit queues a job of new handler work. Unless it returns submitted,
 // drop is not called.
 func (q *orderedQueue) submit(run, drop func()) submitResult {
+	return q.submitFrom(nil, run, drop)
+}
+
+// submitFrom is submit for work that is discarded if session from ends
+// before it starts.
+func (q *orderedQueue) submitFrom(from *session, run, drop func()) submitResult {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -303,7 +343,7 @@ func (q *orderedQueue) submit(run, drop func()) submitResult {
 		q.pool.work.done()
 		return submitRefused
 	}
-	q.pending = append(q.pending, job{run: run, drop: drop, counted: q.pool})
+	q.pending = append(q.pending, job{run: run, drop: drop, counted: q.pool, from: from})
 	if q.running {
 		return submitted
 	}
@@ -331,6 +371,25 @@ func discardJobs(jobs []job) {
 	for _, j := range jobs {
 		j.discard()
 	}
+}
+
+// prune discards the backlog that came from the ended session s.
+func (q *orderedQueue) prune(s *session) {
+	q.mu.Lock()
+	var keep, dead []job
+	for _, j := range q.pending {
+		if j.from == s {
+			dead = append(dead, j)
+		} else {
+			keep = append(keep, j)
+		}
+	}
+	q.pending = keep
+	if len(keep) == 0 && len(dead) > 0 {
+		q.untrack()
+	}
+	q.mu.Unlock()
+	discardJobs(dead)
 }
 
 // close discards the backlog and refuses further jobs.

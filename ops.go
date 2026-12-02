@@ -39,16 +39,20 @@ func (c *Conn) spawn(fn func()) bool {
 	return true
 }
 
-// opContext bounds a registration change started for a caller with
-// context ctx: it ends with the connection, after the request timeout or
-// at the caller's deadline if that is later. Cancelling ctx does not end
-// it.
+// opContext is the context of a registration change started for a caller
+// with context ctx. It ends with the connection; cancelling ctx does not
+// end it. If ctx has a deadline, the change is bounded by it or by the
+// request timeout, whichever is later; otherwise each request of the
+// change gets the request timeout as usual.
 func (c *Conn) opContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	deadline := time.Now().Add(c.attemptTimeout())
-	if d, ok := ctx.Deadline(); ok && d.After(deadline) {
-		deadline = d
+	d, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(c.closedCtx)
 	}
-	return context.WithDeadline(c.closedCtx, deadline)
+	if least := time.Now().Add(c.opts.requestTimeout); least.After(d) {
+		d = least
+	}
+	return context.WithDeadline(c.closedCtx, d)
 }
 
 // cleanupContext bounds the removal of leftovers of a registration that
@@ -74,6 +78,10 @@ type creation struct {
 	abandon func()
 	// undo removes what run created for a caller that gave up; op held.
 	undo func(ctx context.Context, s *session)
+	// quiesce, if set, stops ubusd from routing to a registration that was
+	// completed after Shutdown started, as unregisterAll does for the
+	// others; op held.
+	quiesce func(ctx context.Context, s *session)
 }
 
 // create makes a new registration on the current session. ctx bounds the
@@ -122,13 +130,25 @@ func (c *Conn) create(ctx context.Context, cr creation) error {
 		}
 		defer cr.op.Unlock()
 		err := cr.run(opctx, s)
+		undo := func() {
+			uctx, ucancel := c.opContext(context.Background())
+			defer ucancel()
+			cr.undo(uctx, s)
+		}
+		if err != nil {
+			err = c.closedOr(err)
+		} else if cr.quiesce != nil && c.draining() {
+			// The registration was in flight when Shutdown started: it
+			// completes, but Shutdown may have missed it.
+			qctx, qcancel := c.opContext(context.Background())
+			cr.quiesce(qctx, s)
+			qcancel()
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		finished, result = true, err
 		if abandoned && err == nil {
-			uctx, ucancel := context.WithTimeout(c.closedCtx, c.attemptTimeout())
-			defer ucancel()
-			cr.undo(uctx, s)
+			undo()
 		}
 	})
 	if !started {
@@ -150,12 +170,18 @@ func (c *Conn) create(ctx context.Context, cr creation) error {
 	abandoned = true
 	cr.abandon()
 	mu.Unlock()
+	if t := c.opts.requestTimeout; t > 0 {
+		// Nobody waits any more: do not go on for as long as the
+		// caller's deadline would have allowed.
+		time.AfterFunc(t, cancel)
+	}
 	return ctx.Err()
 }
 
-// closedOr returns ErrClosed if the connection is closed, else err.
+// closedOr returns ErrClosed if the connection is closed, else err: a
+// change cut short by Close fails like any pending request.
 func (c *Conn) closedOr(err error) error {
-	if c.isClosed() {
+	if c.closedCtx.Err() != nil {
 		return ErrClosed
 	}
 	return err
@@ -201,7 +227,7 @@ func (c *Conn) remove(ctx context.Context, r *remover, op ctxMutex, fn func(ctx 
 				err = fn(opctx)
 				op.Unlock()
 			}
-			if c.isClosed() || errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) {
+			if c.closedCtx.Err() != nil || errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) {
 				err = nil
 			}
 			next.err = err

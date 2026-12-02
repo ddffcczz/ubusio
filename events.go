@@ -80,6 +80,7 @@ func (c *Conn) startListener(ctx context.Context, l *Listener) error {
 			l.withdraw()
 			c.removeAnywhere(ctx, &l.bind)
 		},
+		quiesce: func(ctx context.Context, s *session) { c.removeBound(ctx, s, &l.bind) },
 	})
 	return opError("listen", strings.Join(l.patterns, ","), "", err)
 }

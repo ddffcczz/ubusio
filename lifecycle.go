@@ -101,6 +101,12 @@ func (c *Conn) stateError() error {
 	return nil
 }
 
+func (c *Conn) draining() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.life == lifeDraining
+}
+
 // registrable reports whether new registrations are accepted.
 func (c *Conn) registrable() error {
 	c.mu.Lock()

@@ -5,6 +5,7 @@ package ubusio
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -459,8 +460,19 @@ func TestDeadSessionWorkNotRun(t *testing.T) {
 	old := c.sessionNow()
 	srv.DropClients()
 	waitFor(t, func() bool { return old != c.sessionNow() && c.ID() != 0 })
+	// Released at once, while the worker is still busy: only the running
+	// call holds budget and nothing waits in the queue.
+	waitFor(t, func() bool {
+		obj.pmu.Lock()
+		defer obj.pmu.Unlock()
+		// The one job left drains the subscriber's emptied queue.
+		return len(obj.pending) == 0 && len(c.worker.jobs) == 1 && c.Stats().BufferedBytes < 2*msgOverhead+64
+	})
 	close(unblock)
 	waitFor(t, func() bool { return c.worker.work.idle() && c.Stats().BufferedBytes == 0 })
+	if d := c.Stats(); d.DroppedNotifications != 1 || d.DroppedReplies != 3 { // 2 discarded, 1 of the running call
+		t.Fatalf("lost work not counted: %+v", d)
+	}
 	if runs.Load() != 1 || notes.Load() != 0 {
 		t.Fatalf("started on a dead session: %d calls, %d notifications", runs.Load()-1, notes.Load())
 	}
@@ -489,6 +501,10 @@ func TestHandlerContextExpires(t *testing.T) {
 	res := make(chan error, 1)
 	go func() { _, err := caller.Call(ctx, "svc", "later", nil); res <- err }()
 	r, open := <-deferred, <-dctx
+	_, held, release := heldObject(t, c, "held")
+	heldRes := make(chan error, 1)
+	go func() { _, err := caller.Call(ctx, "held", "m", nil); heldRes <- err }()
+	await(t, held, "handler")
 	sres := shutdownAsync(c, ctx)
 	waitFor(t, func() bool { return draining(c) })
 	if _, err := c.Lookup(stale, "svc"); !errors.Is(err, ErrShuttingDown) {
@@ -503,7 +519,11 @@ func TestHandlerContextExpires(t *testing.T) {
 	staleRes := shutdownAsync(c, stale)
 	pending(t, staleRes, "Shutdown with an old handler context")
 	r.Complete(nil)
-	for _, ch := range []chan error{sres, staleRes, res} {
+	if _, err := c.Lookup(open, "svc"); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("call for a completed deferred request: %v", err)
+	}
+	release()
+	for _, ch := range []chan error{sres, staleRes, res, heldRes} {
 		if err := recvErr(t, ch, "result"); err != nil {
 			t.Fatal(err)
 		}
@@ -706,5 +726,187 @@ func TestNoStartAfterWithdrawal(t *testing.T) {
 	o.removed.Store(true)
 	if o.start(q) {
 		t.Fatal("started")
+	}
+}
+
+// Close fails registrations in flight like any pending request.
+func TestCloseFailsRegistrationInFlight(t *testing.T) {
+	for name, register := range map[string]func(context.Context, *Conn) error{
+		"object":   func(ctx context.Context, c *Conn) error { _, err := c.AddObject(ctx, "svc", nil); return err },
+		"listener": func(ctx context.Context, c *Conn) error { _, err := c.Listen(ctx, func(Event) {}, "x"); return err },
+		"subscriber": func(ctx context.Context, c *Conn) error {
+			_, err := c.NewSubscriber(ctx, func(context.Context, *Request) error { return nil })
+			return err
+		},
+		"monitor": func(ctx context.Context, c *Conn) error { _, err := c.Monitor(ctx, func(MonitorEvent) {}); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := startServer(t)
+			c := dialT(t, srv)
+			stall(t, srv, c)
+			res := make(chan error, 1)
+			go func() { res <- register(context.Background(), c) }()
+			pending(t, res, "registration")
+			c.Close()
+			if err := recvErr(t, res, "registration"); !errors.Is(err, ErrClosed) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// The request timeout bounds each request of a registration, not their
+// sum, and disabling it disables it.
+func TestRegistrationTimeoutPerRequest(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv, WithRequestTimeout(400*time.Millisecond))
+	res := make(chan error, 1)
+	seen, release := srv.Hold("register")
+	go func() { _, err := c.Listen(context.Background(), func(Event) {}, "a", "b", "c", "d"); res <- err }()
+	for i := 0; i < 4; i++ {
+		await(t, seen, "register")
+		time.Sleep(150 * time.Millisecond)
+		old := release
+		if i < 3 {
+			seen, release = srv.Hold("register")
+		}
+		old()
+	}
+	if err := recvErr(t, res, "Listen"); err != nil {
+		t.Fatal(err)
+	}
+	unbounded := dialT(t, srv, WithRequestTimeout(0))
+	octx, cancel := unbounded.opContext(context.Background())
+	defer cancel()
+	if d, ok := octx.Deadline(); ok {
+		t.Fatalf("deadline %v", d)
+	}
+}
+
+// An object whose reply arrives after the request timeout does not stay
+// published.
+func TestLateAddObjectReply(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
+	resume := stall(t, srv, c)
+	if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	resume()
+	waitFor(t, func() bool {
+		_, err := c.AddObject(ctxT(t), "svc", nil)
+		return err == nil
+	})
+}
+
+// A listener whose registration times out half way leaves nothing behind,
+// whether the request timeout or the caller's deadline ran out.
+func TestListenTimeoutCleansUp(t *testing.T) {
+	for name, ctx := range map[string]func() context.Context{
+		"request timeout": context.Background,
+		"caller deadline": func() context.Context { return shortCtx(t, 300*time.Millisecond) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := startServer(t)
+			c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
+			_, release := srv.Hold("register")
+			defer release()
+			if _, err := c.Listen(ctx(), func(Event) {}, "a"); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return srv.PatternCount() == 0 })
+		})
+	}
+}
+
+// A monitor or listener in flight when Shutdown starts completes and is
+// then removed at ubusd while the drain goes on.
+func TestRegistrationInFlightIsQuiesced(t *testing.T) {
+	for _, method := range []string{"add", "register"} {
+		t.Run(method, func(t *testing.T) {
+			srv := startServer(t)
+			ctx := ctxT(t)
+			c := dialT(t, srv)
+			caller := dialT(t, srv)
+			_, held, release := heldObject(t, c, "svc")
+			go caller.Call(ctx, "svc", "m", nil)
+			await(t, held, "handler")
+			seen, answer := srv.Hold(method)
+			defer answer()
+			res := make(chan error, 1)
+			go func() {
+				var err error
+				if method == "add" {
+					_, err = c.Monitor(ctx, func(MonitorEvent) {})
+				} else {
+					_, err = c.Listen(ctx, func(Event) {}, "x")
+				}
+				res <- err
+			}()
+			await(t, seen, "registration")
+			sres := shutdownAsync(c, ctx)
+			waitFor(t, func() bool { return draining(c) })
+			time.Sleep(100 * time.Millisecond) // unregisterAll has run
+			answer()
+			if err := recvErr(t, res, "registration"); err != nil {
+				t.Fatal(err)
+			}
+			if srv.MonitorCount() != 0 || srv.PatternCount() != 0 {
+				t.Fatalf("still registered: monitors %d, patterns %d", srv.MonitorCount(), srv.PatternCount())
+			}
+			release()
+			if err := recvErr(t, sres, "Shutdown"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A removal that failed is tried again by the next Close.
+func TestFailedRemovalRetried(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
+	count := func(suffix, prefix string) (n int) {
+		for _, op := range srv.OpsLog() {
+			if strings.HasPrefix(op, prefix) && strings.HasSuffix(op, suffix) {
+				n++
+			}
+		}
+		return n
+	}
+	m, err := c.Monitor(ctx, func(MonitorEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, release := srv.Hold("remove")
+	if err := m.Close(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond) // the removal itself has failed
+	release()
+	if err := m.Close(); err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if n := count(" remove", ""); n != 2 {
+		t.Fatalf("%d monitor removals", n)
+	}
+	o, err := c.AddObject(ctx, "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removals := fmt.Sprintf("%d ", msgRemoveObject)
+	before := count("", removals)
+	resume := stall(t, srv, c)
+	if err := o.Close(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	resume()
+	if err := o.Close(); err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if n := count("", removals) - before; n != 2 {
+		t.Fatalf("%d object removals", n)
 	}
 }
