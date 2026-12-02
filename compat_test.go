@@ -48,10 +48,11 @@ type bench struct {
 
 func newBench(t *testing.T, acl string) *bench {
 	t.Helper()
-	for _, v := range []string{"UBUSIO_UBUSD", "UBUSIO_UBUS", "UBUSIO_PEER"} {
-		if os.Getenv(v) == "" {
-			t.Skipf("%s not set (run compat/run.sh)", v)
-		}
+	if os.Getenv("UBUSIO_SOCKET") == "" && os.Getenv("UBUSIO_UBUSD") == "" {
+		t.Skip("neither UBUSIO_UBUSD nor UBUSIO_SOCKET set (see compat/README.md)")
+	}
+	if os.Getenv("UBUSIO_UBUS") == "" {
+		t.Skip("UBUSIO_UBUS not set (see compat/README.md)")
 	}
 	dir, err := os.MkdirTemp("", "ubusio-compat")
 	if err != nil {
@@ -67,9 +68,25 @@ func newBench(t *testing.T, acl string) *bench {
 		}
 	}
 	t.Cleanup(b.stop)
-	b.startUbusd()
+	if sock := os.Getenv("UBUSIO_SOCKET"); sock != "" {
+		// An already running private ubusd (never the system one).
+		if acl != "" {
+			t.Skip("needs a private ubusd started by the test (UBUSIO_UBUSD)")
+		}
+		b.sock = sock
+	} else {
+		b.startUbusd()
+	}
 	b.startPeer()
 	return b
+}
+
+// needPeer skips tests that need the libubus peer when none is given.
+func (b *bench) needPeer() {
+	b.t.Helper()
+	if os.Getenv("UBUSIO_PEER") == "" {
+		b.t.Skip("SKIP: needs the libubus peer (UBUSIO_PEER, built from compat/peer.c)")
+	}
 }
 
 func (b *bench) startUbusd() {
@@ -99,6 +116,9 @@ func (b *bench) startUbusd() {
 
 func (b *bench) startPeer() {
 	b.t.Helper()
+	if os.Getenv("UBUSIO_PEER") == "" {
+		return
+	}
 	b.peer = exec.Command(os.Getenv("UBUSIO_PEER"), b.sock)
 	out, err := b.peer.StdoutPipe()
 	if err != nil {
@@ -117,6 +137,9 @@ func (b *bench) startPeer() {
 // killUbusd kills ubusd with SIGKILL (and the peer, which does not
 // reconnect by itself).
 func (b *bench) killUbusd() {
+	if b.ubusd == nil {
+		b.t.Skip("needs a private ubusd started by the test (UBUSIO_UBUSD)")
+	}
 	b.ubusd.Process.Signal(syscall.SIGKILL)
 	b.ubusd.Wait()
 	if b.peer != nil {
@@ -175,6 +198,7 @@ func eventually(t *testing.T, cond func() bool) {
 
 func TestCompatCallC(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial()
 	cx := ctx(t)
 
@@ -229,6 +253,7 @@ func TestCompatCallC(t *testing.T) {
 
 func TestCompatLargeMessages(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial()
 	cx := ctx(t)
 
@@ -306,6 +331,7 @@ func TestCompatOversizeDropsClient(t *testing.T) {
 
 func TestCompatObjectsAndCLI(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial()
 	cx := ctx(t)
 	_, err := c.AddObject(cx, "compat.go", []ubusio.Method{{
@@ -372,6 +398,7 @@ func TestCompatObjectsAndCLI(t *testing.T) {
 
 func TestCompatEvents(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial()
 	cx := ctx(t)
 
@@ -434,6 +461,7 @@ func TestCompatEvents(t *testing.T) {
 
 func TestCompatSubscriptions(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial()
 	cx := ctx(t)
 
@@ -507,6 +535,7 @@ func TestCompatSubscriptions(t *testing.T) {
 
 func TestCompatReconnect(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	var reconnects atomic.Int32
 	c := b.dial(ubusio.WithReconnect(ubusio.ExponentialBackoff(20*time.Millisecond, 200*time.Millisecond)),
 		ubusio.OnReconnect(func(*ubusio.Conn, error) { reconnects.Add(1) }))
@@ -565,6 +594,7 @@ func TestCompatReconnect(t *testing.T) {
 // connection: excess events are dropped locally, not by ubusd.
 func TestCompatEventFlood(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	rx := b.dial(ubusio.WithHandlerWorkers(1, 8))
 	tx := b.dial()
 	cx := ctx(t)
@@ -613,6 +643,7 @@ func TestCompatACL(t *testing.T) {
 	uid, _ := strconv.Atoi(u.Uid)
 	gid, _ := strconv.Atoi(u.Gid)
 	b := newBench(t, fmt.Sprintf(aclTemplate, name))
+	b.needPeer()
 
 	cmd := exec.Command(os.Args[0], "-test.run", "^TestCompatACL$", "-test.v")
 	cmd.Env = append(os.Environ(), "UBUSIO_ACL_CHILD=1", "UBUSIO_ACL_SOCK="+b.sock)
@@ -668,6 +699,7 @@ func aclChild(t *testing.T) {
 // NOT_FOUND from a stale id).
 func TestCompatReconnectDuringNotify(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial(ubusio.WithReconnect(ubusio.ExponentialBackoff(20*time.Millisecond, 200*time.Millisecond)))
 	cx := ctx(t)
 	obj, err := c.AddObject(cx, "compat.go.notify", nil)
@@ -796,6 +828,7 @@ func TestCompatCloseWithFullQueues(t *testing.T) {
 // TestCompatCancelDuringStream cancels while the C peer streams replies.
 func TestCompatCancelDuringStream(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial()
 	cctx, cancel := context.WithCancel(ctx(t))
 	n := 0
@@ -821,6 +854,7 @@ func TestCompatCancelDuringStream(t *testing.T) {
 // stalled consumer.
 func TestCompatMemoryBudget(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial(ubusio.WithMemoryBudget(1)) // raised to one max message
 	cx := ctx(t)
 	n := 0
@@ -887,8 +921,15 @@ func TestCompatMonitor(t *testing.T) {
 	if ev.Err != nil || ev.ObjectID != 1 {
 		t.Fatalf("event %+v", ev)
 	}
-	// A call to the C peer: invoke forwarded to the peer, data reply.
-	if _, err := c.Call(cx, "compat.c", "echo", map[string]any{"s": "mon"}); err != nil {
+	// A call to an object of another connection: invoke forwarded, data
+	// reply.
+	owner := b.dial()
+	if _, err := owner.AddObject(cx, "compat.mon.obj", []ubusio.Method{{Name: "echo", Handler: func(_ context.Context, r *ubusio.Request) error {
+		return r.Reply(r.Args)
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Call(cx, "compat.mon.obj", "echo", map[string]any{"s": "mon"}); err != nil {
 		t.Fatal(err)
 	}
 	wait(func(ev ubusio.MonitorEvent) bool {
@@ -921,6 +962,7 @@ func TestCompatMonitor(t *testing.T) {
 // (ubus_request_get_caller_fd / ubus_request_set_fd).
 func TestCompatFD(t *testing.T) {
 	b := newBench(t, "")
+	b.needPeer()
 	c := b.dial()
 	cx := ctx(t)
 

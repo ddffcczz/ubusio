@@ -65,3 +65,31 @@ commits; nothing from them is vendored into this repository.
 `compat/bench.sh` (`make bench`) runs the same workload with ubusio
 (`compat/benchgo`) and libubus (`compat/benchc.c`) against each ubusd and
 prints a markdown report; see [docs/benchmarks.md](../docs/benchmarks.md).
+
+## On a target, without Docker
+
+`compat/bundle.sh OUTDIR` cross compiles the compatibility and unit test
+binaries (`ARCHS="arm64 arm/7 mips mipsle"`) and, given a cross toolchain
+with libubus (`PEER_ARCH`, `TOOLCHAIN`, `SYSROOT`), the libubus peer.
+Copy one architecture directory to the target and run, as root:
+
+```sh
+./run-on-target.sh                  # uses /sbin/ubusd and /bin/ubus
+UNIT=1 ./run-on-target.sh           # also the unit tests
+```
+
+Every test starts its own `ubusd -s <tmp>/ubus.sock`; the system bus is
+not used. With `SOCKET=<path>` an already running private ubusd is used
+instead (tests that restart the daemon or need ACL files are skipped).
+
+| Needs | Tests |
+|---|---|
+| ubusd and the `ubus` CLI only | `TestCompatShutdownGraceful`, `TestCompatShutdownTimeout`, `TestCompatCloseAndRestart`, `TestCompatFDGo`, `TestCompatMonitor`, `TestCompatOversizeDropsClient`, `TestCompatPartialRestore`, `TestCompatCloseWithFullQueues` |
+| also the libubus peer | `TestCompatCallC`, `TestCompatLargeMessages`, `TestCompatObjectsAndCLI`, `TestCompatEvents`, `TestCompatSubscriptions`, `TestCompatReconnect`, `TestCompatEventFlood`, `TestCompatACL`, `TestCompatReconnectDuringNotify`, `TestCompatCancelDuringStream`, `TestCompatMemoryBudget`, `TestCompatFD` |
+| root | `TestCompatMonitor`, `TestCompatACL` (also `ACL_USER`); ubusd creates its default socket directory and refuses unprivileged publishing without ACL files |
+
+Without a peer the tests of the second row report SKIP. The peer needs
+`libubus` and `libubox` headers and libraries of the target's release.
+`compat/run.sh` (Docker or a Linux build host) additionally builds ubusd
+and libubus of OpenWrt 21.02 and 25.12 from source and runs the whole
+suite, peer included, on the host and under qemu-user.
