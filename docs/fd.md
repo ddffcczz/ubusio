@@ -61,8 +61,8 @@ its final status; data replies cannot carry one.
   and never use it as the directory of an `*at` call.
 - If the kernel truncates or the library cannot parse the ancillary data
   of a message, a descriptor may have been lost: `Stats.FDsLost` counts
-  such messages and `CallFD` returns the reply with `ErrFDLost` when it was
-  the final status. Kernels differ here (Linux flags `MSG_CTRUNC`; the
+  such messages and `CallFD` returns the reply with `ErrFDLost` and no file
+  (a descriptor that did arrive is closed) when it was the final status. Kernels differ here (Linux flags `MSG_CTRUNC`; the
   receive buffer takes 32 descriptors, more are truncated).
 - The receive path reads the message header with `recvmsg` (needed to see
   the ancillary data); bodies are read as before. Cost: about 10% more

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 
 	"github.com/ddffcczz/ubusio/internal/blob"
 )
@@ -168,12 +169,15 @@ func readFrame(r io.Reader, hdrBuf []byte, maxSize int) (header, []byte, error) 
 	if _, err := io.ReadFull(r, hdrBuf[:frameHeaderLen]); err != nil {
 		return header{}, nil, err
 	}
-	return finishFrame(r, hdrBuf, maxSize)
+	return finishFrame(r, hdrBuf, maxSize, nil)
 }
 
 // finishFrame parses the message header in hdrBuf and reads the rest of
 // the message from r.
-func finishFrame(r io.Reader, hdrBuf []byte, maxSize int) (header, []byte, error) {
+//
+// bigMonitor, if set and true, accepts MONITOR messages up to ubusd's
+// default limit even when maxSize is smaller.
+func finishFrame(r io.Reader, hdrBuf []byte, maxSize int, bigMonitor *atomic.Bool) (header, []byte, error) {
 	h := header{
 		typ:  hdrBuf[1],
 		seq:  binary.BigEndian.Uint16(hdrBuf[2:]),
@@ -186,7 +190,7 @@ func finishFrame(r io.Reader, hdrBuf []byte, maxSize int) (header, []byte, error
 	// ubusd adds a few attributes (object id, caller user and group)
 	// when forwarding a request that was just under its limit, so
 	// incoming messages get some headroom.
-	if h.typ == msgMonitor && maxSize < DefaultMaxMessageSize {
+	if h.typ == msgMonitor && maxSize < DefaultMaxMessageSize && bigMonitor != nil && bigMonitor.Load() {
 		// Monitor reports wrap messages of other clients, which are
 		// bounded by ubusd's limit, not by ours.
 		maxSize = DefaultMaxMessageSize

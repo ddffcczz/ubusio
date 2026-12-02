@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixes: reply limits apply to listings only (not to the lookup of an exact
+  path or the calls using it); `Stats` reports `FDsLost`; oversized
+  MONITOR messages are accepted only while a monitor is registered on the
+  session; `CallFD` returns no file with `ErrFDLost`.
+
 - `Conn.Shutdown(ctx)`: graceful close (stop accepting work, wait for
   handlers, deferred requests and requests in flight, then close; forced
   with a wrapped context error when ctx ends). New errors

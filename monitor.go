@@ -238,6 +238,7 @@ func (m *Monitor) register(ctx context.Context, s *session) error {
 	m.seqSess, m.lastSeq = s, 0
 	m.seqMu.Unlock()
 	m.bind.set(s, systemObjectMonitor)
+	s.bigMonitor.Store(true)
 	err := m.c.invokeInternal(ctx, s, systemObjectMonitor, "add", nil)
 	if err != nil {
 		m.bind.clear()
@@ -297,7 +298,11 @@ func (m *Monitor) Close() error {
 			return nil
 		}
 		m.bind.clear()
-		return c.invokeInternal(context.Background(), s, systemObjectMonitor, "remove", nil)
+		err := c.invokeInternal(context.Background(), s, systemObjectMonitor, "remove", nil)
+		if err == nil {
+			s.bigMonitor.Store(false)
+		}
+		return err
 	})
 	return opError("monitor close", "", "", err)
 }

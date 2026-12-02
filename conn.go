@@ -190,6 +190,7 @@ func (c *Conn) Stats() Stats {
 		DroppedEvents:          c.stats.droppedEvents.Load(),
 		DroppedNotifications:   c.stats.droppedNotifications.Load(),
 		DroppedMonitorMessages: c.stats.droppedMonitor.Load(),
+		FDsLost:                c.stats.fdsLost.Load(),
 		OverloadedCalls:        c.stats.overloadedCalls.Load(),
 		BudgetExceeded:         c.stats.budgetExceeded.Load(),
 		BufferedBytes:          c.budget.used.Load(),
@@ -463,6 +464,11 @@ type session struct {
 	err   error
 
 	readerDone chan struct{}
+
+	// bigMonitor is set while ubusd may send monitor reports on this
+	// session (from before "add" until "remove" was answered): they may
+	// exceed a lowered message limit.
+	bigMonitor atomic.Bool
 }
 
 func newSession(c *Conn, nc *net.UnixConn) *session {
@@ -653,7 +659,7 @@ func (s *session) readLoop() {
 	var hb [frameHeaderLen]byte
 	oob := newOOB()
 	for {
-		h, body, fd, fdLost, err := readFrameConn(s.nc, hb[:], oob, s.c.opts.maxMessageSize)
+		h, body, fd, fdLost, err := readFrameConn(s.nc, hb[:], oob, s.c.opts.maxMessageSize, &s.bigMonitor)
 		if err != nil {
 			s.close(ErrConnectionLost)
 			s.c.lost(s, err)

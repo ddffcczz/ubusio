@@ -3,8 +3,10 @@
 package ubusio
 
 import (
+	"io"
 	"net"
 	"os"
+	"sync/atomic"
 )
 
 // File descriptor passing needs SCM_RIGHTS; on other platforms the
@@ -12,8 +14,11 @@ import (
 // them) and sending one fails with ErrFDUnsupported.
 func newOOB() []byte { return nil }
 
-func readFrameConn(nc *net.UnixConn, hdrBuf, _ []byte, maxSize int) (header, []byte, *os.File, bool, error) {
-	h, body, err := readFrame(nc, hdrBuf, maxSize)
+func readFrameConn(nc *net.UnixConn, hdrBuf, _ []byte, maxSize int, bigMonitor *atomic.Bool) (header, []byte, *os.File, bool, error) {
+	if _, err := io.ReadFull(nc, hdrBuf[:frameHeaderLen]); err != nil {
+		return header{}, nil, nil, false, err
+	}
+	h, body, err := finishFrame(nc, hdrBuf, maxSize, bigMonitor)
 	return h, body, nil, false, err
 }
 

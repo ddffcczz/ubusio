@@ -15,7 +15,7 @@ var (
 	// passed as a descriptor to send. Nothing was sent.
 	ErrInvalidFD = errors.New("ubusio: invalid file descriptor")
 	// ErrFDLost is returned by CallFD and CallIDFD, together with the
-	// reply, when the final status arrived with ancillary data that could
+	// reply and without a file, when the final status arrived with ancillary data that could
 	// not be received: the method may have sent a descriptor that is
 	// lost. The call itself succeeded.
 	ErrFDLost = errors.New("ubusio: a file descriptor sent with the reply was lost")
@@ -104,16 +104,15 @@ type fdExchange struct {
 // or an O_PATH descriptor. Check it with Stat, use deadlines (SetDeadline
 // works on pipes and sockets) and never use it as the directory of an
 // *at call. If the final status came with ancillary data that could not
-// be received, the reply is returned with ErrFDLost.
+// be received, the reply is returned with ErrFDLost and no file (one that
+// did arrive is closed).
 func (c *Conn) CallFD(ctx context.Context, path, method string, args any, fd *os.File) (blobmsg.Table, *os.File, error) {
 	var one singleReply
 	fdx := &fdExchange{send: fd}
 	err := c.callEach(ctx, path, method, args, one.add, fdx)
 	t, err := one.result(err)
-	if err == nil && fdx.lost {
-		err = ErrFDLost
-	}
-	return t, fdx.recv, err
+	recv, err := fdx.result(err)
+	return t, recv, err
 }
 
 // CallIDFD is CallFD for an object id, like CallID.
@@ -122,10 +121,8 @@ func (c *Conn) CallIDFD(ctx context.Context, id uint32, method string, args any,
 	fdx := &fdExchange{send: fd}
 	err := c.callIDEach(ctx, id, method, args, one.add, fdx)
 	t, err := one.result(err)
-	if err == nil && fdx.lost {
-		err = ErrFDLost
-	}
-	return t, fdx.recv, err
+	recv, err := fdx.result(err)
+	return t, recv, err
 }
 
 // TakeFD returns the file descriptor the caller sent with the request,
@@ -200,6 +197,20 @@ func (x *fdExchange) sendFile() *os.File {
 		return nil
 	}
 	return x.send
+}
+
+// result is the descriptor and error of a finished call. When ancillary
+// data of the final status was lost, a descriptor that did arrive cannot
+// be trusted to be the intended one: it is closed.
+func (x *fdExchange) result(err error) (*os.File, error) {
+	if err != nil || !x.lost {
+		return x.recv, err
+	}
+	if x.recv != nil {
+		x.recv.Close()
+		x.recv = nil
+	}
+	return nil, ErrFDLost
 }
 
 // check validates the descriptor to send before anything is done.

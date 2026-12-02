@@ -94,6 +94,7 @@ func (c *Conn) lookup(ctx context.Context, s *session, path string, signatures b
 	var objs []ObjectInfo
 	var perr error
 	var bytes int
+	listing := path == "" || strings.HasSuffix(path, "*")
 	err := c.do(ctx, exchange{typ: msgLookup, match: peerIs(0), sess: s, build: func(m *msgBuilder) error {
 		if path != "" {
 			m.str(attrObjPath, path)
@@ -107,9 +108,10 @@ func (c *Conn) lookup(ctx context.Context, s *session, path string, signatures b
 		if !a.has[attrObjPath] || !a.has[attrObjID] {
 			return false, nil
 		}
-		// Listings are bounded like call results (WithReplyLimits).
+		// Listings are bounded like call results (WithReplyLimits); the
+		// single object of an exact path is not a listing.
 		bytes += m.size
-		if len(objs) >= c.opts.maxReplies || bytes > c.opts.maxReplyBytes {
+		if listing && (len(objs) >= c.opts.maxReplies || bytes > c.opts.maxReplyBytes) {
 			return true, ErrTooManyReplies
 		}
 		o := ObjectInfo{Path: a.objPath, ID: a.objID, TypeID: a.objType}

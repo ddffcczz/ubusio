@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -26,12 +27,12 @@ func newOOB() []byte { return make([]byte, syscall.CmsgSpace(4*maxRecvFDs)) }
 // lost is set when ancillary data arrived that could not be received
 // (truncated or malformed control data); a descriptor may have been sent
 // that the caller never sees.
-func readFrameConn(nc *net.UnixConn, hdrBuf, oob []byte, maxSize int) (h header, body []byte, fd *os.File, lost bool, err error) {
+func readFrameConn(nc *net.UnixConn, hdrBuf, oob []byte, maxSize int, bigMonitor *atomic.Bool) (h header, body []byte, fd *os.File, lost bool, err error) {
 	fd, lost, err = readHeaderFD(nc, hdrBuf[:frameHeaderLen], oob)
 	if err != nil {
 		return header{}, nil, nil, false, err
 	}
-	h, body, err = finishFrame(nc, hdrBuf, maxSize)
+	h, body, err = finishFrame(nc, hdrBuf, maxSize, bigMonitor)
 	if err != nil {
 		if fd != nil {
 			fd.Close()

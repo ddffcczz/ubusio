@@ -355,13 +355,13 @@ func TestReadFrameConnSplitHeader(t *testing.T) {
 	}()
 	var hb [frameHeaderLen]byte
 	oob := newOOB()
-	h, _, fd, _, err := readFrameConn(b, hb[:], oob, 1<<16)
+	h, _, fd, _, err := readFrameConn(b, hb[:], oob, 1<<16, nil)
 	if err != nil || h.seq != 1 || fd == nil {
 		t.Fatal(h, fd, err)
 	}
 	fd.WriteString("z")
 	fd.Close()
-	h, _, fd, _, err = readFrameConn(b, hb[:], oob, 1<<16)
+	h, _, fd, _, err = readFrameConn(b, hb[:], oob, 1<<16, nil)
 	if err != nil || h.seq != 2 || fd != nil {
 		t.Fatal(h, fd, err)
 	}
@@ -382,7 +382,7 @@ func TestReadFrameConnExtraFDs(t *testing.T) {
 	}
 	sendRights(t, a, testFrame(t, msgInvoke, 1), int(ws[0].Fd()), int(ws[1].Fd()), int(ws[2].Fd()))
 	var hb [frameHeaderLen]byte
-	_, _, fd, _, err := readFrameConn(b, hb[:], newOOB(), 1<<16)
+	_, _, fd, _, err := readFrameConn(b, hb[:], newOOB(), 1<<16, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestReadFrameConnErrorsCloseFD(t *testing.T) {
 		sendRights(t, a, f[:cut], int(w.Fd()))
 		a.Close()
 		var hb [frameHeaderLen]byte
-		if _, _, fd, _, err := readFrameConn(b, hb[:], newOOB(), 1<<16); err == nil || fd != nil {
+		if _, _, fd, _, err := readFrameConn(b, hb[:], newOOB(), 1<<16, nil); err == nil || fd != nil {
 			t.Fatal(fd, err)
 		}
 		closedProbe(t, r, w)
@@ -440,7 +440,7 @@ func FuzzReadFrameConn(f *testing.F) {
 		var hb [frameHeaderLen]byte
 		oob := newOOB()
 		for {
-			_, body, fd, _, err := readFrameConn(b, hb[:], oob, 1<<16)
+			_, body, fd, _, err := readFrameConn(b, hb[:], oob, 1<<16, nil)
 			if fd != nil {
 				fd.Close()
 			}

@@ -233,7 +233,7 @@ func TestReadFrameConnBodyFD(t *testing.T) {
 	var hb [frameHeaderLen]byte
 	oob := newOOB()
 	for seq := uint16(1); seq <= 2; seq++ {
-		h, _, fd, _, err := readFrameConn(b, hb[:], oob, 1<<16)
+		h, _, fd, _, err := readFrameConn(b, hb[:], oob, 1<<16, nil)
 		if err != nil || h.seq != seq || fd != nil {
 			t.Fatal(h, fd, err)
 		}
@@ -261,7 +261,7 @@ func TestReadFrameConnTruncated(t *testing.T) {
 	}
 	sendRights(t, a, testFrame(t, msgStatus, 1), fds...)
 	var hb [frameHeaderLen]byte
-	_, _, fd, lost, err := readFrameConn(b, hb[:], newOOB(), 1<<16)
+	_, _, fd, lost, err := readFrameConn(b, hb[:], newOOB(), 1<<16, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestReadFrameConnExtraFDLaterPiece(t *testing.T) {
 		sendRights(t, a, f[3:], int(w2.Fd()))
 	}()
 	var hb [frameHeaderLen]byte
-	_, _, fd, _, err := readFrameConn(b, hb[:], newOOB(), 1<<16)
+	_, _, fd, _, err := readFrameConn(b, hb[:], newOOB(), 1<<16, nil)
 	if err != nil || fd == nil {
 		t.Fatal(fd, err)
 	}
