@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/rand"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -118,8 +119,11 @@ func stressRound(t *testing.T, seed int64) {
 					return
 				default:
 				}
-				caller.Call(ctx, "stress", "m", nil)
-				caller.Send(ctx, "stress.x", nil)
+				// No deadline of our own: the request timeout bounds a
+				// call that was in flight at the final close, which ubus
+				// never answers.
+				caller.Call(context.Background(), "stress", "m", nil)
+				caller.Send(context.Background(), "stress.x", nil)
 			}
 		})
 	}
@@ -177,7 +181,8 @@ func stressRound(t *testing.T, seed int64) {
 	select {
 	case <-done:
 	case <-time.After(15 * time.Second):
-		t.Error("round did not end")
+		buf := make([]byte, 1<<20)
+		t.Errorf("round did not end:\n%s", buf[:runtime.Stack(buf, true)])
 		return
 	}
 	rmu.Lock()
