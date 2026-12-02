@@ -1,7 +1,7 @@
 GO ?= go
 FUZZTIME ?= 30s
 
-.PHONY: all build test race vet fmt fmt-check fuzz cover ci compat
+.PHONY: all build test race vet fmt fmt-check fuzz cover ci compat bench
 
 all: ci
 
@@ -44,3 +44,8 @@ ci:
 # see compat/README.md).
 compat:
 	./compat/run.sh
+
+# ubusio vs libubus benchmark against real ubusd (Linux only, see
+# docs/benchmarks.md); prints a markdown report.
+bench:
+	./compat/bench.sh

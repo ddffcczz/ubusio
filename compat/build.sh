@@ -65,6 +65,9 @@ for v in $VERSIONS; do
 	cc -O1 -g -Wall -o "$out/peer" "$here/peer.c" \
 		-I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" \
 		-lubus -lubox
+	cc -O2 -g -Wall -o "$out/benchc" "$here/benchc.c" \
+		-I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" \
+		-lubus -lubox
 	echo "   ubusd: $prefix/sbin/ubusd"
 	echo "   ubus:  $prefix/bin/ubus"
 	echo "   peer:  $out/peer"

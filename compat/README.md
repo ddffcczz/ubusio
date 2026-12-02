@@ -59,3 +59,9 @@ docker run --rm -v "$PWD":/src -w /src ubusio-compat compat/run.sh
 
 Sources are fetched from the upstream git repositories at the pinned
 commits; nothing from them is vendored into this repository.
+
+## Benchmark
+
+`compat/bench.sh` (`make bench`) runs the same workload with ubusio
+(`compat/benchgo`) and libubus (`compat/benchc.c`) against each ubusd and
+prints a markdown report; see [docs/benchmarks.md](../docs/benchmarks.md).

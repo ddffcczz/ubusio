@@ -2,8 +2,12 @@
 
 ## Unreleased
 
+- Benchmark harness against libubus (`make bench`, `compat/bench.sh`,
+  `compat/benchgo`, `compat/benchc.c`, docs/benchmarks.md). Not run yet:
+  no Linux host or Docker was available; the report has no numbers.
+
 - CI prints statement coverage per package and in total (without the
-  test-only `internal/fakeubusd`) and fails below minimums set in
+  test-only `internal/fakeubusd` and the benchmark driver) and fails below minimums set in
   `scripts/ci.sh`.
 
 - File descriptor passing (SCM_RIGHTS): `Conn.CallFD`/`CallIDFD` send a

@@ -11,6 +11,7 @@
  *   last                  returns the last notification and event seen
  *   send {"type": s}      emits event s with {"from": "c"}
  *   stream {"n": n, "size": m}  sends n replies {"i": k, "s": <m bytes>}
+ *   burst {"type": s, "n": n}  emits n events of type s ({"i": k}) at once
  *   fdwrite               writes "c-peer" to the descriptor the caller sent
  *   fdpipe                replies with the read end of a pipe holding "c-pipe"
  *
@@ -64,6 +65,12 @@ enum { STREAM_N, STREAM_SIZE, __STREAM_MAX };
 static const struct blobmsg_policy stream_policy[] = {
 	[STREAM_N] = { .name = "n", .type = BLOBMSG_TYPE_INT32 },
 	[STREAM_SIZE] = { .name = "size", .type = BLOBMSG_TYPE_INT32 },
+};
+
+enum { BURST_TYPE, BURST_N, __BURST_MAX };
+static const struct blobmsg_policy burst_policy[] = {
+	[BURST_TYPE] = { .name = "type", .type = BLOBMSG_TYPE_STRING },
+	[BURST_N] = { .name = "n", .type = BLOBMSG_TYPE_INT32 },
 };
 
 enum { SEND_TYPE, __SEND_MAX };
@@ -234,6 +241,27 @@ static int m_send(struct ubus_context *c, struct ubus_object *obj,
 	return ubus_send_event(c, blobmsg_get_string(tb[SEND_TYPE]), b.head);
 }
 
+static int m_burst(struct ubus_context *c, struct ubus_object *obj,
+		   struct ubus_request_data *req, const char *method,
+		   struct blob_attr *msg)
+{
+	struct blob_attr *tb[__BURST_MAX];
+	int i, n, ret;
+
+	blobmsg_parse(burst_policy, __BURST_MAX, tb, blob_data(msg), blob_len(msg));
+	if (!tb[BURST_TYPE] || !tb[BURST_N])
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	n = blobmsg_get_u32(tb[BURST_N]);
+	for (i = 0; i < n; i++) {
+		blob_buf_init(&b, 0);
+		blobmsg_add_u32(&b, "i", i);
+		ret = ubus_send_event(c, blobmsg_get_string(tb[BURST_TYPE]), b.head);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int m_stream(struct ubus_context *c, struct ubus_object *obj,
 		    struct ubus_request_data *req, const char *method,
 		    struct blob_attr *msg)
@@ -305,6 +333,7 @@ static const struct ubus_method compat_methods[] = {
 	UBUS_METHOD_NOARG("last", m_last),
 	UBUS_METHOD("send", m_send, send_policy),
 	UBUS_METHOD("stream", m_stream, stream_policy),
+	UBUS_METHOD("burst", m_burst, burst_policy),
 	UBUS_METHOD_NOARG("fdwrite", m_fdwrite),
 	UBUS_METHOD_NOARG("fdpipe", m_fdpipe),
 };
