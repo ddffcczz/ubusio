@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-Verified: unit tests, compatibility tests (21 passed, none skipped) and a
-two minute lifecycle stress on an OpenWrt 25.12.5 arm64 router against its
-ubusd, before the last test and documentation changes. Not repeated for these changes: the bench with OpenWrt 21.02,
-arm/v7 and amd64.
+Verified: unit tests, compatibility tests (21 passed, none skipped) and two
+minute lifecycle and state transition stress runs on an OpenWrt 25.12.5
+arm64 router against its ubusd. Not repeated for these changes: the bench
+with OpenWrt 21.02, arm/v7 and amd64.
 
 - Fixes: `Shutdown` waits for a `Subscribe` (also `Conn.Subscribe`),
   `Watch` or `SubscribeID` under way instead of closing the connection
