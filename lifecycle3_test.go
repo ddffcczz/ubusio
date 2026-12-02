@@ -1,0 +1,710 @@
+//go:build unix
+
+package ubusio
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ddffcczz/ubusio/blobmsg"
+	"github.com/ddffcczz/ubusio/internal/fakeubusd"
+)
+
+func shortCtx(t testing.TB, d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func pending(t testing.TB, ch <-chan error, what string) {
+	t.Helper()
+	select {
+	case err := <-ch:
+		t.Fatalf("%s returned early: %v", what, err)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// restartRefusing restarts ubusd without letting clients back in, so that
+// the test can prepare the new daemon first.
+func restartRefusing(t *testing.T, srv *fakeubusd.Server) (n *fakeubusd.Server, admit func()) {
+	t.Helper()
+	n = refusingServer(t, srv)
+	return n, func() { n.SetRefuse(false) }
+}
+
+// stall stops the daemon from reading c's next messages. The read already
+// waiting takes one more message, which a lookup provides.
+func stall(t testing.TB, srv *fakeubusd.Server, c *Conn) (resume func()) {
+	t.Helper()
+	resume = srv.PauseRead()
+	t.Cleanup(resume)
+	c.Lookup(ctxT(t), "none")
+	return resume
+}
+
+func quickBackoff() Option {
+	return WithReconnect(func(int) time.Duration { return 10 * time.Millisecond })
+}
+
+// A peer that keeps invoking an object of a draining connection gets
+// refusals but cannot delay Shutdown. The hook keeps the reply queue
+// from ever running empty: every reply written brings the next request.
+func TestInvokeStreamDoesNotHoldShutdown(t *testing.T) {
+	srv := startServer(t)
+	var stream atomic.Bool
+	var next func()
+	c := dialT(t, srv, withHooks(testHooks{beforeReply: func() {
+		if stream.Load() {
+			next()
+		}
+	}}))
+	obj, started, release := heldObject(t, c, "svc")
+	p := newRawPeer(t, srv)
+	go func() {
+		for range p.msgs {
+		}
+	}()
+	body := rawAttrs(nil).u32(attrObjID, obj.ID()).str(attrMethod, "m").raw(attrData, nil)
+	var seq atomic.Uint32
+	send := func() { p.send(msgInvoke, uint16(seq.Add(1)), obj.ID(), body) }
+	next = func() {
+		send()
+		s := c.sessionNow()
+		for i := 0; i < 1000; i++ {
+			s.out.mu.Lock()
+			n := s.out.frames
+			s.out.mu.Unlock()
+			if n > 0 {
+				return
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
+	send()
+	await(t, started, "handler")
+	res := shutdownAsync(c, shortCtx(t, 5*time.Second))
+	waitFor(t, func() bool { return draining(c) })
+	stream.Store(true)
+	defer stream.Store(false)
+	send() // refused: starts the stream
+	time.Sleep(100 * time.Millisecond)
+	release()
+	if err := recvErr(t, res, "Shutdown"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Shutdown waits for the refusals owed when the work is done.
+func TestShutdownFlushesOwedReplies(t *testing.T) {
+	srv := startServer(t)
+	var block atomic.Bool
+	writing := make(chan struct{}, 8)
+	unblock := make(chan struct{})
+	c := dialT(t, srv, withHooks(testHooks{beforeReply: func() {
+		if block.Load() {
+			writing <- struct{}{}
+			<-unblock
+		}
+	}}))
+	obj, started, release := heldObject(t, c, "svc")
+	p := newRawPeer(t, srv)
+	body := rawAttrs(nil).u32(attrObjID, obj.ID()).str(attrMethod, "m").raw(attrData, nil)
+	p.send(msgInvoke, 1, obj.ID(), body)
+	await(t, started, "handler")
+	res := shutdownAsync(c, ctxT(t))
+	waitFor(t, func() bool { return draining(c) })
+	block.Store(true)
+	p.send(msgInvoke, 2, obj.ID(), body)
+	await(t, writing, "refusal")
+	release()
+	pending(t, res, "Shutdown with a reply unwritten")
+	close(unblock)
+	if err := recvErr(t, res, "Shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if m := p.recv(); m.typ == msgStatus && m.seq == 2 {
+			if st := Status(beU32(m.attrs[attrStatus])); st != StatusNotFound {
+				t.Fatalf("status %v", st)
+			}
+			break
+		}
+	}
+}
+
+// Closing a registration that a restore has already re-created removes it
+// from the new daemon, also before the new session is in use.
+func TestCloseRestoredBeforeInstall(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	var block atomic.Bool
+	reached := make(chan struct{}, 1)
+	proceed := make(chan struct{})
+	c := dialT(t, srv, quickBackoff(), withHooks(testHooks{beforeInstall: func() {
+		if block.Swap(false) {
+			reached <- struct{}{}
+			<-proceed
+		}
+	}}))
+	obj, err := c.AddObject(ctx, "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := c.Listen(ctx, func(Event) {}, "a", "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.Monitor(ctx, func(MonitorEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	block.Store(true)
+	srv = restart(t, srv)
+	await(t, reached, "restore")
+	if err := obj.Remove(shortCtx(t, quick)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if srv.HasPath("svc") || srv.PatternCount() != 0 || srv.MonitorCount() != 0 {
+		t.Fatalf("left behind: path %v, patterns %d, monitors %d", srv.HasPath("svc"), srv.PatternCount(), srv.MonitorCount())
+	}
+	close(proceed)
+	waitFor(t, func() bool { return c.ID() != 0 })
+	if _, err := c.AddObject(ctx, "svc", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A Close that arrives while the registration is being restored waits for
+// that and removes the result; one that gives up does not lose it.
+func TestCloseWhileRegistrationRestores(t *testing.T) {
+	for _, method := range []string{"register", "add"} {
+		t.Run(method, func(t *testing.T) {
+			srv := startServer(t)
+			ctx := ctxT(t)
+			c := dialT(t, srv, quickBackoff())
+			var closeIt func() error
+			if method == "register" {
+				l, err := c.Listen(ctx, func(Event) {}, "a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				closeIt = l.Close
+			} else {
+				m, err := c.Monitor(ctx, func(MonitorEvent) {})
+				if err != nil {
+					t.Fatal(err)
+				}
+				closeIt = m.Close
+			}
+			srv, admit := restartRefusing(t, srv)
+			seen, release := srv.Hold(method)
+			admit()
+			await(t, seen, "restore")
+			res := make(chan error, 1)
+			go func() { res <- closeIt() }()
+			pending(t, res, "Close")
+			release()
+			if err := recvErr(t, res, "Close"); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return c.ID() != 0 })
+			if srv.PatternCount() != 0 || srv.MonitorCount() != 0 {
+				t.Fatalf("left behind: patterns %d, monitors %d", srv.PatternCount(), srv.MonitorCount())
+			}
+		})
+	}
+}
+
+// An object removed while the repair of a failed restore is adding it
+// does not stay published.
+func TestRemoveDuringRepair(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	retry := make(chan struct{})
+	var once sync.Once
+	asked := make(chan struct{})
+	c := dialT(t, srv, quickBackoff(), WithRestoreRetry(3, func(int) time.Duration {
+		once.Do(func() { close(asked) })
+		<-retry
+		return 0
+	}))
+	obj, err := c.AddObject(ctx, "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, squatter := restartWithSquatter(t, srv, "svc")
+	await(t, asked, "repair")
+	squatter.Close()
+	waitFor(t, func() bool { return !srv.HasPath("svc") })
+	resume := stall(t, srv, c)
+	ops := len(srv.OpsLog())
+	close(retry)
+	time.Sleep(100 * time.Millisecond) // the add is on its way
+	res := make(chan error, 1)
+	go func() { res <- obj.Remove(ctx) }()
+	pending(t, res, "Remove")
+	resume()
+	if err := recvErr(t, res, "Remove"); err != nil {
+		t.Fatal(err)
+	}
+	if len(srv.OpsLog()) == ops {
+		t.Fatal("the repair did not run")
+	}
+	if srv.HasPath("svc") {
+		t.Fatal("removed object is published")
+	}
+}
+
+// Remove that gives up goes on in the background; a further Remove waits
+// for it.
+func TestRemoveGivenUpCompletes(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv)
+	obj, err := c.AddObject(ctx, "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume := stall(t, srv, c)
+	if err := obj.Remove(shortCtx(t, 100*time.Millisecond)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first: %v", err)
+	}
+	res := make(chan error, 1)
+	go func() { res <- obj.Remove(ctx) }()
+	pending(t, res, "second Remove")
+	resume()
+	if err := recvErr(t, res, "second Remove"); err != nil {
+		t.Fatal(err)
+	}
+	if srv.HasPath("svc") {
+		t.Fatal("still published")
+	}
+}
+
+// A registration whose caller gave up is undone.
+func TestAbandonedRegistrationsUndone(t *testing.T) {
+	t.Run("object", func(t *testing.T) {
+		srv := startServer(t)
+		c := dialT(t, srv)
+		resume := stall(t, srv, c)
+		_, err := c.AddObject(shortCtx(t, 100*time.Millisecond), "svc", nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		resume()
+		waitFor(t, func() bool {
+			_, err := c.AddObject(ctxT(t), "svc", nil)
+			return err == nil
+		})
+	})
+	t.Run("listener", func(t *testing.T) {
+		srv := startServer(t)
+		c := dialT(t, srv)
+		seen, release := srv.Hold("register")
+		defer release()
+		_, err := c.Listen(shortCtx(t, 100*time.Millisecond), func(Event) {}, "a", "b")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		await(t, seen, "register")
+		release()
+		waitFor(t, func() bool {
+			c.reg.mu.Lock()
+			defer c.reg.mu.Unlock()
+			return len(c.reg.byID) == 0 && len(c.reg.listeners) == 0 && srv.PatternCount() == 0
+		})
+	})
+}
+
+// A new monitor waits for the removal of the closed one, which therefore
+// cannot take the new one away.
+func TestMonitorAfterCloseInProgress(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv)
+	m1, err := c.Monitor(ctx, func(MonitorEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen, release := srv.Hold("remove")
+	defer release()
+	closed := make(chan error, 1)
+	go func() { closed <- m1.Close() }()
+	await(t, seen, "remove")
+	added := make(chan error, 1)
+	go func() { _, err := c.Monitor(ctx, func(MonitorEvent) {}); added <- err }()
+	pending(t, added, "Monitor")
+	release()
+	if err := recvErr(t, closed, "Close"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, added, "Monitor"); err != nil {
+		t.Fatal(err)
+	}
+	if n := srv.MonitorCount(); n != 1 {
+		t.Fatalf("%d monitors", n)
+	}
+	for i := 0; i < 200; i++ {
+		c2 := dialT(t, srv)
+		a, err := c2.Monitor(ctx, func(MonitorEvent) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := make(chan struct{})
+		go func() { a.Close(); close(first) }()
+		for {
+			_, err = c2.Monitor(ctx, func(MonitorEvent) {})
+			if !errors.Is(err, ErrMonitorActive) {
+				break
+			}
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		await(t, first, "Close")
+		if n := srv.MonitorCount(); n != 2 {
+			t.Fatalf("round %d: %d monitors", i, n)
+		}
+		c2.Close()
+		waitFor(t, func() bool { return srv.MonitorCount() == 1 })
+	}
+}
+
+func TestMonitorRefusalKeepsMessageLimit(t *testing.T) {
+	srv := startServer(t)
+	srv.SetNonRoot(true)
+	c := dialT(t, srv)
+	if _, err := c.Monitor(ctxT(t), func(MonitorEvent) {}); !errors.Is(err, StatusPermissionDenied) {
+		t.Fatal(err)
+	}
+	if c.sessionNow().bigMonitor.Load() {
+		t.Fatal("large reports still accepted")
+	}
+}
+
+// Shutdown during the restore of a monitor does not wait for the daemon
+// to answer a compensating removal.
+func TestShutdownDuringMonitorRestore(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv, quickBackoff())
+	if _, err := c.Monitor(ctxT(t), func(MonitorEvent) {}); err != nil {
+		t.Fatal(err)
+	}
+	srv, admit := restartRefusing(t, srv)
+	seen, release := srv.Hold("add")
+	defer release()
+	_, release2 := srv.Hold("remove")
+	defer release2()
+	admit()
+	await(t, seen, "restore")
+	start := time.Now()
+	if err := recvErr(t, shutdownAsync(c, ctxT(t)), "Shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > compensateTimeout/2 {
+		t.Fatalf("Shutdown took %v", d)
+	}
+}
+
+// Calls and notifications queued when their session ends never start.
+func TestDeadSessionWorkNotRun(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv, quickBackoff(), WithHandlerWorkers(1, 16))
+	var runs, notes atomic.Int32
+	started := make(chan struct{}, 8)
+	unblock := make(chan struct{})
+	obj, err := c.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error {
+		runs.Add(1)
+		started <- struct{}{}
+		<-unblock
+		return nil
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := dialT(t, srv)
+	po, err := pub.AddObject(ctx, "pub", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Subscribe(ctx, "pub", func(context.Context, *Request) error { notes.Add(1); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, po.HasSubscribers)
+	p := newRawPeer(t, srv)
+	body := rawAttrs(nil).u32(attrObjID, obj.ID()).str(attrMethod, "m").raw(attrData, nil)
+	p.send(msgInvoke, 1, obj.ID(), body)
+	await(t, started, "handler")
+	p.send(msgInvoke, 2, obj.ID(), body)
+	p.send(msgInvoke, 3, obj.ID(), body)
+	if err := po.Notify(ctx, "n", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return c.Stats().BufferedBytes >= 3*msgOverhead })
+	old := c.sessionNow()
+	srv.DropClients()
+	waitFor(t, func() bool { return old != c.sessionNow() && c.ID() != 0 })
+	close(unblock)
+	waitFor(t, func() bool { return c.worker.work.idle() && c.Stats().BufferedBytes == 0 })
+	if runs.Load() != 1 || notes.Load() != 0 {
+		t.Fatalf("started on a dead session: %d calls, %d notifications", runs.Load()-1, notes.Load())
+	}
+}
+
+// Only the context of a handler that is running, or of a deferred request
+// not yet completed, passes while draining.
+func TestHandlerContextExpires(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv)
+	caller := dialT(t, srv)
+	done := make(chan context.Context, 1)
+	deferred := make(chan *Request, 1)
+	dctx := make(chan context.Context, 1)
+	if _, err := c.AddObject(ctx, "svc", []Method{
+		{Name: "quick", Handler: func(h context.Context, _ *Request) error { done <- h; return nil }},
+		{Name: "later", Handler: func(h context.Context, r *Request) error { r.Defer(); dctx <- h; deferred <- r; return nil }},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := caller.Call(ctx, "svc", "quick", nil); err != nil {
+		t.Fatal(err)
+	}
+	stale := <-done
+	res := make(chan error, 1)
+	go func() { _, err := caller.Call(ctx, "svc", "later", nil); res <- err }()
+	r, open := <-deferred, <-dctx
+	sres := shutdownAsync(c, ctx)
+	waitFor(t, func() bool { return draining(c) })
+	if _, err := c.Lookup(stale, "svc"); !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("call with the context of a returned handler: %v", err)
+	}
+	if _, err := c.Lookup(open, "svc"); err != nil {
+		t.Fatalf("call for an open deferred request: %v", err)
+	}
+	if err := c.Shutdown(open); !errors.Is(err, ErrShutdownInHandler) {
+		t.Fatalf("Shutdown for an open deferred request: %v", err)
+	}
+	staleRes := shutdownAsync(c, stale)
+	pending(t, staleRes, "Shutdown with an old handler context")
+	r.Complete(nil)
+	for _, ch := range []chan error{sres, staleRes, res} {
+		if err := recvErr(t, ch, "result"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A call picked by a worker but not started is refused before the object
+// is removed, so its caller hears of it.
+func TestRemoveRefusesPickedCall(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	var obj atomic.Pointer[Object]
+	c := dialT(t, srv, withHooks(testHooks{afterTake: func() {
+		if o := obj.Load(); o != nil {
+			o.Remove(ctx)
+		}
+	}}))
+	var runs atomic.Int32
+	o, err := c.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error { runs.Add(1); return nil }}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj.Store(o)
+	caller := dialT(t, srv)
+	if _, err := caller.Call(shortCtx(t, quick), "svc", "m", nil); !errors.Is(err, StatusNotFound) {
+		t.Fatal(err)
+	}
+	if runs.Load() != 0 {
+		t.Fatal("handler ran")
+	}
+}
+
+// Backoff functions are user code: closing from them must not deadlock.
+func TestCloseFromBackoff(t *testing.T) {
+	for _, which := range []string{"reconnect", "restore"} {
+		t.Run(which, func(t *testing.T) {
+			srv := startServer(t)
+			var conn atomic.Pointer[Conn]
+			res := make(chan error, 1)
+			closeIt := func(int) time.Duration {
+				if c := conn.Swap(nil); c != nil {
+					res <- c.Close()
+				}
+				return time.Millisecond
+			}
+			opts := []Option{WithReconnect(closeIt)}
+			if which == "restore" {
+				opts = []Option{quickBackoff(), WithRestoreRetry(3, closeIt)}
+			}
+			c := dialT(t, srv, opts...)
+			if _, err := c.AddObject(ctxT(t), "svc", nil); err != nil {
+				t.Fatal(err)
+			}
+			conn.Store(c)
+			if which == "restore" {
+				restartWithSquatter(t, srv, "svc")
+			} else {
+				srv.DropClients()
+			}
+			if err := recvErr(t, res, "Close"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Descriptors of calls discarded by Remove are closed.
+func TestRemoveClosesQueuedDescriptor(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv, WithHandlerWorkers(1, 16))
+	_, started, release := heldObject(t, c, "busy")
+	o, err := c.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error { return nil }}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := dialT(t, srv)
+	go caller.Call(ctx, "busy", "m", nil)
+	await(t, started, "handler")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	res := make(chan error, 1)
+	go func() { _, _, err := caller.CallFD(ctx, "svc", "m", blobmsg.Table{}, w); res <- err }()
+	waitFor(t, func() bool { o.pmu.Lock(); defer o.pmu.Unlock(); return len(o.pending) == 1 })
+	if err := o.Remove(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvErr(t, res, "call"); !errors.Is(err, StatusNotFound) {
+		t.Fatal(err)
+	}
+	w.Close()
+	r.SetReadDeadline(time.Now().Add(quick))
+	if _, err := r.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("a copy of the descriptor is still open: %v", err)
+	}
+	release()
+}
+
+// A done context interrupts a write the daemon does not read.
+func TestContextInterruptsWrite(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv, WithWriteTimeout(0))
+	resume := srv.PauseRead()
+	defer resume()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	res := make(chan error, 1)
+	big := blobmsg.Table{{Name: "s", Value: strings.Repeat("x", 900<<10)}}
+	go func() {
+		var err error
+		for err == nil {
+			err = c.Send(ctx, "big", big)
+		}
+		res <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	select {
+	case <-res:
+	case <-time.After(quick):
+		t.Fatal("write not interrupted")
+	}
+}
+
+// What the reader of another session reports does not touch the current
+// one.
+func TestOtherSessionsIgnored(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv)
+	o, err := c.AddObject(ctxT(t), "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := newSession(c, nil)
+	c.lost(other, ErrConnectionLost)
+	if c.ID() == 0 {
+		t.Fatal("the end of another session took the link down")
+	}
+	if c.reg.lookup(other, o.ID()) != nil {
+		t.Fatal("a request of another session was routed")
+	}
+}
+
+// Every change of the monitor slot waits for the monitor operation lock.
+func TestMonitorChangesSerialised(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv)
+	if err := c.monOp.Lock(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() { _, err := c.Monitor(ctxT(t), func(MonitorEvent) {}); res <- err }()
+	pending(t, res, "Monitor")
+	if n := srv.MonitorCount(); n != 0 {
+		t.Fatalf("%d monitors", n)
+	}
+	c.monOp.Unlock()
+	if err := recvErr(t, res, "Monitor"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A registration closed while the restore is busy with another one is not
+// re-created.
+func TestClosedBeforeItsRestore(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	c := dialT(t, srv, quickBackoff())
+	if _, err := c.Listen(ctx, func(Event) {}, "a"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.Monitor(ctx, func(MonitorEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, admit := restartRefusing(t, srv)
+	seen, release := srv.Hold("register") // listeners come first
+	defer release()
+	admit()
+	await(t, seen, "restore")
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	waitFor(t, func() bool { return c.ID() != 0 })
+	if n := srv.MonitorCount(); n != 0 {
+		t.Fatalf("%d monitors", n)
+	}
+}
+
+// A call of an object already withdrawn is not started, also if Remove
+// has not got to discarding it yet.
+func TestNoStartAfterWithdrawal(t *testing.T) {
+	o := &Object{}
+	q := &queuedCall{}
+	o.accept(q)
+	o.removed.Store(true)
+	if o.start(q) {
+		t.Fatal("started")
+	}
+}

@@ -27,6 +27,8 @@ type Listener struct {
 	bind    bound
 	dropped atomic.Uint64
 	closed  atomic.Bool
+	op      ctxMutex // see ops.go
+	rm      remover
 }
 
 // Listen registers handler for events whose type matches one of the
@@ -52,7 +54,7 @@ func (c *Conn) Listen(ctx context.Context, handler func(Event), patterns ...stri
 			return nil, opError("listen", p, "", ErrInvalidName)
 		}
 	}
-	l := &Listener{c: c, patterns: append([]string(nil), patterns...), handler: handler}
+	l := &Listener{c: c, patterns: append([]string(nil), patterns...), handler: handler, op: newCtxMutex()}
 	l.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
 	if err := c.startListener(ctx, l); err != nil {
 		l.queue.close()
@@ -62,16 +64,35 @@ func (c *Conn) Listen(ctx context.Context, handler func(Event), patterns ...stri
 }
 
 func (c *Conn) startListener(ctx context.Context, l *Listener) error {
-	err := c.registration(ctx, func(s *session) error {
-		if err := l.register(ctx, s); err != nil {
-			return err
-		}
-		c.reg.mu.Lock()
-		c.reg.listeners[l] = struct{}{}
-		c.reg.mu.Unlock()
-		return nil
+	err := c.create(ctx, creation{
+		op: l.op,
+		run: func(ctx context.Context, s *session) error {
+			if err := l.register(ctx, s); err != nil {
+				return err
+			}
+			c.reg.mu.Lock()
+			c.reg.listeners[l] = struct{}{}
+			c.reg.mu.Unlock()
+			return nil
+		},
+		abandon: l.withdraw,
+		undo: func(ctx context.Context, _ *session) {
+			l.withdraw()
+			c.removeAnywhere(ctx, &l.bind)
+		},
 	})
 	return opError("listen", strings.Join(l.patterns, ","), "", err)
+}
+
+// withdraw closes the listener locally. It does not block.
+func (l *Listener) withdraw() {
+	l.closed.Store(true)
+	if l.queue != nil {
+		l.queue.close()
+	}
+	l.c.reg.mu.Lock()
+	delete(l.c.reg.listeners, l)
+	l.c.reg.mu.Unlock()
 }
 
 // register creates the listener object and registers its patterns on
@@ -88,7 +109,9 @@ func (l *Listener) register(ctx context.Context, s *session) error {
 			{Name: "pattern", Value: p},
 		})
 		if err != nil {
-			c.removeObject(ctx, s, id)
+			cctx, cancel := c.cleanupContext(s)
+			defer cancel()
+			c.removeObject(cctx, s, id)
 			return err
 		}
 	}
@@ -108,17 +131,15 @@ func (l *Listener) CloseOnDone(ctx context.Context) {
 // Close stops event delivery. It is idempotent; a closed listener is not
 // restored after a reconnect. It does not wait for the handler and may be
 // called from it: no new handler call starts after Close returns, one in
-// progress may finish, and queued events are discarded.
+// progress may finish, and queued events are discarded. If the daemon
+// does not answer within the request timeout, Close returns the error
+// while the removal goes on; a further Close waits for it.
 func (l *Listener) Close() error {
-	if l.closed.Swap(true) {
-		return nil
-	}
+	l.withdraw()
 	c := l.c
-	l.queue.close()
 	ctx, cancel := c.withTimeout(context.Background())
 	defer cancel()
-	err := c.removal(ctx, func() { delete(c.reg.listeners, l) },
-		func(s *session) error { return c.removeBound(ctx, s, &l.bind) })
+	err := c.remove(ctx, &l.rm, l.op, func(ctx context.Context) error { return c.removeAnywhere(ctx, &l.bind) })
 	return opError("listen close", "", "", err)
 }
 

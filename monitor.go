@@ -6,7 +6,6 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
 	"github.com/ddffcczz/ubusio/internal/blob"
@@ -162,6 +161,8 @@ type Monitor struct {
 	queued atomic.Int64
 	limit  int64
 
+	rm remover
+
 	seqMu   sync.Mutex
 	seqSess *session
 	lastSeq uint16
@@ -207,23 +208,14 @@ func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...
 	if min := int64(DefaultMaxMessageSize + readSlack); m.limit < min && min <= c.budget.limit/2 {
 		m.limit = min
 	}
-	err := c.registration(ctx, func(s *session) error {
-		c.reg.mu.Lock()
-		if c.reg.monitor != nil {
-			c.reg.mu.Unlock()
-			return ErrMonitorActive
-		}
-		c.reg.monitor = m
-		c.reg.mu.Unlock()
-		if err := m.register(ctx, s); err != nil {
-			c.reg.mu.Lock()
-			if c.reg.monitor == m {
-				c.reg.monitor = nil
-			}
-			c.reg.mu.Unlock()
-			return err
-		}
-		return nil
+	err := c.create(ctx, creation{
+		op:  c.monOp,
+		run: m.claim,
+		abandon: func() {
+			m.closed.Store(true)
+			m.queue.close()
+		},
+		undo: func(ctx context.Context, _ *session) { m.removeLocked(ctx) },
 	})
 	if err != nil {
 		m.queue.close()
@@ -232,39 +224,68 @@ func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...
 	return m, nil
 }
 
-// register enables monitoring on session s. The binding is set first:
-// reports follow the reply of ubusd immediately.
-func (m *Monitor) register(ctx context.Context, s *session) error {
+// claim takes the connection's monitor slot and enables monitoring on
+// session s; c.monOp held. The slot of a closed monitor whose removal is
+// still due is taken over after removing it.
+func (m *Monitor) claim(ctx context.Context, s *session) error {
 	c := m.c
-	if err := c.monOp.Lock(ctx); err != nil {
-		return err
+	if m.closed.Load() {
+		return ErrClosed // abandoned before it started
 	}
-	defer c.monOp.Unlock()
+	c.reg.mu.Lock()
+	old := c.reg.monitor
+	c.reg.mu.Unlock()
+	if old != nil {
+		if !old.closed.Load() {
+			return ErrMonitorActive
+		}
+		if err := old.removeLocked(ctx); err != nil {
+			return err
+		}
+	}
+	c.setMonitor(m)
+	err := m.registerLocked(ctx, s)
+	if err != nil {
+		c.setMonitor(nil)
+	}
+	return err
+}
+
+// setMonitor sets the slot; c.monOp held.
+func (c *Conn) setMonitor(m *Monitor) {
+	c.reg.mu.Lock()
+	c.reg.monitor = m
+	c.reg.mu.Unlock()
+}
+
+// registerLocked enables monitoring on session s; c.monOp held. The
+// binding is set first: reports follow the reply of ubusd immediately.
+func (m *Monitor) registerLocked(ctx context.Context, s *session) error {
+	c := m.c
 	m.seqMu.Lock()
 	m.seqSess, m.lastSeq = s, 0
 	m.seqMu.Unlock()
 	m.bind.set(s, systemObjectMonitor)
 	s.bigMonitor.Store(true)
 	err := c.invokeInternal(ctx, s, systemObjectMonitor, "add", nil)
-	if err != nil {
-		m.bind.clear()
-		var st Status
-		if !errors.As(err, &st) && !s.isDead() {
-			// ubusd may have accepted the request before ctx ended: take
-			// the monitor away again, still under monOp so that it cannot
-			// remove a later registration. ctx may be over, so this is
-			// bounded by the connection's life and its own timeout.
-			cctx, cancel := context.WithTimeout(c.closedCtx, compensateTimeout)
-			defer cancel()
-			c.removeMonitor(cctx, s)
-		}
+	if err == nil {
+		return nil
+	}
+	m.bind.clear()
+	var st Status
+	switch {
+	case errors.As(err, &st):
+		s.bigMonitor.Store(false) // refused: no reports will come
+	case !s.isDead():
+		// ubusd may have accepted the request: take the monitor away
+		// again, still under monOp so that it cannot remove a later
+		// registration.
+		cctx, cancel := c.cleanupContext(s)
+		defer cancel()
+		c.removeMonitor(cctx, s)
 	}
 	return err
 }
-
-// compensateTimeout bounds the removal of a monitor whose registration
-// failed ambiguously.
-const compensateTimeout = 2 * time.Second
 
 // removeMonitor disables monitoring on session s; c.monOp held.
 func (c *Conn) removeMonitor(ctx context.Context, s *session) error {
@@ -275,17 +296,25 @@ func (c *Conn) removeMonitor(ctx context.Context, s *session) error {
 	return err
 }
 
-// unregister removes the monitor from ubusd if it is registered on s.
-func (m *Monitor) unregister(ctx context.Context, s *session) error {
-	if err := m.c.monOp.Lock(ctx); err != nil {
+// removeLocked removes the monitor from ubusd if it is registered on a
+// live session and, if it is closed, frees the slot once that is done;
+// c.monOp held.
+func (m *Monitor) removeLocked(ctx context.Context) error {
+	c := m.c
+	var err error
+	if v := m.bind.p.Load(); v != nil && !v.s.isDead() {
+		err = c.removeMonitor(ctx, v.s)
+	}
+	if leftBehind(err) {
 		return err
 	}
-	defer m.c.monOp.Unlock()
-	if _, ok := m.bind.idOn(s); !ok {
-		return nil
-	}
 	m.bind.clear()
-	return m.c.removeMonitor(ctx, s)
+	c.reg.mu.Lock()
+	if c.reg.monitor == m && m.closed.Load() {
+		c.reg.monitor = nil
+	}
+	c.reg.mu.Unlock()
+	return err
 }
 
 // Dropped returns the number of reports dropped locally because the
@@ -305,21 +334,16 @@ func (m *Monitor) CloseOnDone(ctx context.Context) {
 // Close stops monitoring. It is idempotent; a closed monitor is not
 // restored after a reconnect. It does not wait for the handler and may be
 // called from it: no new handler call starts after Close returns, one in
-// progress may finish, and queued reports are discarded.
+// progress may finish, and queued reports are discarded. If the daemon
+// does not answer within the request timeout, Close returns the error
+// while the removal goes on; a further Close waits for it.
 func (m *Monitor) Close() error {
-	if m.closed.Swap(true) {
-		return nil
-	}
-	c := m.c
+	m.closed.Store(true)
 	m.queue.close()
+	c := m.c
 	ctx, cancel := c.withTimeout(context.Background())
 	defer cancel()
-	err := c.removal(ctx, func() {
-		if c.reg.monitor == m {
-			c.reg.monitor = nil
-		}
-	}, func(s *session) error { return m.unregister(ctx, s) })
-	return opError("monitor close", "", "", err)
+	return opError("monitor close", "", "", c.remove(ctx, &m.rm, c.monOp, m.removeLocked))
 }
 
 // monitor attribute ids (enum ubus_monitor_attr; they start at 0).

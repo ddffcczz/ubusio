@@ -14,10 +14,10 @@ const outboxLimit = 256
 // They are written by one goroutine per session, so that the reader never
 // blocks on a write and a forced close never waits for the peer to read.
 //
-// Every accepted reply is counted in the work tracker until it is
-// written or dropped. A reply that is not written, because the queue was
-// full, the session ended or the write failed, is counted exactly once in
-// Stats.DroppedReplies.
+// Queued replies are not outstanding work: Shutdown waits for them with a
+// flush once the work is done. A reply that is not written, because the
+// queue was full, the session ended or the write failed, is counted
+// exactly once in Stats.DroppedReplies.
 type outbox struct {
 	mu     sync.Mutex
 	items  []outItem
@@ -49,7 +49,6 @@ func (s *session) sendReply(frame []byte) {
 		s.c.stats.droppedReplies.Add(1)
 		return
 	}
-	s.c.worker.work.add()
 	o.items = append(o.items, outItem{frame: frame})
 	o.frames++
 	o.mu.Unlock()
@@ -114,12 +113,14 @@ func (s *session) writeLoop() {
 				close(it.barrier)
 				continue
 			}
+			if h := s.c.opts.hooks.beforeReply; h != nil {
+				h()
+			}
 			// Bounded by the write timeout; closing the session
 			// interrupts it.
 			if s.write(context.Background(), it.frame, nil) != nil {
 				s.c.stats.droppedReplies.Add(1)
 			}
-			s.c.worker.work.done()
 		}
 	}
 }
@@ -138,7 +139,6 @@ func (s *session) discardReplies() {
 			continue
 		}
 		s.c.stats.droppedReplies.Add(1)
-		s.c.worker.work.done()
 	}
 }
 

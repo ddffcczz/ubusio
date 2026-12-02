@@ -36,11 +36,11 @@ type tracker struct {
 	mu     sync.Mutex
 	n      int
 	closed bool          // gate
-	idle   chan struct{} // closed when n reaches zero
+	zero   chan struct{} // closed when n reaches zero
 }
 
 // add counts work that is part of what is already running: requests in
-// flight, deferred requests, replies owed.
+// flight, deferred requests.
 func (t *tracker) add() {
 	t.mu.Lock()
 	t.n++
@@ -61,9 +61,9 @@ func (t *tracker) tryAdd() bool {
 func (t *tracker) done() {
 	t.mu.Lock()
 	t.n--
-	if t.n == 0 && t.idle != nil {
-		close(t.idle)
-		t.idle = nil
+	if t.n == 0 && t.zero != nil {
+		close(t.zero)
+		t.zero = nil
 	}
 	t.mu.Unlock()
 }
@@ -72,6 +72,13 @@ func (t *tracker) closeGate() {
 	t.mu.Lock()
 	t.closed = true
 	t.mu.Unlock()
+}
+
+// idle reports whether no work is outstanding.
+func (t *tracker) idle() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.n == 0
 }
 
 // wait returns true when no work is outstanding, false if stop is closed
@@ -83,13 +90,13 @@ func (t *tracker) wait(stop <-chan struct{}) bool {
 			t.mu.Unlock()
 			return true
 		}
-		if t.idle == nil {
-			t.idle = make(chan struct{})
+		if t.zero == nil {
+			t.zero = make(chan struct{})
 		}
-		idle := t.idle
+		zero := t.zero
 		t.mu.Unlock()
 		select {
-		case <-idle:
+		case <-zero:
 		case <-stop:
 			return false
 		}

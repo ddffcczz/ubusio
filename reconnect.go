@@ -207,18 +207,12 @@ func (r *reconnector) loop(c *Conn, immediate bool) {
 		if r.done(c) {
 			return
 		}
-		if !immediate {
-			t := time.NewTimer(c.opts.reconnect(attempt))
-			select {
-			case <-t.C:
-			case <-c.reconnectCtx.Done():
-				t.Stop()
-				r.mu.Lock()
-				r.running = false
-				r.broadcast()
-				r.mu.Unlock()
-				return
-			}
+		if !immediate && !c.pause(c.opts.reconnect, attempt, nil) {
+			r.mu.Lock()
+			r.running = false
+			r.broadcast()
+			r.mu.Unlock()
+			return
 		}
 		immediate = false
 		ctx, cancel := context.WithTimeout(c.reconnectCtx, c.attemptTimeout())
@@ -229,6 +223,30 @@ func (r *reconnector) loop(c *Conn, immediate bool) {
 		r.mu.Unlock()
 		if err == nil {
 			attempt = 0
+		}
+	}
+}
+
+// pause waits backoff(attempt). It reports false if reconnecting ended or
+// stop was closed first. backoff is user code that may take its time or
+// call Close, which waits for the caller: it runs in a goroutine nobody
+// waits for.
+func (c *Conn) pause(backoff Backoff, attempt int, stop <-chan struct{}) bool {
+	delay := make(chan time.Duration, 1)
+	go func() { delay <- backoff(attempt) }()
+	var t <-chan time.Time
+	for {
+		select {
+		case d := <-delay:
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			t = timer.C
+		case <-t:
+			return true
+		case <-c.reconnectCtx.Done():
+			return false
+		case <-stop:
+			return false
 		}
 	}
 }
@@ -318,11 +336,13 @@ func (c *Conn) attempt(ctx context.Context) (err error) {
 	}
 	reconnected := c.everConnected
 	c.everConnected = true
+	// Published together with the session: nobody sees the new link with
+	// the cache or restore status of the old one.
+	c.cacheReset()
+	c.setRestoreStatus(failed)
 	c.sess = s
 	c.link = linkUp
 	c.mu.Unlock()
-	c.cacheReset()
-	c.setRestoreStatus(failed)
 	if len(failed) > 0 {
 		c.recon.startRepair(c, s, failed)
 	}
@@ -380,25 +400,14 @@ func (c *Conn) registration(ctx context.Context, fn func(s *session) error) erro
 	return fn(s)
 }
 
-// removal drops an entry from the registry (forget, may be nil) and runs
-// fn on the current session if there is one, both under the shared
-// registration lock so that no restore can re-create the entry in
-// between. Without a live connection there is nothing to remove on the
-// daemon side. If ctx ends while a restore holds the lock, the entry is
-// still forgotten.
-func (c *Conn) removal(ctx context.Context, forget func(), fn func(s *session) error) error {
-	lockErr := c.regSem.RLock(ctx)
-	if lockErr == nil {
-		defer c.regSem.RUnlock()
+// onCurrent runs fn on the current session, if there is one, with the
+// registration lock held shared. Without a live connection there is
+// nothing to undo on the daemon side.
+func (c *Conn) onCurrent(ctx context.Context, fn func(s *session) error) error {
+	if err := c.regSem.RLock(ctx); err != nil {
+		return err
 	}
-	if forget != nil {
-		c.reg.mu.Lock()
-		forget()
-		c.reg.mu.Unlock()
-	}
-	if lockErr != nil {
-		return lockErr
-	}
+	defer c.regSem.RUnlock()
 	s, err := c.liveSession()
 	if s == nil {
 		if errors.Is(err, ErrClosed) {

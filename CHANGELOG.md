@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Lifecycle fixes after review: registration changes are carried through
+  by the library (the caller's context bounds only the wait; an abandoned
+  creation is undone, an abandoned removal goes on), so a registration
+  closed during a restore or repair no longer stays at ubusd and a new
+  `Monitor` cannot be removed by the previous one's `Close`. Calls and
+  notifications queued on a lost session no longer run after a reconnect.
+  A stream of incoming requests cannot hold `Shutdown`. Only the context
+  of a handler that is still running (or of an open deferred request)
+  counts while draining. A call picked by a worker but not started is
+  refused before `Object.Remove` removes the object. `Backoff` functions
+  may call `Close`. A refused `Monitor` no longer leaves the larger
+  message limit set.
 - `Conn.Shutdown(ctx)`: graceful close. While draining, external calls and
   new registrations fail with `ErrShuttingDown`, calls made with the
   context of a running handler of the connection and requests in flight

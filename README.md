@@ -137,7 +137,7 @@ More in [example_test.go](example_test.go) and the package documentation.
 - **Lifecycle.** `Conn.Close` is immediate and never waits for handlers
   (safe to call from one). `Conn.Shutdown(ctx)` refuses new work, lets
   running and queued handlers finish and reply (they may still make calls
-  with their context), waits for requests in flight, then closes. Each
+  with their context while they run), waits for requests in flight, then closes. Each
   `Shutdown` caller gets its own result: nil when drained, its context
   error when its own context ended (the connection is then closed by
   force), `ErrShutdownAborted` when somebody else forced it. After `Close`

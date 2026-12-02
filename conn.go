@@ -54,6 +54,7 @@ type Conn struct {
 	reconnectCancel context.CancelFunc
 
 	writers sync.WaitGroup // outbox writers of all sessions
+	bg      sync.WaitGroup // registration changes in progress (see spawn)
 
 	watcherMu sync.Mutex
 	watcher   *Listener
@@ -119,8 +120,7 @@ func newConn(opts []Option) *Conn {
 	c.worker = newWorkerPool(o.handlerWorkers, o.handlerQueue)
 	c.worker.afterTake = o.hooks.afterTake
 	c.closedCtx, c.closedCancel = context.WithCancel(context.Background())
-	// The marker lets the library recognise calls made from a handler.
-	c.handlerCtx = context.WithValue(c.closedCtx, handlerKey{}, c)
+	c.handlerCtx = c.closedCtx
 	c.reconnectCtx, c.reconnectCancel = context.WithCancel(c.closedCtx)
 	limit := o.memoryBudget
 	if min := o.maxMessageSize + readSlack; limit < min {
@@ -159,12 +159,14 @@ type Stats struct {
 	// fields above where applicable.
 	BudgetExceeded uint64
 	// DroppedReplies counts status replies that the library itself owed
-	// to a caller (request refused because the object or the connection
-	// is going away, unknown method, overload) and did not write: the
-	// reply queue of the session (256 replies) was full, the session or
-	// the connection ended first, or the write failed. Each lost reply
-	// counts once. Replies of handlers (Reply, Complete) are not counted:
-	// their errors are returned to the handler. OverloadedCalls counts
+	// to a caller (request refused because the object, the connection or
+	// the session it arrived on is going away, unknown method, invalid
+	// arguments, overload) and did not write: the reply queue of the
+	// session (256 replies) was full, the session or the connection ended
+	// first, or the write failed. It also counts a failure to send the
+	// status when a handler returns. Each lost reply counts once. Errors
+	// of Reply and Complete calls are returned to their caller and not
+	// counted. OverloadedCalls counts
 	// calls refused for overload whether or not that reply got out, so a
 	// lost overload reply appears in both.
 	DroppedReplies uint64

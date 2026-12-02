@@ -26,6 +26,8 @@ type Subscriber struct {
 	bind    bound
 	closed  atomic.Bool
 	dropped atomic.Uint64
+	op      ctxMutex // see ops.go
+	rm      remover
 
 	mu     sync.Mutex
 	byPath map[string]*subscription
@@ -64,27 +66,43 @@ func (c *Conn) NewSubscriber(ctx context.Context, h Handler, opts ...SubscriberO
 		handler: h,
 		byPath:  make(map[string]*subscription),
 		byID:    make(map[uint32]*subscription),
+		op:      newCtxMutex(),
 	}
 	for _, f := range opts {
 		f(s)
 	}
 	s.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
-	err := c.registration(ctx, func(sess *session) error {
-		id, err := c.addObject(ctx, sess, "", nil, false, s)
-		if err != nil {
-			return err
-		}
-		s.bind.set(sess, id)
-		c.reg.mu.Lock()
-		c.reg.subscribers[s] = struct{}{}
-		c.reg.mu.Unlock()
-		return nil
+	err := c.create(ctx, creation{
+		op: s.op,
+		run: func(ctx context.Context, sess *session) error {
+			if err := s.register(ctx, sess); err != nil {
+				return err
+			}
+			c.reg.mu.Lock()
+			c.reg.subscribers[s] = struct{}{}
+			c.reg.mu.Unlock()
+			return nil
+		},
+		abandon: s.withdraw,
+		undo: func(ctx context.Context, _ *session) {
+			s.withdraw()
+			c.removeAnywhere(ctx, &s.bind)
+		},
 	})
 	if err != nil {
 		s.queue.close()
 		return nil, opError("subscriber", "", "", err)
 	}
 	return s, nil
+}
+
+// withdraw closes the subscriber locally. It does not block.
+func (s *Subscriber) withdraw() {
+	s.closed.Store(true)
+	s.queue.close()
+	s.c.reg.mu.Lock()
+	delete(s.c.reg.subscribers, s)
+	s.c.reg.mu.Unlock()
 }
 
 // ID returns the subscriber's object id (it changes after a reconnect).
@@ -317,17 +335,15 @@ func (c *Conn) Subscribe(ctx context.Context, path string, h Handler, opts ...Su
 // idempotent; a closed subscriber is not restored after a reconnect. It
 // does not wait for handlers and may be called from one: no new handler
 // call starts after Close returns, one in progress may finish, and queued
-// notifications are discarded.
+// notifications are discarded. If the daemon does not answer within the
+// request timeout, Close returns the error while the removal goes on; a
+// further Close waits for it.
 func (s *Subscriber) Close() error {
-	if s.closed.Swap(true) {
-		return nil
-	}
+	s.withdraw()
 	c := s.c
-	s.queue.close()
 	ctx, cancel := c.withTimeout(context.Background())
 	defer cancel()
-	err := c.removal(ctx, func() { delete(c.reg.subscribers, s) },
-		func(sess *session) error { return c.removeBound(ctx, sess, &s.bind) })
+	err := c.remove(ctx, &s.rm, s.op, func(ctx context.Context) error { return c.removeAnywhere(ctx, &s.bind) })
 	return opError("subscriber close", "", "", err)
 }
 
@@ -336,7 +352,7 @@ func (s *Subscriber) Close() error {
 func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
 	ctx, cancel := s.c.withTimeout(ctx)
 	defer cancel()
-	err := s.c.removal(ctx, nil, func(sess *session) error { return s.watchMsg(ctx, sess, msgUnsubscribe, target) })
+	err := s.c.onCurrent(ctx, func(sess *session) error { return s.watchMsg(ctx, sess, msgUnsubscribe, target) })
 	if errors.Is(err, StatusNotFound) {
 		err = nil
 	}
@@ -430,11 +446,18 @@ func (s *Subscriber) deliver(sess *session, m *message) {
 	}
 	run := func() {
 		defer s.c.budget.give(size)
-		if s.closed.Load() {
-			req.refuse(StatusNotFound)
-			return
+		if h := s.c.opts.hooks.afterTake; h != nil {
+			h()
 		}
-		s.c.runHandler(s.handler, req, data)
+		s.c.runHandler(s.handler, req, data, func() bool {
+			// Not on a closed subscriber, and not for a session that has
+			// ended since the notification arrived.
+			if s.closed.Load() || req.sess.isDead() {
+				req.refuse(StatusNotFound)
+				return false
+			}
+			return true
+		})
 	}
 	if res := s.queue.submit(run, func() { s.c.budget.give(size) }); res != submitted {
 		s.c.budget.give(size)
@@ -495,7 +518,7 @@ func (c *Conn) ensureWatcher(ctx context.Context) error {
 	if c.watcher != nil {
 		return nil
 	}
-	l := &Listener{c: c, patterns: []string{"ubus.object.add"}, internal: true}
+	l := &Listener{c: c, patterns: []string{"ubus.object.add"}, internal: true, op: newCtxMutex()}
 	l.handler = func(ev Event) {
 		path, _ := ev.Data.String("path")
 		if path == "" {

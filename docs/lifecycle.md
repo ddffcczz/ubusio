@@ -38,7 +38,7 @@ While draining:
 |---|---|
 | New registrations (`AddObject`, `Listen`, `NewSubscriber`, `Subscribe`, `Monitor`) | `ErrShuttingDown` |
 | `Call*`, `Send`, `Lookup`, `Objects`, `Notify*` with the context of a running method or notification handler of this connection (or derived from it) | allowed while the link is up |
-| the same with any other context | `ErrShuttingDown` |
+| the same with any other context, including a handler context kept after its handler returned (for a deferred request: after `Complete`) | `ErrShuttingDown` |
 | calls made from event listener, monitor, `OnSubscribers` and `OnTargetRemoved` callbacks | external (these callbacks get no context): `ErrShuttingDown` |
 | requests in flight when Shutdown started | complete normally |
 | link lost, or down | no reconnection; operations that need the link fail with `ErrShuttingDown` |
@@ -48,8 +48,10 @@ While draining:
 | published objects | stay until the transport closes (ubusd drops the replies of removed objects) |
 | running and queued handlers, deferred requests | finish and reply |
 
-The transport is closed when handlers, deferred requests, requests in
-flight and owed replies are all done.
+When handlers, deferred requests and requests in flight are done, the
+replies owed at that moment are written and the transport is closed.
+Requests that keep arriving after that point are still refused, best
+effort: a peer that never stops calling cannot delay the shutdown.
 
 ### Results (per caller)
 
@@ -68,24 +70,53 @@ flight and owed replies are all done.
 
 ## Registrations (Object, Listener, Subscriber, Monitor)
 
+Changes of a registration at ubusd (adding, restoring, repairing,
+removing) belong to the library. They never overlap for one registration,
+and once started they are carried through under the connection's context:
+the caller's context bounds only how long the caller waits.
+
+- A creation (`AddObject`, `Listen`, `NewSubscriber`, `Monitor`) whose
+  caller gave up is undone when ubusd answers. Until then the path or the
+  monitor slot may still be taken: a new `AddObject` of the same path can
+  fail briefly, a new `Monitor` waits.
+- A removal whose caller gave up goes on; a further `Close` or `Remove`
+  waits for it and returns its result. A failed removal is tried again by
+  the next one. Losing the connection removes the registration too.
+- A registration closed while it is being restored or repaired is removed
+  from the new session; a closed one is not re-created.
+- `Monitor` after `Close` of the previous one waits until that is gone, so
+  a late removal cannot take the new monitor away.
+
 `Close` (and `Object.Remove`) never waits for handlers and may be called
 from them. After it returns no new handler invocation of that
 registration starts; one already running may finish. Work queued but not
 started is discarded and its budget and descriptors returned. For
 `Object` the discarded calls are answered with `StatusNotFound`, and
-those replies are written before the object is removed; `Remove` honours
-its context while doing so. A closed registration is not restored and
-leaves `RestoreStatus`. If a restore holds the registration lock until
-the context of a removal ends, the registration is forgotten locally and
-the context error is returned.
+those replies are written before the object is removed. A closed
+registration leaves `RestoreStatus`.
+
+## Work of a lost session
+
+Method calls and notifications that were queued but not started when their
+session ended are discarded (with their budget and descriptors) and never
+run on a reconnected link: nobody could receive their reply. Handlers
+already running go on; their replies fail. Events and monitor reports
+already received are still delivered.
+
+## Backoff functions
+
+`Backoff` functions given to `WithReconnect` and `WithRestoreRetry` run in
+their own goroutine, so they may call `Close` or `Shutdown`. Closing the
+connection does not wait for one that is still running.
 
 ## Owed replies
 
-Replies the library itself owes (refused, unknown method, overload,
-discarded by `Object.Remove`) are queued per session (256) and written by
+Replies the library itself owes (refused, unknown method, invalid
+arguments, overload, discarded by `Object.Remove`) are queued per session (256) and written by
 one goroutine; the reader never blocks on a write. A reply that cannot be
-queued or written is counted once in `Stats.DroppedReplies`. Replies of
-handlers are not counted: their errors are returned to the handler.
+queued or written is counted once in `Stats.DroppedReplies`, as is a
+failure to send the status when a handler returns. Errors of `Reply` and
+`Complete` calls are returned to their caller.
 `OverloadedCalls` counts refusals for overload whether or not the reply
 got out.
 

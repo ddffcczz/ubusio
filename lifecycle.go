@@ -16,10 +16,11 @@ import (
 // is installed only while Open, and Up -> Down is done only by the
 // session's reader (lost).
 //
-// Lock order: regSem -> monOp -> recon.mu -> Conn.mu -> reg.mu ->
-// (Object.pmu | orderedQueue.mu) -> workerPool.mu -> tracker.mu. No
-// network I/O happens under Conn.mu; I/O under regSem and monOp is
-// bounded by a context, and Close and Shutdown never wait for them.
+// Lock order: regSem -> operation lock of a registration (see ops.go) ->
+// recon.mu -> Conn.mu -> reg.mu -> (Object.pmu | orderedQueue.mu) ->
+// workerPool.mu -> tracker.mu. No network I/O happens under Conn.mu; I/O
+// under regSem and operation locks is bounded by a context, and Close and
+// Shutdown never wait for them longer than their own context.
 type lifeState uint8
 
 const (
@@ -54,21 +55,35 @@ var (
 	ErrShutdownAborted = errors.New("ubusio: shutdown aborted: connection closed by force")
 )
 
-// handlerKey marks the context passed to method handlers; its value is
-// the connection.
+// handlerKey marks the context passed to method and notification
+// handlers; its value is the *Request being handled.
 type handlerKey struct{}
+
+// invocationOf returns the running handler invocation of c that ctx
+// belongs to, nil if there is none: a context kept after its handler
+// returned (or, for a deferred request, completed) no longer counts.
+func (c *Conn) invocationOf(ctx context.Context) *Request {
+	r, _ := ctx.Value(handlerKey{}).(*Request)
+	if r == nil || r.sess.c != c || !(r.running.Load() || r.open.Load()) {
+		return nil
+	}
+	return r
+}
 
 // testHooks let tests stop the library at precise points.
 type testHooks struct {
 	// beforeInstall runs after a restore, before the new session is
 	// installed.
 	beforeInstall func()
-	// afterTake runs after a queued job was taken for execution, before
-	// it runs.
+	// afterTake runs after a worker picked a queued call or notification,
+	// before its handler is started.
 	afterTake func()
 	// afterLookup runs in a call by path between the lookup and the
 	// invocation.
 	afterLookup func()
+	// beforeReply runs in a session's reply writer before it writes a
+	// queued reply.
+	beforeReply func()
 	// beforeResult runs in Shutdown after it stopped waiting, before it
 	// decides its result.
 	beforeResult func(ctx context.Context)
@@ -101,7 +116,7 @@ func (c *Conn) admit(ctx context.Context) (done func(), err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.stateError(); err != nil {
-		if c.life != lifeDraining || ctx.Value(handlerKey{}) != c {
+		if c.life != lifeDraining || c.invocationOf(ctx) == nil {
 			return nil, err
 		}
 	}
@@ -136,6 +151,7 @@ func (c *Conn) teardown() {
 		<-s.readerDone
 	}
 	c.recon.wait()
+	c.bg.Wait()
 	c.writers.Wait()
 	c.fds.closeAll()
 	c.worker.stop()
@@ -167,7 +183,8 @@ func (c *Conn) Close() error {
 //   - new registrations fail with ErrShuttingDown;
 //   - new calls, sends and notifications fail with ErrShuttingDown unless
 //     they are made with the context of a running handler of this
-//     connection (or one derived from it). Event listener, subscriber
+//     connection (or one derived from it), until it returns or, for a
+//     deferred request, completes. Event listener, subscriber
 //     OnTargetRemoved, OnSubscribers and monitor callbacks receive no
 //     context, so their calls count as external;
 //   - no new handler invocation is accepted: requests that still arrive
@@ -183,7 +200,9 @@ func (c *Conn) Close() error {
 // The connection keeps working otherwise: running and queued handlers
 // finish and send their replies, requests in flight and the calls handlers
 // make receive theirs. When all handlers, deferred requests, requests in
-// flight and replies owed are done, the transport is closed.
+// flight are done, the replies the library owes at that point are written
+// and the transport is closed. Refusals of requests that keep arriving
+// after that point are best effort and do not delay it.
 //
 // The result belongs to the caller:
 //
@@ -214,7 +233,7 @@ func (c *Conn) Shutdown(ctx context.Context) error {
 		go c.drain()
 	}
 	c.mu.Unlock()
-	if ctx.Value(handlerKey{}) == c {
+	if c.invocationOf(ctx) != nil {
 		return ErrShutdownInHandler
 	}
 
@@ -249,20 +268,33 @@ func (c *Conn) Shutdown(ctx context.Context) error {
 // ends only when the connection is closed.
 func (c *Conn) drain() {
 	c.unregisterAll(c.closedCtx)
-	if !c.worker.work.wait(c.closeCh) {
-		return // closed by force
-	}
-	c.mu.Lock()
-	first := c.closeLocked(true)
-	c.mu.Unlock()
-	if first {
-		c.teardown()
+	for {
+		if !c.worker.work.wait(c.closeCh) {
+			return // closed by force
+		}
+		// The work is done: let out the replies queued so far. Requests
+		// arriving from now on are refused, but a stream of them must not
+		// keep the connection open.
+		if s, _ := c.liveSession(); s != nil && s.flush(c.closedCtx) != nil {
+			return
+		}
+		c.mu.Lock()
+		if !c.worker.work.idle() {
+			c.mu.Unlock()
+			continue
+		}
+		first := c.closeLocked(true)
+		c.mu.Unlock()
+		if first {
+			c.teardown()
+		}
+		return
 	}
 }
 
 // unregisterAll stops ubusd from routing new events, notifications and
-// monitor reports to the connection, best effort and without touching the
-// registrations' own state: queued work still runs.
+// monitor reports to the connection, best effort and without closing the
+// registrations: queued work still runs.
 func (c *Conn) unregisterAll(ctx context.Context) {
 	ctx, cancel := c.withTimeout(ctx)
 	defer cancel()
@@ -287,9 +319,15 @@ func (c *Conn) unregisterAll(ctx context.Context) {
 	c.reg.mu.Unlock()
 
 	for _, l := range listeners {
-		c.removeBound(ctx, s, &l.bind)
+		if l.op.Lock(ctx) == nil {
+			c.removeBound(ctx, s, &l.bind)
+			l.op.Unlock()
+		}
 	}
 	for _, sub := range subscribers {
+		if sub.op.Lock(ctx) != nil {
+			continue
+		}
 		sub.mu.Lock()
 		targets := make([]uint32, 0, len(sub.byID))
 		for id := range sub.byID {
@@ -299,8 +337,10 @@ func (c *Conn) unregisterAll(ctx context.Context) {
 		for _, id := range targets {
 			sub.watchMsg(ctx, s, msgUnsubscribe, id)
 		}
+		sub.op.Unlock()
 	}
-	if mon != nil {
-		mon.unregister(ctx, s)
+	if mon != nil && c.monOp.Lock(ctx) == nil {
+		mon.removeLocked(ctx)
+		c.monOp.Unlock()
 	}
 }

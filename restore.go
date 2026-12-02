@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"time"
 )
 
 // Defaults for WithRestoreRetry.
@@ -70,6 +69,8 @@ func (c *Conn) RestoreStatus() []RestoreFailure {
 // restoreItem is one registration to (re)create on a session.
 type restoreItem struct {
 	kind, name string
+	// op is the operation lock of the registration.
+	op ctxMutex
 	// alive reports whether the registration still exists (not closed).
 	alive func() bool
 	// done reports whether it is already active on s.
@@ -88,8 +89,17 @@ func (it *restoreItem) status() RestoreFailure {
 	return RestoreFailure{Kind: it.kind, Name: it.name, Err: it.err, Attempts: it.attempts, GaveUp: it.gaveUp}
 }
 
+// run (re)creates the registration unless it was closed. It reports
+// false if that failed.
 func (it *restoreItem) run(ctx context.Context, s *session) bool {
-	err := it.retry(ctx, s)
+	err := it.op.Lock(ctx)
+	if err == nil {
+		defer it.op.Unlock()
+		if !it.alive() {
+			return true
+		}
+		err = it.retry(ctx, s)
+	}
 	it.mu.Lock()
 	defer it.mu.Unlock()
 	it.attempts++
@@ -145,7 +155,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 		o.setActive(false)
 		o.bind.clear()
 		items = append(items, &restoreItem{
-			kind: "object", name: o.path,
+			kind: "object", name: o.path, op: o.op,
 			alive: func() bool { return !o.removed.Load() },
 			done:  func(s *session) bool { _, ok := o.bind.idOn(s); return ok },
 			retry: func(ctx context.Context, s *session) error {
@@ -163,7 +173,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 		l := l
 		l.bind.clear()
 		items = append(items, &restoreItem{
-			kind: "listener", name: joinPatterns(l.patterns),
+			kind: "listener", name: joinPatterns(l.patterns), op: l.op,
 			alive: func() bool { return !l.closed.Load() },
 			done:  func(s *session) bool { _, ok := l.bind.idOn(s); return ok },
 			retry: l.register,
@@ -173,9 +183,10 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 		mon.bind.clear()
 		items = append(items, &restoreItem{
 			kind:  "monitor",
+			op:    c.monOp,
 			alive: func() bool { return !mon.closed.Load() },
 			done:  func(s *session) bool { _, ok := mon.bind.idOn(s); return ok },
-			retry: mon.register,
+			retry: mon.registerLocked,
 		})
 	}
 	for _, sub := range subscribers {
@@ -184,6 +195,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 		paths := sub.prepare()
 		items = append(items, &restoreItem{
 			kind:  "subscriber",
+			op:    sub.op,
 			alive: func() bool { return !sub.closed.Load() },
 			done:  func(s *session) bool { _, ok := sub.bind.idOn(s); return ok },
 			retry: sub.register,
@@ -191,7 +203,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 		for _, p := range paths {
 			p := p
 			items = append(items, &restoreItem{
-				kind: "subscription", name: p.path,
+				kind: "subscription", name: p.path, op: sub.op,
 				alive: func() bool { return !sub.closed.Load() && sub.pathPending(p) },
 				done:  func(*session) bool { return false },
 				retry: func(ctx context.Context, s *session) error { return sub.trySubscribeOn(ctx, s, p) },
@@ -201,7 +213,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 
 	var failed []*restoreItem
 	for _, it := range items {
-		if it.alive() && !it.run(ctx, s) {
+		if !it.run(ctx, s) {
 			failed = append(failed, it)
 		}
 	}
@@ -246,15 +258,9 @@ func (c *Conn) repair(s *session, items []*restoreItem) {
 		if len(retry) == 0 {
 			break
 		}
-		t := time.NewTimer(c.opts.restoreBackoff(attempt))
-		select {
-		case <-t.C:
-		case <-c.reconnectCtx.Done():
-			t.Stop()
+		// If the session ends, the next one restores everything again.
+		if !c.pause(c.opts.restoreBackoff, attempt, s.readerDone) {
 			return
-		case <-s.readerDone:
-			t.Stop()
-			return // the next session restores everything again
 		}
 		ctx, cancel := context.WithTimeout(c.reconnectCtx, c.attemptTimeout())
 		if c.regSem.RLock(ctx) != nil {

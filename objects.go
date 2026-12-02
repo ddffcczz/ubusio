@@ -49,6 +49,11 @@ type Request struct {
 	seq   uint16
 	objID uint32
 
+	// running is set while the handler runs, open while a deferred request
+	// awaits Complete: either makes the handler's context count for calls
+	// made during Shutdown.
+	running, open atomic.Bool
+
 	mu       sync.Mutex
 	deferred bool
 	counted  bool // a deferred request counted in the work tracker
@@ -90,6 +95,7 @@ func (r *Request) Defer() {
 		// An open deferred request is outstanding work for Shutdown.
 		r.sess.c.worker.work.add()
 		r.counted = true
+		r.open.Store(true)
 	}
 	r.deferred = true
 	r.mu.Unlock()
@@ -106,6 +112,7 @@ func (r *Request) Complete(err error) error {
 	r.done = true
 	if r.counted {
 		r.counted = false
+		r.open.Store(false)
 		defer r.sess.c.worker.work.done()
 	}
 	fd := r.replyFD
@@ -162,6 +169,8 @@ type Object struct {
 	bind    bound
 	active  atomic.Bool
 	removed atomic.Bool
+	op      ctxMutex // see ops.go
+	rm      remover
 
 	// pending holds the calls accepted but not started yet, so that
 	// Remove can discard them. A call starts only by taking itself out
@@ -190,7 +199,29 @@ func (o *Object) accept(q *queuedCall) bool {
 	return true
 }
 
-// take removes q from the pending calls; false if Remove discarded it.
+// start is the single point at which a pending call begins: it reports
+// true if the handler is to run now. A call of a removed object is left
+// to Remove. A call that arrived on a session that has ended since is not
+// run, as it could never be answered.
+func (o *Object) start(q *queuedCall) bool {
+	o.pmu.Lock()
+	_, ok := o.pending[q]
+	if !ok || o.removed.Load() {
+		o.pmu.Unlock()
+		return false
+	}
+	delete(o.pending, q)
+	o.pmu.Unlock()
+	if q.req.sess.isDead() {
+		o.c.budget.give(q.size)
+		q.req.closeCallerFD()
+		q.req.refuse(StatusNotFound) // counted as dropped
+		return false
+	}
+	return true
+}
+
+// take removes q from the pending calls; false if somebody else did.
 func (o *Object) take(q *queuedCall) bool {
 	o.pmu.Lock()
 	defer o.pmu.Unlock()
@@ -200,17 +231,17 @@ func (o *Object) take(q *queuedCall) bool {
 }
 
 // discardPending refuses every call that has not started. The replies are
-// queued on their sessions' outboxes.
+// queued on their sessions' outboxes when it returns, also if another
+// goroutine is discarding at the same time.
 func (o *Object) discardPending() {
 	o.pmu.Lock()
-	pending := o.pending
-	o.pending = nil
-	o.pmu.Unlock()
-	for q := range pending {
+	defer o.pmu.Unlock()
+	for q := range o.pending {
 		o.c.budget.give(q.size)
 		q.req.closeCallerFD()
 		q.req.refuse(StatusNotFound)
 	}
+	o.pending = nil
 }
 
 // ObjectOption configures an Object.
@@ -288,14 +319,29 @@ func (c *Conn) pinned(ctx context.Context, b *bound) (*session, uint32, error) {
 	}
 }
 
-// removeBound removes the entity's object if it is registered on s.
+// removeBound removes the entity's object if it is registered on s; the
+// operation lock of the entity is held. The binding is kept if the object
+// may still be there, so that the removal can be tried again.
 func (c *Conn) removeBound(ctx context.Context, s *session, b *bound) error {
 	id, ok := b.idOn(s)
-	b.clear()
 	if !ok {
 		return nil
 	}
-	return c.removeObject(ctx, s, id)
+	err := c.removeObject(ctx, s, id)
+	if !leftBehind(err) {
+		b.clear()
+	}
+	return err
+}
+
+// removeAnywhere removes the entity's object from the live session it is
+// registered on, which may still be being restored.
+func (c *Conn) removeAnywhere(ctx context.Context, b *bound) error {
+	v := b.p.Load()
+	if v == nil || v.s.isDead() {
+		return nil
+	}
+	return c.removeBound(ctx, v.s, b)
 }
 
 // Path returns the object path.
@@ -314,7 +360,7 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 	if !validName(path) || strings.HasSuffix(path, "*") {
 		return nil, opError("add object", path, "", ErrInvalidName)
 	}
-	o := &Object{c: c, path: path, methods: make(map[string]*Method, len(methods))}
+	o := &Object{c: c, path: path, methods: make(map[string]*Method, len(methods)), op: newCtxMutex()}
 	sig := make(blobmsg.Table, 0, len(methods))
 	for i := range methods {
 		m := &methods[i]
@@ -350,22 +396,56 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 		}
 	}()
 
-	err = c.registration(ctx, func(s *session) error {
-		id, err := c.addObject(ctx, s, path, o.sig, true, o)
-		if err != nil {
-			return err
-		}
-		o.bind.set(s, id)
-		c.reg.mu.Lock()
-		c.reg.objects[o] = struct{}{}
-		c.reg.mu.Unlock()
-		return nil
+	err = c.create(ctx, creation{
+		op: o.op,
+		run: func(ctx context.Context, s *session) error {
+			id, err := c.addObject(ctx, s, path, o.sig, true, o)
+			if err != nil {
+				return err
+			}
+			o.bind.set(s, id)
+			c.reg.mu.Lock()
+			c.reg.objects[o] = struct{}{}
+			c.reg.mu.Unlock()
+			return nil
+		},
+		abandon: o.withdraw,
+		undo: func(ctx context.Context, s *session) {
+			o.withdraw()
+			o.unpublish(ctx)
+		},
 	})
 	if err != nil {
 		return nil, opError("add object", path, "", err)
 	}
 	ok = true
 	return o, nil
+}
+
+// withdraw closes the object locally: no handler starts afterwards, calls
+// not started are refused and it is not restored. It does not block.
+func (o *Object) withdraw() {
+	o.removed.Store(true)
+	o.queue.close()
+	o.discardPending()
+	o.c.reg.mu.Lock()
+	delete(o.c.reg.objects, o)
+	o.c.reg.mu.Unlock()
+}
+
+// unpublish removes a withdrawn object from ubusd; o.op held.
+func (o *Object) unpublish(ctx context.Context) error {
+	v := o.bind.p.Load()
+	if v == nil || v.s.isDead() {
+		return nil
+	}
+	// The refusals must be on the wire first: ubusd drops replies of
+	// removed objects.
+	flushErr := v.s.flush(ctx)
+	if err := o.c.removeBound(ctx, v.s, &o.bind); err != nil {
+		return err
+	}
+	return flushErr
 }
 
 // Close withdraws the object from the bus, like Remove with the default
@@ -385,29 +465,18 @@ func (o *Object) CloseOnDone(ctx context.Context) {
 // discarded and answered with StatusNotFound, and no handler of the
 // object starts after Remove returns.
 //
+// ctx bounds only the wait. The removal at ubusd goes on after it ends,
+// and a further Remove waits for it and returns its result.
+//
 // Note for remote subscribers: after a reconnect the object is published
 // again under a new id and ubusd has dropped existing subscriptions to
 // it. Subscribers must subscribe again (this library does so
 // automatically for path subscriptions, as does libubus auto-subscribe).
 func (o *Object) Remove(ctx context.Context) error {
-	if o.removed.Swap(true) {
-		return nil
-	}
-	c := o.c
-	o.queue.close()
-	// Refuse the waiting calls first: ubusd drops replies of removed
-	// objects, so they must be on the wire before the removal.
-	o.discardPending()
-	ctx, cancel := c.withTimeout(ctx)
+	o.withdraw()
+	ctx, cancel := o.c.withTimeout(ctx)
 	defer cancel()
-	err := c.removal(ctx, func() { delete(c.reg.objects, o) }, func(s *session) error {
-		flushErr := s.flush(ctx)
-		if err := c.removeBound(ctx, s, &o.bind); err != nil {
-			return err
-		}
-		return flushErr
-	})
-	return opError("remove object", o.path, "", err)
+	return opError("remove object", o.path, "", o.c.remove(ctx, &o.rm, o.op, o.unpublish))
 }
 
 // Notify sends a notification to all subscribers without waiting for
@@ -727,19 +796,19 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 		return
 	}
 	run := func() {
-		if !o.take(q) {
-			return // discarded by Remove
-		}
-		defer c.budget.give(size)
 		if h := c.opts.hooks.afterTake; h != nil {
 			h()
 		}
-		if o.removed.Load() {
-			req.closeCallerFD()
-			req.refuse(StatusNotFound)
-			return
-		}
-		c.runHandler(method.Handler, req, data)
+		started := false
+		defer func() {
+			if started {
+				c.budget.give(size)
+			}
+		}()
+		c.runHandler(method.Handler, req, data, func() bool {
+			started = o.start(q)
+			return started
+		})
 	}
 	drop := func() {
 		if o.take(q) {
@@ -762,22 +831,30 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 	m.fd = nil // owned by the request now
 }
 
-// runHandler decodes the request data and runs h, then completes the
-// request unless it was deferred.
-func (c *Conn) runHandler(h Handler, req *Request, data []byte) {
+// runHandler decodes the request data and, if start allows it, runs h and
+// completes the request unless it was deferred. start is the last check
+// before the handler: after a false it has taken care of the request.
+func (c *Conn) runHandler(h Handler, req *Request, data []byte, start func() bool) {
 	defer req.closeCallerFD()
 	args, err := c.decoder.DecodeTable(data)
+	if !start() {
+		return
+	}
 	if err != nil {
-		req.Complete(StatusInvalidArgument)
+		req.refuse(StatusInvalidArgument)
 		return
 	}
 	req.Args = args
+	req.running.Store(true)
 	err = c.callHandler(h, req)
+	req.running.Store(false)
 	req.mu.Lock()
 	deferred := req.deferred
 	req.mu.Unlock()
 	if !deferred {
-		req.Complete(err)
+		if err := req.Complete(err); err != nil && !errors.Is(err, ErrAlreadyCompleted) {
+			c.stats.droppedReplies.Add(1)
+		}
 	}
 }
 
@@ -787,5 +864,5 @@ func (c *Conn) callHandler(h Handler, req *Request) (err error) {
 			err = fmt.Errorf("ubusio: handler panic: %v", p)
 		}
 	}()
-	return h(c.handlerCtx, req)
+	return h(context.WithValue(c.handlerCtx, handlerKey{}, req), req)
 }
