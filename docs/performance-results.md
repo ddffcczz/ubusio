@@ -1,9 +1,9 @@
 # Performance after fixes 1-3
 
 Status (2026-12-04): before and after comparison on the two physical
-boards of the [baseline](performance-baseline.md). Event receive on the
-MT7981 router is not resolved (see below): the run meant to localize it
-was cut off when the router stopped responding.
+boards of the [baseline](performance-baseline.md). The lower event receive
+median of the MT7981 recheck did not repeat in two further comparisons of
+36 rounds each (see below).
 
 ## Method
 
@@ -113,16 +113,26 @@ was cut off when the router stopped responding.
 ## Worse or unclear
 
 - **Events received/s, MT7981.** Full set: -6 %, ranges overlap. Recheck:
-  median 16.8k before, 10.1k after. The values of both clients form two
-  groups, about 7k-12k and 15k-20k; the share of runs above 13k was
-  11 of 21 before and 6 of 21 after in the recheck, and 4 of 7 and 2 of 7 in the full
-  set. libubus on the same board had 35 of 42 above 13k. A shift between
-  the groups would be a real loss for this client; it is neither shown
-  nor excluded. A comparison of three builds (before, after, after
-  without the buffered receive), events only, was started to tell: the
-  router stopped responding about 11 minutes into it and its results were
-  not collected. The cause of that is unknown, the load of the test is
-  not ruled out.
+  median 16.8k before, 10.1k after. The values of all clients form two
+  groups, about 7k-12k and 15k-20k, and the share of the groups changes
+  from session to session (libubus had 35 of 42 runs above 13k in the full
+  set). To tell chance from a loss, three builds (before, after, after
+  without the buffered receive) were compared twice, events only, 36 rounds
+  each in rotating order:
+
+  | Events received/s | Before | After | After, unbuffered receive |
+  |---|---:|---:|---:|
+  | run 1: median (rounds above 13k) | 12 299 (16) | 13 130 (18) | 12 237 (17) |
+  | run 2: median (rounds above 13k) | 13 895 (22) | 12 123 (17) | 12 628 (18) |
+  | 72 rounds: median (rounds above 13k) | 13 776 (38) | 12 823 (35) | 12 237 (35) |
+
+  Round by round, after minus before is -0.3k at the median (95 % bootstrap
+  interval -1.5k to +1.0k; after is higher in 32 of 72 rounds), after
+  minus unbuffered +0.6k (-1.8k to +1.7k). No loss is established; one
+  smaller than about a tenth is not excluded. In the same 72 rounds event
+  *send* rose by 0.9k/s at the median (0.7k to 1.0k, higher in 66 rounds).
+  An unrelated change of the router's network configuration near the end of
+  run 1 may have disturbed its last rounds.
 - Events received/s, Orange: -6 % in the full set and +6 % in the
   recheck, ranges overlap in both.
 - 64 KiB p99, MT7981: +62 % in the full set, +8 % in the recheck, ranges
@@ -154,7 +164,8 @@ above the figure it was derived from, the coefficient of variation of the
 recheck is 0.27-0.29, which would take about 1 300 runs for a 95 %
 interval of that width if the runs were independent samples of one
 distribution, and they are not: the median of the same old binary was
-13.2k in one session and 16.8k in the next.
+13.2k in one session and 16.8k in the next. The two 36-round comparisons
+put the median of the new client at 13.1k and 12.1k.
 
 ## Profiles after the fixes (MT7981)
 
