@@ -2,22 +2,54 @@
 
 ## Unreleased
 
-Verified on arm64: unit tests, compatibility tests (21 passed, none
-skipped) and two minute lifecycle and state transition stress runs on an
-OpenWrt 25.12.5 router against its ubusd. On a Debian 11 virtual machine
-(kernel 5.10): `compat/run.sh` with ubusd, the ubus CLI and libubus built
-from the 21.02 and 25.12 commits (unit tests passed, 21 compatibility
-tests passed for each release); the compatibility tests against the musl
-binaries of an OpenWrt 21.02.2 build (ubus and libubox unpatched), once
-and then ten times over (210 passed, none skipped); the unit tests with
-the race detector, three times with 1 and 4 CPUs; three minute lifecycle
-and state transition stress runs with the race detector. Not repeated for
-these changes: arm/v7 and amd64. No run on an OpenWrt 21.02 device.
+### Added
 
-- Fixes: `Shutdown` waits for a `Subscribe` (also `Conn.Subscribe`),
+- `Conn.Shutdown(ctx)`: graceful close. While draining, external calls and
+  new registrations fail with `ErrShuttingDown`, calls made with the
+  context of a running handler of the connection and requests in flight
+  complete, late requests are answered with `StatusNotFound`, nothing
+  reconnects, and the socket stays open until the drain ends. Results are
+  per caller: nil, the caller's own context error (wrapped; that caller
+  forces the close) or `ErrShutdownAborted`. `ErrShutdownInHandler` for a
+  handler context of the same connection.
+- File descriptor passing (SCM_RIGHTS): `Conn.CallFD`/`CallIDFD` send a
+  descriptor with a call and return the one attached to the final status;
+  `Request.TakeFD` and `Request.SetReplyFD` on the handler side.
+  Descriptors are tracked and closed on every drop path and on
+  `Conn.Close`. The receive path reads message headers with `recvmsg`
+  (about 10% per small message in a loopback benchmark). Covered by
+  `TestCompatFD` and `TestCompatFDGo` against the real ubusd.
+- `Conn.Monitor`: support for the ubus monitor interface (`ubus monitor`):
+  typed `MonitorEvent`s with decoded message attributes, filters, bounded
+  queue with drop counting (`Monitor.Dropped`,
+  `Stats.DroppedMonitorMessages`), detection of reports lost by ubusd
+  (`Monitor.Missed`), restoration after reconnect. Needs root. Protocol
+  notes in docs/monitor.md. Covered by
+  `TestCompatMonitor` against the real ubusd.
+
+### Changed (behaviour differs from v0.1.2)
+
+- The connection lifecycle was redesigned: only one connection attempt at
+  a time (in reconnect mode only the background loop dials), `Close`
+  interrupts any blocked I/O and never waits for registration locks,
+  replies owed by the library go through a bounded per-session queue
+  (`Stats.DroppedReplies`), `Object.Remove` honours its context and
+  refuses calls not started before removing the object.
+- `Objects` and wildcard `Lookup` are bounded by `WithReplyLimits` like call
+  results (`ErrTooManyReplies`; `Objects` returns the objects received so
+  far). Systems with more than 1024 objects need higher limits.
+- A registration closed by its owner leaves `RestoreStatus` and is not
+  restored.
+- Closing a listener, subscriber, monitor or object discards its queued,
+  not yet started work and returns its budget; `Conn.Close` does the same
+  for everything queued, also behind a running handler.
+
+### Fixed (including corrections to the additions above made before any release)
+
+- `Shutdown` waits for a `Subscribe` (also `Conn.Subscribe`),
   `Watch` or `SubscribeID` under way instead of closing the connection
   under it.
-- Fixes: no callback (event, monitor, `OnSubscribers`,
+- No callback (event, monitor, `OnSubscribers`,
   `OnTargetRemoved`) begins any more once the connection was closed by
   force; `CallFD` and `TakeFD` do not return a descriptor that such a
   close has already closed; before closing, a drain waits for ubusd to
@@ -45,81 +77,55 @@ these changes: arm/v7 and amd64. No run on an OpenWrt 21.02 device.
   end, and the caller's deadline can extend a registration or removal but
   never cut it short, also with `WithRequestTimeout(0)`. A refused
   `add_object` leaves no route to an id that preceded the refusal.
-- Tests: the check for leaked goroutines no longer depends on the name of
-  the checkout directory; added tests of racing state transitions with
-  hanging handlers, of starts during `Close`, of the round trip that ends
-  a drain and of the atomicity of the admission gate.
-- `Conn.Shutdown(ctx)`: graceful close. While draining, external calls and
-  new registrations fail with `ErrShuttingDown`, calls made with the
-  context of a running handler of the connection and requests in flight
-  complete, late requests are answered with `StatusNotFound`, nothing
-  reconnects, and the socket stays open until the drain ends. Results are
-  per caller: nil, the caller's own context error (wrapped; that caller
-  forces the close) or `ErrShutdownAborted`. `ErrShutdownInHandler` for a
-  handler context of the same connection.
-- The connection lifecycle was redesigned: only one connection attempt at
-  a time (in reconnect mode only the background loop dials), `Close`
-  interrupts any blocked I/O and never waits for registration locks,
-  replies owed by the library go through a bounded per-session queue
-  (`Stats.DroppedReplies`), `Object.Remove` honours its context and
-  refuses calls not started before removing the object.
-- Integration tests runnable on a target without Docker
-  (`compat/bundle.sh`, `compat/run-on-target.sh`); the libubus peer is
-  optional. Lifecycle stress (`make stress`, short run in `scripts/ci.sh`)
-  and an API comparison with the last release (`make apidiff`).
-
-- Fixes: reply limits apply to listings only (not to the lookup of an exact
+- Reply limits apply to listings only (not to the lookup of an exact
   path or the calls using it); `Stats` reports `FDsLost`; oversized
   MONITOR messages are accepted only while a monitor is registered on the
   session; `CallFD` returns no file with `ErrFDLost`.
-
-- `Objects` and wildcard `Lookup` are bounded by `WithReplyLimits` like call
-  results (`ErrTooManyReplies`; `Objects` returns the objects received so
-  far). Systems with more than 1024 objects need higher limits.
-- A registration closed by its owner leaves `RestoreStatus` and is not
-  restored.
-- Closing a listener, subscriber, monitor or object discards its queued,
-  not yet started work and returns its budget; `Conn.Close` does the same
-  for everything queued, also behind a running handler.
-
-- docs/size.md and scripts/size.sh: binary size analysis. ubusio adds
-  about 330 KB to a Go program that already links net and fmt; the rest of
-  a standalone client is the Go runtime, net and fmt. No code change.
-
 - Monitor: reports use at most a quarter of the memory budget; reports
   up to 1 MiB are accepted even with a smaller `WithMaxMessageSize`; a
   registration whose reply is lost is removed again; handler panics are
   recovered; repeated `MonitorTypes` options add up.
-
 - Descriptors that nobody asked for are closed on arrival and a request
   keeps at most one (a hostile object owner could make a process hold
   thousands by flooding statuses). Lost ancillary data is counted
   (`Stats.FDsLost`) and reported by `CallFD` as `ErrFDLost`. Documented
   that received descriptors are untrusted.
 
-- Benchmark harness against libubus (`make bench`, `compat/bench.sh`,
-  `compat/benchgo`, `compat/benchc.c`, docs/benchmarks.md). Not run yet:
-  no Linux host or Docker was available; the report has no numbers.
+### Tests, tooling and documentation
 
+- Tests: the check for leaked goroutines no longer depends on the name of
+  the checkout directory; added tests of racing state transitions with
+  hanging handlers, of starts during `Close`, of the round trip that ends
+  a drain and of the atomicity of the admission gate.
+- Integration tests runnable on a target without Docker
+  (`compat/bundle.sh`, `compat/run-on-target.sh`); the libubus peer is
+  optional. Lifecycle stress (`make stress`, short run in `scripts/ci.sh`)
+  and an API comparison with the last release (`make apidiff`).
+- Benchmark harness against libubus (`make bench`, `compat/bench.sh`,
+  `compat/benchgo`, `compat/benchc.c`) and first results, measured on a
+  virtual machine only, not on router hardware
+  (docs/benchmarks.md). `compat/bundle.sh` also builds the benchmark, and
+  `compat/bench-on-target.sh` runs it on a target.
 - CI prints statement coverage per package and in total (without the
   test-only `internal/fakeubusd` and the benchmark driver) and fails below minimums set in
   `scripts/ci.sh`.
+- docs/size.md and scripts/size.sh: binary size analysis. ubusio adds
+  about 330 KB to a Go program that already links net and fmt; the rest of
+  a standalone client is the Go runtime, net and fmt. No code change.
 
-- File descriptor passing (SCM_RIGHTS): `Conn.CallFD`/`CallIDFD` send a
-  descriptor with a call and return the one attached to the final status;
-  `Request.TakeFD` and `Request.SetReplyFD` on the handler side.
-  Descriptors are tracked and closed on every drop path and on
-  `Conn.Close`. The receive path reads message headers with `recvmsg`
-  (about 10% per small message in a loopback benchmark). Covered by
-  `TestCompatFD` and `TestCompatFDGo` against the real ubusd.
+### Verification
 
-- `Conn.Monitor`: support for the ubus monitor interface (`ubus monitor`):
-  typed `MonitorEvent`s with decoded message attributes, filters, bounded
-  queue with drop counting (`Monitor.Dropped`,
-  `Stats.DroppedMonitorMessages`), detection of reports lost by ubusd
-  (`Monitor.Missed`), restoration after reconnect. Needs root. Protocol
-  notes in docs/monitor.md. Covered by
-  `TestCompatMonitor` against the real ubusd.
+Verified on arm64: unit tests, compatibility tests (21 passed, none
+skipped) and two minute lifecycle and state transition stress runs on an
+OpenWrt 25.12.5 router against its ubusd. On a Debian 11 virtual machine
+(kernel 5.10): `compat/run.sh` with ubusd, the ubus CLI and libubus built
+from the 21.02 and 25.12 commits (unit tests passed, 21 compatibility
+tests passed for each release); the compatibility tests against the musl
+binaries of an OpenWrt 21.02.2 build (ubus and libubox unpatched), once
+and then ten times over (210 passed, none skipped); the unit tests with
+the race detector, three times with 1 and 4 CPUs; three minute lifecycle
+and state transition stress runs with the race detector. Not repeated for
+these changes: arm/v7 and amd64. No run on an OpenWrt 21.02 device.
 
 ## v0.1.2 (2026-12-02)
 

@@ -24,6 +24,14 @@ every package also run on each architecture.
 The C side is built natively; test binaries for other architectures run
 under qemu-user, talking to the native daemon over the unix socket.
 
+## On a target
+
+`bundle.sh` cross compiles the tests and both benchmark clients into a
+directory which is copied to the target. There, `./run-on-target.sh` runs
+the compatibility tests and `./bench-on-target.sh` measures the benchmark
+scenarios with both clients against the target's own ubusd, runs the
+tests, and writes `report.md` with a description of the stand.
+
 ## Running
 
 On any Linux host with git, cmake, a C compiler, pkg-config, json-c

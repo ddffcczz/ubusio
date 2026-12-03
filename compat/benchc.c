@@ -19,6 +19,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 #include <libubox/blobmsg.h>
@@ -75,6 +77,62 @@ static void latency(const char *scenario, const char *variant, double *s, int n)
 	emit(scenario, variant, "mean_us", sum / n);
 	emit(scenario, variant, "p50_us", s[n / 2]);
 	emit(scenario, variant, "p99_us", s[n * 99 / 100]);
+}
+
+/* cpu_us is the user and system time this process has used so far. */
+static double cpu_us(void)
+{
+	struct rusage u;
+
+	if (getrusage(RUSAGE_SELF, &u))
+		die("getrusage");
+	return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e6 +
+	       u.ru_utime.tv_usec + u.ru_stime.tv_usec;
+}
+
+struct mem {
+	long rss, pss; /* pss < 0: rss is the approximate VmRSS */
+};
+
+/* mem_kb is the resident (Rss) and proportional (Pss) set size of this
+ * process, summed from the page tables. A kernel without
+ * /proc/<pid>/smaps_rollup (CONFIG_PROC_PAGE_MONITOR) only gives the
+ * approximate VmRSS, which is reported under its own name. */
+static struct mem mem_kb(void)
+{
+	char line[256];
+	FILE *f = fopen("/proc/self/smaps_rollup", "r");
+	struct mem m = { 0, 0 };
+	int exact = f != NULL;
+
+	if (!f) {
+		f = fopen("/proc/self/status", "r");
+		m.pss = -1;
+	}
+	if (!f)
+		die("cannot read memory figures");
+	while (fgets(line, sizeof(line), f)) {
+		if (exact) {
+			sscanf(line, "Rss: %ld", &m.rss);
+			sscanf(line, "Pss: %ld", &m.pss);
+		} else {
+			sscanf(line, "VmRSS: %ld", &m.rss);
+		}
+	}
+	fclose(f);
+	if (!m.rss)
+		die("no memory figures");
+	return m;
+}
+
+static void emit_mem(const char *scenario, const char *variant, long rss, long pss)
+{
+	if (pss < 0) {
+		emit(scenario, variant, "client_vmrss_kb_sum", rss);
+		return;
+	}
+	emit(scenario, variant, "client_rss_kb_sum", rss);
+	emit(scenario, variant, "client_pss_kb_sum", pss);
 }
 
 static void resources(const char *scenario)
@@ -165,47 +223,109 @@ static void call_conc(void)
 	size_t k;
 
 	for (k = 0; k < sizeof(counts) / sizeof(counts[0]); k++) {
-		int n = counts[k], i, fds[2];
-		long total = 0;
+		int n = counts[k], i, fds[2], mems[2], ready[2], start[2], measure[2], leave[2];
+		struct { long count; double cpu; } r;
+		struct mem m;
+		long total = 0, rss = 0, pss = 0;
+		double cpu = 0;
+		char end;
 
-		if (pipe(fds))
+		if (pipe(fds) || pipe(mems) || pipe(ready) || pipe(start) || pipe(measure) ||
+		    pipe(leave))
 			die("pipe");
 		for (i = 0; i < n; i++) {
-			if (fork() == 0) {
+			pid_t pid = fork();
+
+			if (pid < 0)
+				die("fork");
+			if (pid == 0) {
+				/* A child closes every pipe it has written to, so
+				 * that the parent sees the end of the file, and not
+				 * a hang, when another child dies before writing. */
+				close(fds[0]);
+				close(mems[0]);
+				close(ready[0]);
+				close(start[1]);
+				close(measure[1]);
+				close(leave[1]);
 				struct ubus_context *c = dial();
 				uint32_t id = lookup(c, "compat.c");
 				long count = 0;
-				double t0;
+				double t0, c0;
 
-				/* Time from after the connection is set up, like the
-				 * Go side, which dials before it starts the clock. */
+				/* The load starts when every caller is connected, like
+				 * on the Go side, which dials before it starts the
+				 * clock. */
 				build_payload(1);
+				if (write(ready[1], "r", 1) != 1)
+					_exit(1);
+				close(ready[1]);
+				if (read(start[0], &end, 1) != 0)
+					_exit(1);
+				c0 = cpu_us();
 				t0 = now_us();
 				while (now_us() - t0 < 2e6) {
 					call_echo(c, id);
 					count++;
 				}
-				if (write(fds[1], &count, sizeof(count)) != sizeof(count))
+				r.count = count;
+				r.cpu = cpu_us() - c0;
+				if (write(fds[1], &r, sizeof(r)) != sizeof(r))
+					_exit(1);
+				close(fds[1]);
+				/* Memory is read while all callers are alive and
+				 * connected: wait until every load window is over,
+				 * and stay until every one has been read. */
+				if (read(measure[0], &end, 1) != 0)
+					_exit(1);
+				m = mem_kb();
+				if (write(mems[1], &m, sizeof(m)) != sizeof(m))
+					_exit(1);
+				close(mems[1]);
+				if (read(leave[0], &end, 1) != 0)
 					_exit(1);
 				_exit(0);
 			}
 		}
-		for (i = 0; i < n; i++) {
-			long count = 0;
-
-			if (read(fds[0], &count, sizeof(count)) != sizeof(count))
-				die("child failed");
-			total += count;
-			wait(NULL);
-		}
-		close(fds[0]);
+		close(ready[1]);
 		close(fds[1]);
+		close(mems[1]);
+		for (i = 0; i < n; i++)
+			if (read(ready[0], &end, 1) != 1)
+				die("child did not start");
+		close(start[1]);
+		for (i = 0; i < n; i++) {
+			if (read(fds[0], &r, sizeof(r)) != sizeof(r))
+				die("child failed");
+			total += r.count;
+			cpu += r.cpu;
+		}
+		close(measure[1]);
+		for (i = 0; i < n; i++) {
+			if (read(mems[0], &m, sizeof(m)) != sizeof(m))
+				die("child failed");
+			rss += m.rss;
+			pss = m.pss < 0 ? -1 : pss + m.pss;
+		}
+		close(leave[1]);
+		for (i = 0; i < n; i++)
+			wait(NULL);
+		close(measure[0]);
+		close(leave[0]);
+		close(ready[0]);
+		close(start[0]);
+		close(fds[0]);
+		close(mems[0]);
 		{
 			char v[16];
 
 			snprintf(v, sizeof(v), "%d", n);
-			/* Every caller ran for 2 s of its own. */
+			/* Every caller ran for 2 s, from a common start. */
 			emit("call_conc", v, "calls_per_s", total / 2.0);
+			emit("call_conc", v, "client_cpu_us_per_call", cpu / total);
+			emit("call_conc", v, "client_cpu_cores", cpu / 2e6);
+			/* One process per caller: shared pages count once in each. */
+			emit_mem("call_conc", v, rss, pss);
 		}
 	}
 }
@@ -301,6 +421,10 @@ static struct ubus_object ping_obj = {
 	.methods = ping_methods, .n_methods = 1,
 };
 
+/* libubus publishes the name of an object only when it has a type, so the
+ * objects of the listing scenario get one without methods. */
+static struct ubus_object_type list_type = { .name = "bench.list" };
+
 static pid_t spawn_server(int n_empty, double *register_us)
 {
 	int fds[2];
@@ -314,6 +438,8 @@ static pid_t spawn_server(int n_empty, double *register_us)
 		double t = now_us(), took;
 		int i;
 
+		/* Do not outlive a client that gave up. */
+		prctl(PR_SET_PDEATHSIG, SIGKILL);
 		uloop_init();
 		ubus_add_uloop(c);
 		if (n_empty) {
@@ -323,6 +449,7 @@ static pid_t spawn_server(int n_empty, double *register_us)
 
 				snprintf(name, 32, "bench.list.%04d", i);
 				o->name = name;
+				o->type = &list_type;
 				if (ubus_add_object(c, o))
 					die("add_object failed");
 			}
@@ -420,11 +547,61 @@ static void cold_start(void)
 	latency("cold_start", "connect+lookup+call", s, 300);
 }
 
+/* idle measures a connected client that has made one call and then waits. */
+static void idle(void)
+{
+	struct ubus_context *c = dial();
+
+	build_payload(1);
+	call_echo(c, lookup(c, "compat.c"));
+	sleep(2);
+	{
+		struct mem m = mem_kb();
+
+		emit_mem("idle", "-", m.rss, m.pss);
+	}
+	resources("idle");
+	ubus_free(c);
+}
+
+/* once is what one run of a short lived client does. */
+static void once(void)
+{
+	struct ubus_context *c = dial();
+
+	build_payload(1);
+	call_echo(c, lookup(c, "compat.c"));
+	ubus_free(c);
+}
+
+/* cold_exec times whole processes: start, connect, lookup, call, exit. */
+static void cold_exec(void)
+{
+	double s[300];
+	int i;
+
+	for (i = 0; i < 300; i++) {
+		double t = now_us();
+		int status;
+		pid_t pid = fork();
+
+		if (pid == 0) {
+			execl("/proc/self/exe", "benchc", sock, "once", (char *)NULL);
+			_exit(127);
+		}
+		if (pid < 0 || waitpid(pid, &status, 0) != pid || status)
+			die("client process failed");
+		s[i] = now_us() - t;
+	}
+	latency("cold_exec", "process", s, 300);
+}
+
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(void); } all[] = {
-		{ "call_seq", call_seq }, { "call_conc", call_conc }, { "events", events },
+		{ "idle", idle }, { "call_seq", call_seq }, { "call_conc", call_conc }, { "events", events },
 		{ "object", object }, { "lookup_list", lookup_list }, { "cold_start", cold_start },
+		{ "cold_exec", cold_exec },
 	};
 	size_t k;
 	int i;
@@ -434,6 +611,10 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	sock = argv[1];
+	if (argc == 3 && !strcmp(argv[2], "once")) {
+		once();
+		return 0;
+	}
 	for (k = 0; k < sizeof(all) / sizeof(all[0]); k++) {
 		int want = argc == 2;
 

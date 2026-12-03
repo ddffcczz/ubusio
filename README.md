@@ -192,25 +192,60 @@ More in [example_test.go](example_test.go) and the package documentation.
 
 ## Compatibility
 
-Verified with the compatibility bench (Go test binaries for arm64,
-arm/v7 and amd64 against ubusd, the ubus CLI and libubus built from the
-upstream commits each release packages). The changes listed as Unreleased
-have been verified on arm64 only: 25.12.5 on a router
-(`compat/bundle.sh`), 21.02 and 25.12 on a Debian 11 virtual machine
-(`compat/run.sh`), 21.02.2 there also with the musl binaries of a firmware
-build; not on a 21.02 device:
+Targets are OpenWrt 25.12 and 21.02, default socket
+`/var/run/ubus/ubus.sock`. 19.07 and older (`/var/run/ubus.sock`, tried as
+a fallback) are not targeted.
 
-| OpenWrt release | Default socket path | State |
-|---|---|---|
-| 25.12 | `/var/run/ubus/ubus.sock` | verified |
-| 21.02 | `/var/run/ubus/ubus.sock` | verified |
-| 19.07 and older | `/var/run/ubus.sock` (fallback) | not targeted |
+What was run where. "Current" is the code listed as Unreleased in
+[CHANGELOG.md](CHANGELOG.md). Only the first row is physical hardware.
+
+| Environment | ubusd, ubus CLI, libubus | Arch | Code | Result |
+|---|---|---|---|---|
+| Physical router, MediaTek MT7981, OpenWrt 25.12.5; private instances of its `ubusd` (`compat/bundle.sh`) | 25.12.5, as installed | arm64 | current | 21 compatibility tests, unit tests and 2 minute stress runs passed (no race detector) |
+| Virtual machine, Debian 11, kernel 5.10 (`compat/run.sh`) | 21.02 and 25.12, built from the upstream commits | arm64 | current | 21 compatibility tests passed for each; unit tests passed |
+| The same virtual machine | musl binaries of an OpenWrt 21.02.2 build | arm64 | current | 21 compatibility tests passed, also ten times over |
+| GitHub Actions, in-process stand-in instead of `ubusd` | none | amd64 | current | unit tests with the race detector passed |
+| Compatibility bench in software, foreign architectures under qemu-user | 21.02 and 25.12, built from the upstream commits | arm64, arm/v7, amd64 | v0.1.1 | passed (without the later scenarios, e.g. file descriptors and monitor) |
+| Physical OpenWrt 21.02 device | | | current | **not run** |
+| Real `ubusd` on arm/v7 or amd64 | | | current | **not run** |
+| mips, mipsle | | | current | cross-compiled and vetted only, not run |
 
 Details per feature: [docs/compatibility.md](docs/compatibility.md).
 
 Go: the module declares `go 1.23`. Binaries are meant to be cross-compiled
 on a build host with `CGO_ENABLED=0`; the Go version shipped in a router
 SDK does not matter.
+
+## Benchmarks
+
+Against libubus on a **virtual machine, not router hardware** (Debian 11,
+kernel 5.10, arm64, 4 virtual CPUs; ubusd and libubus of OpenWrt 21.02
+built on it), 2026-12-03, median [lowest - highest] of 7 runs:
+
+| Metric | libubus | ubusio |
+|---|---:|---:|
+| Call latency p50, µs | 71.9 [71.0 - 78.6] | 89.6 [88.9 - 94.8] |
+| Call latency p99, µs | 155 [152 - 701] | 203 [182 - 211] |
+| Calls/sec, 1 client | 13 914 [13 292 - 14 678] | 10 982 [10 464 - 11 560] |
+| Calls/sec, 8 clients | 100 610 [98 787 - 106 756] | 112 683 [98 715 - 113 860] |
+| Calls/sec, 64 clients | 164 682 [161 722 - 167 239] | 183 561 [175 016 - 191 058] |
+| Event throughput, send, events/s | 24 010 [23 591 - 24 241] | 23 963 [23 578 - 24 693] |
+| Event throughput, receive, events/s | 22 958 [22 258 - 25 289] | 25 491 [25 295 - 28 236] |
+| Idle RSS / PSS, KiB | 1 212 [1 124 - 1 292] / 257 [253 - 258] | 7 092 [7 084 - 7 096] / 7 088 [7 080 - 7 092] |
+| RSS / PSS after load, 1 client, KiB | 1 116 [1 100 - 1 180] / 206 [204 - 209] | 10 004 [9 480 - 11 704] / 10 000 [9 476 - 11 700] |
+| RSS / PSS after load, 8 clients, KiB | 8 892 [8 752 - 9 344] / 1 246 [1 220 - 1 254] | 11 116 [10 216 - 11 856] / 11 112 [10 212 - 11 852] |
+| RSS / PSS after load, 64 clients, KiB | 71 268 [70 456 - 74 688] / 7 834 [7 769 - 8 040] | 13 012 [11 224 - 13 412] / 13 008 [11 220 - 13 408] |
+| Client CPU, 1 client: cores / µs per call | 0.31 [0.31 - 0.32] / 22.3 [21.5 - 23.9] | 0.94 [0.93 - 0.96] / 85.8 [83.0 - 90.1] |
+| Client CPU, 8 clients: cores / µs per call | 1.52 [1.49 - 1.53] / 15.1 [14.0 - 15.4] | 1.90 [1.82 - 1.90] / 16.8 [16.6 - 18.4] |
+| Client CPU, 64 clients: cores / µs per call | 1.58 [1.58 - 1.59] / 9.59 [9.47 - 9.80] | 1.92 [1.91 - 1.93] / 10.4 [9.98 - 11.0] |
+| Cold start in a running process (connect, lookup, call), p50 / p99, µs | 154 [152 - 157] / 187 [179 - 207] | 182 [145 - 185] / 253 [239 - 427] |
+| Cold start of a whole process, p50 / p99, µs | 377 [375 - 387] / 465 [437 - 487] | 648 [589 - 652] / 769 [744 - 941] |
+
+Nothing has been measured on physical hardware. Method, commands, the
+25.12 table, raw report and caveats (RSS counts shared pages in every
+process; the 8 and 64 client rows compare one Go process with as many C
+processes; the Go client does more work per call, and the C programs use
+the glibc of the machine): [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Development
 
