@@ -125,6 +125,22 @@ func (r *reconnector) release() {
 	r.wg.Done()
 }
 
+// releaseDialed returns the token Dial held. A session lost before that
+// found the token taken, so the reconnect loop is started here.
+func (r *reconnector) releaseDialed(c *Conn) {
+	r.mu.Lock()
+	c.mu.Lock()
+	lost := c.everConnected && c.link != linkUp
+	c.mu.Unlock()
+	r.running = false
+	if lost && c.opts.reconnect != nil {
+		r.startLocked(c, false)
+	}
+	r.broadcast()
+	r.mu.Unlock()
+	r.wg.Done()
+}
+
 // connectNow returns a live session, waiting for the background loop in
 // reconnect mode (starting it if needed) or connecting itself in lazy
 // mode.

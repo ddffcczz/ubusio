@@ -75,6 +75,9 @@ func (c *Conn) invocationOf(ctx context.Context) *Request {
 
 // testHooks let tests stop the library at precise points.
 type testHooks struct {
+	// dialed runs in Dial after the connection attempt, before the
+	// reconnector's token is returned.
+	dialed func(c *Conn)
 	// beforeInstall runs after a restore, before the new session is
 	// installed.
 	beforeInstall func()

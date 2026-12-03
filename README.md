@@ -105,7 +105,8 @@ More in [example_test.go](example_test.go) and the package documentation.
   all, `CallEach` streams them, `CallInto` decodes into a struct. A path
   ending in `*` must match exactly one object (`ErrMultipleObjects`
   otherwise); `Objects` lists matches. Requests without a context
-  deadline get a default timeout (30 s), and every socket write is
+  deadline get a default timeout (30 s; it does not bound the wait for a
+  new connection in notifications and registrations), and every socket write is
   bounded by a write timeout (10 s) so a stuck ubusd cannot block
   goroutines.
 - **Errors** are `*ubusio.Error` wrapping a `Status` or one of the `Err*`

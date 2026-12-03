@@ -718,8 +718,11 @@ func TestCloseInterruptsBlockedIO(t *testing.T) {
 		within(t, quick, "Close", func() { c.Close() })
 		succeeded := 0
 		for i := 0; i < 4; i++ {
-			if recvErr(t, errChan(errs), "writer") == nil {
+			switch err := recvErr(t, errChan(errs), "writer"); {
+			case err == nil:
 				succeeded++
+			case !errors.Is(err, ErrClosed):
+				t.Error(err)
 			}
 		}
 		// The daemon was already waiting for one message when it paused.
@@ -1077,4 +1080,25 @@ func TestFDLostClosesReceivedFile(t *testing.T) {
 		t.Fatal(f, err)
 	}
 	closedProbe(t, r, w)
+}
+
+// A session lost while Dial still holds the reconnector's token is
+// reconnected without waiting for a request.
+func TestLossDuringDialReconnects(t *testing.T) {
+	srv := startServer(t)
+	hooks := withHooks(testHooks{dialed: func(c *Conn) {
+		s := c.sessionNow()
+		s.nc.Close()
+		<-s.readerDone
+	}})
+	c, err := Dial(ctxT(t), WithSocketPath(srv.Path()), hooks,
+		WithReconnect(ExponentialBackoff(time.Millisecond, time.Millisecond)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	waitFor(t, func() bool {
+		s, _ := c.liveSession()
+		return s != nil
+	})
 }

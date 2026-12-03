@@ -392,6 +392,7 @@ func TestTrackerGateAtomic(t *testing.T) {
 				for tr.tryAdd() {
 					admitted.Add(1)
 					tr.done()
+					runtime.Gosched()
 				}
 			}()
 		}

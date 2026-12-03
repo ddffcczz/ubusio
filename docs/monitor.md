@@ -68,7 +68,9 @@ Every call argument and reply on the bus is visible to a monitor.
   listeners. Local drops: `Monitor.Dropped`, `Stats.DroppedMonitorMessages`.
   Reports lost by ubusd: `Monitor.Missed` (sequence gaps).
 - Reports waiting for the handler use at most a quarter of the connection's
-  memory budget (room for one maximum-size message at least); the rest are
+  memory budget, raised to hold one maximum-size message (1 MiB + 64 KiB)
+  if that is at most half of the budget; with a budget under about 2.1 MiB
+  the largest reports are therefore dropped. The rest are
   dropped and counted, so a flood of monitored traffic leaves room for
   calls. A monitor still shares the reader and the worker pool with the
   connection's other work: use a dedicated `Conn` for it. A panic in the

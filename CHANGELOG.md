@@ -89,7 +89,7 @@
   path or the calls using it); `Stats` reports `FDsLost`; oversized
   MONITOR messages are accepted only while a monitor is registered on the
   session; `CallFD` returns no file with `ErrFDLost`.
-- Monitor: reports use at most a quarter of the memory budget; reports
+- Monitor: reports use about a quarter of the memory budget (docs/monitor.md); reports
   up to 1 MiB are accepted even with a smaller `WithMaxMessageSize`; a
   registration whose reply is lost is removed again; handler panics are
   recovered; repeated `MonitorTypes` options add up.
@@ -98,6 +98,24 @@
   thousands by flooding statuses). Lost ancillary data is counted
   (`Stats.FDsLost`) and reported by `CallFD` as `ErrFDLost`. Documented
   that received descriptors are untrusted.
+- Requests being written when `Conn.Close` is called fail with
+  `ErrClosed` as documented, not with `ErrConnectionLost`.
+- A connection lost while `Dial` was still finishing is reconnected in the
+  background without waiting for the next request.
+
+### Known issues (also in v0.1.2)
+
+- The default request timeout does not bound the wait for a new
+  connection in `Notify`, `NotifyWait`, `AddObject`, `Listen`, `Monitor`,
+  `NewSubscriber`, `Subscribe`, `Watch` and `SubscribeID`; a second
+  subscription change of the same `Subscriber` waits for the first one
+  regardless of its own context. Pass contexts with deadlines.
+- If the context of `Subscribe` or `SubscribeID` ends after the request
+  was sent, the call fails but ubusd may keep the subscription:
+  notifications can reach the handler and `Unsubscribe` reports not found
+  until the `Subscriber` is closed.
+- `Subscribe` racing with the appearance of the object can report
+  `StatusNotFound` although the subscription is being made.
 
 ### Tests, tooling and documentation
 

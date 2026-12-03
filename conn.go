@@ -93,7 +93,10 @@ func Dial(ctx context.Context, opts ...Option) (*Conn, error) {
 	err := c.recon.take(c)
 	if err == nil {
 		err = c.dialFor(ctx)
-		c.recon.release()
+		if h := c.opts.hooks.dialed; h != nil {
+			h(c)
+		}
+		c.recon.releaseDialed(c)
 	}
 	if err != nil {
 		c.Close()
@@ -573,11 +576,26 @@ func (s *session) close(err error) {
 	}
 }
 
+// lostErr is what an operation that found the session ended reports:
+// ErrClosed after Conn.Close, else ErrConnectionLost.
+func (s *session) lostErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lostErrLocked()
+}
+
+func (s *session) lostErrLocked() error {
+	if s.err == ErrClosed {
+		return ErrClosed
+	}
+	return ErrConnectionLost
+}
+
 func (s *session) newRequest(match peerMatch, onReader func(*session, *message), until time.Time) (*request, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dead {
-		return nil, ErrConnectionLost
+		return nil, s.lostErrLocked()
 	}
 	for i := 0; i <= 0xffff; i++ {
 		s.nextSeq++
@@ -661,7 +679,7 @@ func (s *session) write(ctx context.Context, until time.Time, frame []byte, fd *
 	}
 	defer func() { <-s.wlock }()
 	if s.isDead() {
-		return ErrConnectionLost
+		return s.lostErr()
 	}
 	if err := expired(ctx, until); err != nil {
 		return err
@@ -689,7 +707,7 @@ func (s *session) write(ctx context.Context, until time.Time, frame []byte, fd *
 	}
 	if n > 0 {
 		s.close(ErrConnectionLost)
-		return ErrConnectionLost
+		return s.lostErr()
 	}
 	if cerr := expired(ctx, until); cerr != nil {
 		return cerr
@@ -702,7 +720,7 @@ func (s *session) write(ctx context.Context, until time.Time, frame []byte, fd *
 		return ErrWriteTimeout
 	}
 	s.close(ErrConnectionLost)
-	return ErrConnectionLost
+	return s.lostErr()
 }
 
 // lockWrite waits for the write lock.
@@ -715,7 +733,7 @@ func (s *session) lockWrite(ctx context.Context, until time.Time) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-s.deadCh:
-		return ErrConnectionLost
+		return s.lostErr()
 	}
 }
 

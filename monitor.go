@@ -202,8 +202,9 @@ func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...
 		o(m)
 	}
 	m.queue = newOrderedQueue(c.worker, c.opts.handlerQueue)
-	// A quarter of the connection budget, but room for one maximum-size
-	// message: a monitor sees traffic of all clients.
+	// A quarter of the connection budget, raised to one maximum-size
+	// message if that is at most half of it: a monitor sees traffic of
+	// all clients.
 	m.limit = c.budget.limit / 4
 	if min := int64(DefaultMaxMessageSize + readSlack); m.limit < min && min <= c.budget.limit/2 {
 		m.limit = min
