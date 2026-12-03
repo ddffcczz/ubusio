@@ -20,11 +20,12 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 **Pre-1.0.** The API may still change before v1.0.0. All features
 below are implemented and covered by unit tests against an in-process
 stand-in for ubusd. The unit and compatibility tests of the current tree
-pass on an OpenWrt 25.12.5 arm64 router against private instances of its
-ubusd, with its ubus CLI and libubus. The full bench across OpenWrt 21.02
-and 25.12 on arm64, arm/v7 and amd64 (see [compat/](compat/)) predates the
-changes listed as Unreleased in [CHANGELOG.md](CHANGELOG.md) and has not
-been repeated for them.
+pass on arm64: on an OpenWrt 25.12.5 router against private instances of
+its ubusd, with its ubus CLI and libubus, and on a Debian virtual machine
+against those of OpenWrt 21.02 and 25.12 (see [compat/](compat/)). It has
+not been run on an OpenWrt 21.02 device. The arm/v7 and amd64 runs of the
+bench predate the changes listed as Unreleased in
+[CHANGELOG.md](CHANGELOG.md) and have not been repeated for them.
 
 | Area | State |
 |---|---|
@@ -33,10 +34,10 @@ been repeated for them.
 | Exporting objects and method handlers | implemented |
 | Events: listen (patterns), send | implemented |
 | Subscriptions and notifications (both sides) | implemented |
-| File descriptor passing (SCM_RIGHTS) | implemented; real ubusd of 25.12.5 (arm64) verified, 21.02 not yet run |
-| Traffic monitor (`ubus monitor`, root only) | implemented; real ubusd of 25.12.5 (arm64) verified, 21.02 not yet run |
+| File descriptor passing (SCM_RIGHTS) | implemented; real ubusd of 25.12.5 and 21.02 (both arm64) verified |
+| Traffic monitor (`ubus monitor`, root only) | implemented; real ubusd of 25.12.5 and 21.02 (both arm64) verified |
 | Reconnect with restoration of objects, listeners and subscriptions | implemented |
-| Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/); current tree: 25.12.5 arm64; 21.02 last run before the Unreleased changes |
+| Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/); current tree: 25.12 and 21.02 on arm64 |
 
 ## Usage
 
@@ -193,9 +194,11 @@ More in [example_test.go](example_test.go) and the package documentation.
 
 Verified with the compatibility bench (Go test binaries for arm64,
 arm/v7 and amd64 against ubusd, the ubus CLI and libubus built from the
-upstream commits each release packages). The states below are those of
-that bench before the changes listed as Unreleased; since then only
-25.12.5 on arm64 has been verified, on a router (`compat/bundle.sh`):
+upstream commits each release packages). The changes listed as Unreleased
+have been verified on arm64 only: 25.12.5 on a router
+(`compat/bundle.sh`), 21.02 and 25.12 on a Debian 11 virtual machine
+(`compat/run.sh`), 21.02.2 there also with the musl binaries of a firmware
+build; not on a 21.02 device:
 
 | OpenWrt release | Default socket path | State |
 |---|---|---|

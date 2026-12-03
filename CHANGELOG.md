@@ -2,10 +2,17 @@
 
 ## Unreleased
 
-Verified: unit tests, compatibility tests (21 passed, none skipped) and two
-minute lifecycle and state transition stress runs on an OpenWrt 25.12.5
-arm64 router against its ubusd. Not repeated for these changes: the bench
-with OpenWrt 21.02, arm/v7 and amd64.
+Verified on arm64: unit tests, compatibility tests (21 passed, none
+skipped) and two minute lifecycle and state transition stress runs on an
+OpenWrt 25.12.5 router against its ubusd. On a Debian 11 virtual machine
+(kernel 5.10): `compat/run.sh` with ubusd, the ubus CLI and libubus built
+from the 21.02 and 25.12 commits (unit tests passed, 21 compatibility
+tests passed for each release); the compatibility tests against the musl
+binaries of an OpenWrt 21.02.2 build (ubus and libubox unpatched), once
+and then ten times over (210 passed, none skipped); the unit tests with
+the race detector, three times with 1 and 4 CPUs; three minute lifecycle
+and state transition stress runs with the race detector. Not repeated for
+these changes: arm/v7 and amd64. No run on an OpenWrt 21.02 device.
 
 - Fixes: `Shutdown` waits for a `Subscribe` (also `Conn.Subscribe`),
   `Watch` or `SubscribeID` under way instead of closing the connection
