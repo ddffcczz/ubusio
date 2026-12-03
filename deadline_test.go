@@ -160,26 +160,30 @@ func TestDefaultTimeoutBlockedWrite(t *testing.T) {
 // A write that had to wait leaves no deadline behind for later writes.
 func TestWriteAfterBlockedWrite(t *testing.T) {
 	srv := startServer(t)
-	c := dialT(t, srv, WithWriteTimeout(2*time.Second))
+	// The deadlines leave room for a slow run with the race detector.
+	c := dialT(t, srv, WithWriteTimeout(4*time.Second))
 	resume := srv.PauseRead()
 	big := blobmsg.Table{{Name: "s", Value: strings.Repeat("x", 900<<10)}}
 	res := make(chan error, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	go func() {
 		var err error
 		// More than the socket buffers hold.
-		for i := 0; i < 8 && err == nil; i++ {
+		for i := 0; i < 4 && err == nil; i++ {
 			err = c.Send(ctx, "big", big)
 		}
 		res <- err
 	}()
 	time.Sleep(200 * time.Millisecond)
+	if len(res) != 0 {
+		t.Fatal("the writes did not have to wait")
+	}
 	resume()
 	if err := recvErr(t, res, "sends"); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2500 * time.Millisecond) // past both deadlines of those writes
+	time.Sleep(4500 * time.Millisecond) // past both deadlines of those writes
 	for range 3 {
 		if err := c.Send(context.Background(), "small", nil); err != nil {
 			t.Fatal(err)
