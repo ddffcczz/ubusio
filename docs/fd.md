@@ -64,10 +64,14 @@ its final status; data replies cannot carry one.
   such messages and `CallFD` returns the reply with `ErrFDLost` and no file
   (a descriptor that did arrive is closed) when it was the final status. Kernels differ here (Linux flags `MSG_CTRUNC`; the
   receive buffer takes 32 descriptors, more are truncated).
-- The receive path reads the message header with `recvmsg` (needed to see
-  the ancillary data); bodies are read as before. Cost: about 10% more
-  per small message in a local loopback benchmark
-  (`BenchmarkReadFramePlain` vs `BenchmarkReadFrameFD`), no extra allocations.
+- On Linux the receive path takes up to 4096 bytes per `recvmsg` (needed
+  to see the ancillary data), so one receive can hold several messages;
+  the rest of a longer message is read exactly. A descriptor is given to
+  the last message that starts in the received data. This relies on two
+  properties of Linux unix stream sockets: a receive ends after the data a
+  descriptor was sent with, and ubusd writes each message with its own
+  `sendmsg`, with the descriptor on its first bytes. On other systems each
+  header is received on its own with `recvmsg` and the body read after it.
 - Platforms without `SCM_RIGHTS` (build tag `!unix`) compile; sending
   fails with `ErrFDUnsupported`.
 

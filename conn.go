@@ -767,7 +767,10 @@ func (s *session) readLoop() {
 		}
 		select {
 		case <-s.deadCh:
-			src.close() // nothing buffered survives the session
+			// Nothing buffered survives the session. A closed source
+			// fails: what follows on the socket is not aligned with a
+			// message any more.
+			src.close()
 		default:
 		}
 		h, body, fd, fdLost, err := src.next(s.c.opts.maxMessageSize, &s.bigMonitor)
@@ -870,6 +873,7 @@ type request struct {
 
 	mu    sync.Mutex // only the descriptor tracker is locked under it
 	queue []*message
+	datas int // data replies queued so far, taken ones included
 	bytes int
 	err   error
 	c     *Conn
@@ -916,10 +920,14 @@ func (r *request) push(m *message) (wake bool) {
 		}
 		r.queue = append(r.queue, m)
 		r.bytes += cost(m.size)
+		if typ == msgData {
+			r.datas++
+		}
 	}
 	// A single data reply can wait for the status that follows it; a
-	// second one fails the call at once.
-	wake = r.err != nil || typ != msgData || !r.single.Load() || len(r.queue) > 1
+	// second one fails the call at once, whether or not the caller has
+	// taken the first.
+	wake = r.err != nil || typ != msgData || !r.single.Load() || r.datas > 1
 	r.mu.Unlock()
 	return wake
 }

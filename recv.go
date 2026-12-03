@@ -17,7 +17,8 @@ type frameSource interface {
 	// ready reports whether next will return without waiting for the
 	// socket.
 	ready() bool
-	// close releases what was received but not returned.
+	// close releases what was received but not returned. A source that
+	// dropped received data returns only errors afterwards.
 	close()
 }
 
@@ -60,14 +61,18 @@ type bufferedSource struct {
 	// error.
 	recv func(p []byte) (n int, fd *os.File, lost bool, err error)
 	// rest reads the remainder of a long message.
-	rest io.Reader
-	hdr  [frameHeaderLen]byte
-	buf  [recvBufferSize]byte
-	r, w int // unconsumed data is buf[r:w]
-	anc  []ancillary
+	rest   io.Reader
+	hdr    [frameHeaderLen]byte
+	buf    [recvBufferSize]byte
+	r, w   int // unconsumed data is buf[r:w]
+	anc    []ancillary
+	closed bool
 }
 
 func (b *bufferedSource) next(maxSize int, bigMonitor *atomic.Bool) (header, []byte, *os.File, bool, error) {
+	if b.closed {
+		return header{}, nil, nil, false, net.ErrClosed
+	}
 	for b.w-b.r < frameHeaderLen {
 		if err := b.fill(); err != nil {
 			if err == io.EOF && b.w > b.r {
@@ -178,4 +183,5 @@ func (b *bufferedSource) close() {
 	}
 	b.anc = nil
 	b.r, b.w = 0, 0
+	b.closed = true
 }

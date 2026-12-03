@@ -16,8 +16,8 @@
   descriptor with a call and return the one attached to the final status;
   `Request.TakeFD` and `Request.SetReplyFD` on the handler side.
   Descriptors are tracked and closed on every drop path and on
-  `Conn.Close`. The receive path reads message headers with `recvmsg`
-  (about 10% per small message in a loopback benchmark). Covered by
+  `Conn.Close`. The receive path uses `recvmsg` (see Performance below
+  and docs/fd.md). Covered by
   `TestCompatFD` and `TestCompatFDGo` against the real ubusd.
 - `Conn.Monitor`: support for the ubus monitor interface (`ubus monitor`):
   typed `MonitorEvent`s with decoded message attributes, filters, bounded
@@ -43,6 +43,14 @@
 - Closing a listener, subscriber, monitor or object discards its queued,
   not yet started work and returns its budget; `Conn.Close` does the same
   for everything queued, also behind a running handler.
+- Performance: one timer per connection serves the default request
+  timeout instead of a context per call; a write deadline is set only for
+  a write that has to wait; on Linux one `recvmsg` takes several messages
+  and a caller is woken once for the replies it brought; NUL checks in
+  blobmsg decoding are faster. A call that takes one reply is woken for it
+  together with the final status: a single reply that cannot be decoded is
+  therefore reported when the status arrives (or the call times out), not
+  at once.
 
 ### Fixed (including corrections to the additions above made before any release)
 

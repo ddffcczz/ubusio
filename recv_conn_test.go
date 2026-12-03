@@ -7,6 +7,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,5 +163,103 @@ func TestSingleReplyWakeups(t *testing.T) {
 	}
 	if n := c.Stats().BufferedBytes; n != 0 {
 		t.Fatal("budget left taken:", n)
+	}
+}
+
+// A second reply wakes a single reply call also when the caller took the
+// first one before the second arrived.
+func TestSingleSecondReplyAfterFirstTaken(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv)
+	s, err := c.session(ctxT(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.newRequest(peerIs(5), nil, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.release()
+	r.single.Store(true)
+	data := func() *message { return &message{header: header{typ: msgData}, size: 8} }
+	if r.push(data()) {
+		t.Error("the first reply woke the caller")
+	}
+	if _, err := r.next(ctxT(t), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !r.push(data()) {
+		t.Error("the second reply did not wake the caller")
+	}
+}
+
+// A write that could not put a single byte on the wire reports why it
+// gave up and leaves the session usable.
+func TestBlockedWriteWithNothingSent(t *testing.T) {
+	release := make(chan struct{})
+	path := evilServer(t, func(*net.UnixConn) { <-release })
+	c, err := Dial(ctxT(t), WithSocketPath(path), WithRequestTimeout(0), WithWriteTimeout(200*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	defer close(release)
+	s, err := c.session(ctxT(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fill the socket to the last byte it takes.
+	s.wlock <- struct{}{}
+	junk := make([]byte, 64<<10)
+	for n := len(junk); n > 0; {
+		m, err := s.try.write(junk[:n])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m == 0 {
+			n /= 2
+		}
+	}
+	<-s.wlock
+
+	frame := junk[:128]
+	check := func(name string, want error, ctx context.Context, until time.Time) {
+		t.Helper()
+		if err := s.write(ctx, until, frame, nil); !errors.Is(err, want) {
+			t.Errorf("%s: got %v, want %v", name, err, want)
+		}
+		if s.isDead() {
+			t.Fatalf("%s: session lost", name)
+		}
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(50*time.Millisecond, cancel)
+	check("cancel", context.Canceled, canceled, time.Time{})
+	short, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelShort()
+	check("context deadline", context.DeadlineExceeded, short, time.Time{})
+	check("default timeout", context.DeadlineExceeded, context.Background(), time.Now().Add(50*time.Millisecond))
+	check("write timeout", ErrWriteTimeout, context.Background(), time.Time{})
+}
+
+// A source that dropped what it had received must not go on: the socket
+// continues in the middle of a message.
+func TestBufferedSourceClosed(t *testing.T) {
+	frame := frameOf(msgData, 1, 5, func(m *msgBuilder) { m.str(attrMethod, strings.Repeat("x", 64)) })
+	part := frame[:frameHeaderLen+8]
+	stream := bytes.NewReader(append(bytes.Clone(frame), frame...))
+	b := &bufferedSource{rest: stream}
+	b.recv = func(p []byte) (int, *os.File, bool, error) {
+		n, err := stream.Read(p[:min(len(p), len(part))])
+		return n, nil, false, err
+	}
+	if err := b.fill(); err != nil {
+		t.Fatal(err)
+	}
+	b.close()
+	var big atomic.Bool
+	if h, _, _, _, err := b.next(DefaultMaxMessageSize, &big); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("got header %+v and %v", h, err)
 	}
 }
