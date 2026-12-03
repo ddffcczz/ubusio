@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
 )
@@ -46,12 +47,12 @@ func (c *Conn) Lookup(ctx context.Context, path string) (uint32, error) {
 		return 0, opError("lookup", path, "", err)
 	}
 	defer done()
-	return c.lookupID(ctx, path)
+	return c.lookupID(ctx, time.Time{}, path)
 }
 
 // lookupID is Lookup for an operation that is already admitted.
-func (c *Conn) lookupID(ctx context.Context, path string) (uint32, error) {
-	objs, err := c.lookup(ctx, nil, path, false)
+func (c *Conn) lookupID(ctx context.Context, until time.Time, path string) (uint32, error) {
+	objs, err := c.lookup(ctx, until, nil, path, false)
 	if err != nil {
 		return 0, opError("lookup", path, "", err)
 	}
@@ -95,7 +96,7 @@ func (c *Conn) Objects(ctx context.Context, pattern string) ([]ObjectInfo, error
 		return nil, opError("lookup", pattern, "", err)
 	}
 	defer done()
-	objs, err := c.lookup(ctx, nil, pattern, true)
+	objs, err := c.lookup(ctx, time.Time{}, nil, pattern, true)
 	if err != nil {
 		if err == StatusNotFound {
 			return []ObjectInfo{}, nil
@@ -105,12 +106,12 @@ func (c *Conn) Objects(ctx context.Context, pattern string) ([]ObjectInfo, error
 	return objs, nil
 }
 
-func (c *Conn) lookup(ctx context.Context, s *session, path string, signatures bool) ([]ObjectInfo, error) {
+func (c *Conn) lookup(ctx context.Context, until time.Time, s *session, path string, signatures bool) ([]ObjectInfo, error) {
 	var objs []ObjectInfo
 	var perr error
 	var bytes int
 	listing := path == "" || strings.HasSuffix(path, "*")
-	err := c.do(ctx, exchange{typ: msgLookup, match: peerIs(0), sess: s, build: func(m *msgBuilder) error {
+	err := c.do(ctx, exchange{typ: msgLookup, until: until, match: peerIs(0), sess: s, build: func(m *msgBuilder) error {
 		if path != "" {
 			m.str(attrObjPath, path)
 		}

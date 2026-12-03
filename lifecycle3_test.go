@@ -1001,7 +1001,7 @@ func TestLateReplyFromOtherPeerIgnored(t *testing.T) {
 	c := dialT(t, startServer(t))
 	s := c.sessionNow()
 	var seen atomic.Int32
-	r, err := s.newRequest(peerIs(0), func(*session, *message) { seen.Add(1) })
+	r, err := s.newRequest(peerIs(0), func(*session, *message) { seen.Add(1) }, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1019,7 +1019,7 @@ func TestLateReplyFromOtherPeerIgnored(t *testing.T) {
 // A reply refused by the memory budget does not keep its descriptor.
 func TestRefusedReplyClosesDescriptor(t *testing.T) {
 	c := dialT(t, startServer(t))
-	r, err := c.sessionNow().newRequest(peerIs(0), nil)
+	r, err := c.sessionNow().newRequest(peerIs(0), nil, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -286,7 +286,7 @@ func TestRequestKeepsOneFD(t *testing.T) {
 	c.mu.Lock()
 	s := c.sess
 	c.mu.Unlock()
-	req, err := s.newRequest(peerIs(0), nil)
+	req, err := s.newRequest(peerIs(0), nil, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

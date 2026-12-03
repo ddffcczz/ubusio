@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Subscriber receives notifications from the objects it subscribes to.
@@ -213,7 +214,7 @@ func (s *Subscriber) trySubscribeOn(ctx context.Context, sess *session, sub *sub
 		return nil
 	}
 	s.mu.Unlock()
-	objs, err := s.c.lookup(ctx, sess, sub.path, false)
+	objs, err := s.c.lookup(ctx, time.Time{}, sess, sub.path, false)
 	if errors.Is(err, StatusNotFound) || (err == nil && len(objs) == 0) {
 		return nil // still pending
 	}

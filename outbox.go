@@ -3,6 +3,7 @@ package ubusio
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // outboxLimit bounds the status replies the library owes and has not yet
@@ -118,7 +119,7 @@ func (s *session) writeLoop() {
 			}
 			// Bounded by the write timeout; closing the session
 			// interrupts it.
-			if s.write(context.Background(), it.frame, nil) != nil {
+			if s.write(context.Background(), time.Time{}, it.frame, nil) != nil {
 				s.c.stats.droppedReplies.Add(1)
 			}
 		}

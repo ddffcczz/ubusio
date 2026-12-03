@@ -281,6 +281,10 @@ func isNotExist(err error) bool {
 // session returns the live session, connecting first in lazy or
 // reconnect mode.
 func (c *Conn) session(ctx context.Context) (*session, error) {
+	return c.sessionUntil(ctx, time.Time{})
+}
+
+func (c *Conn) sessionUntil(ctx context.Context, until time.Time) (*session, error) {
 	c.mu.Lock()
 	life, link, s := c.life, c.link, c.sess
 	c.mu.Unlock()
@@ -294,6 +298,8 @@ func (c *Conn) session(ctx context.Context) (*session, error) {
 	case !c.opts.lazy && c.opts.reconnect == nil:
 		return nil, ErrConnectionLost
 	}
+	ctx, cancel := bounded(ctx, until)
+	defer cancel()
 	return c.recon.connectNow(ctx, c)
 }
 
@@ -306,7 +312,20 @@ func (c *Conn) withTimeout(ctx context.Context) (context.Context, context.Cancel
 	return context.WithTimeout(ctx, c.opts.requestTimeout)
 }
 
-func (c *Conn) acquire(ctx context.Context) error {
+func (c *Conn) acquire(ctx context.Context, until time.Time) error {
+	if err := expired(ctx, until); err != nil {
+		return err
+	}
+	if c.isClosed() {
+		return ErrClosed
+	}
+	select {
+	case c.inflight <- struct{}{}:
+		return nil
+	default:
+	}
+	ctx, cancel := bounded(ctx, until)
+	defer cancel()
 	select {
 	case c.inflight <- struct{}{}:
 		return nil
@@ -338,6 +357,10 @@ type exchange struct {
 	// handle processes replies in the caller's goroutine until it
 	// reports completion. A nil handle means no reply is expected.
 	handle func(*session, *message) (bool, error)
+	// until is the end of the default request timeout of the operation
+	// this exchange is part of; zero means that of the exchange itself,
+	// if its context has no deadline.
+	until time.Time
 	// sess pins the exchange to a session (used while restoring state
 	// after a reconnect); nil means the current session.
 	sess *session
@@ -356,8 +379,10 @@ func (c *Conn) roundTrip(ctx context.Context, typ uint8, peer uint32, match peer
 }
 
 func (c *Conn) do(ctx context.Context, x exchange) error {
-	ctx, cancel := c.withTimeout(ctx)
-	defer cancel()
+	until := x.until
+	if until.IsZero() {
+		until = c.defaultUntil(ctx)
+	}
 	// In-flight requests are outstanding work for Shutdown.
 	c.worker.work.add()
 	defer c.worker.work.done()
@@ -366,11 +391,11 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	s := x.sess
 	if s == nil {
 		var err error
-		if s, err = c.session(ctx); err != nil {
+		if s, err = c.sessionUntil(ctx, until); err != nil {
 			return err
 		}
 	}
-	if err := c.acquire(ctx); err != nil {
+	if err := c.acquire(ctx, until); err != nil {
 		return err
 	}
 	defer c.release()
@@ -379,7 +404,7 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	clean := false
 	if x.handle != nil {
 		var err error
-		if req, err = s.newRequest(x.match, x.onReader); err != nil {
+		if req, err = s.newRequest(x.match, x.onReader, until); err != nil {
 			return err
 		}
 		defer func() { s.removeRequest(req, clean) }()
@@ -397,7 +422,7 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	if err != nil {
 		return err
 	}
-	if err := s.write(ctx, frame, x.fd); err != nil {
+	if err := s.write(ctx, until, frame, x.fd); err != nil {
 		return err
 	}
 	if req == nil {
@@ -428,7 +453,7 @@ func (s *session) sendFrame(ctx context.Context, m *msgBuilder, fd *os.File) err
 	if err != nil {
 		return err
 	}
-	return s.write(ctx, frame, fd)
+	return s.write(ctx, time.Time{}, frame, fd)
 }
 
 // replyStatus extracts the status of a STATUS message.
@@ -449,6 +474,7 @@ type session struct {
 	id uint32
 
 	wlock chan struct{}
+	try   tryWriter // guarded by wlock
 
 	mu      sync.Mutex
 	reqs    map[uint16]*request
@@ -459,6 +485,10 @@ type session struct {
 	stale map[uint16]staleSeq
 	dead  bool
 	err   error
+	// timer ends requests at their default timeout; timerAt is when it
+	// fires next, zero if it is not armed (see deadline.go).
+	timer   *time.Timer
+	timerAt time.Time
 
 	readerDone chan struct{}
 	deadCh     chan struct{} // closed when the session is closed
@@ -471,7 +501,7 @@ type session struct {
 }
 
 func newSession(c *Conn, nc *net.UnixConn) *session {
-	return &session{
+	s := &session{
 		c:          c,
 		nc:         nc,
 		wlock:      make(chan struct{}, 1),
@@ -481,6 +511,8 @@ func newSession(c *Conn, nc *net.UnixConn) *session {
 		deadCh:     make(chan struct{}),
 		out:        outbox{wake: make(chan struct{}, 1)},
 	}
+	s.try.init(nc)
+	return s
 }
 
 func (s *session) handshake(ctx context.Context) error {
@@ -527,6 +559,9 @@ func (s *session) close(err error) {
 	reqs := s.reqs
 	s.reqs = make(map[uint16]*request)
 	close(s.deadCh)
+	if s.timer != nil {
+		s.timer.Stop()
+	}
 	s.mu.Unlock()
 	s.nc.Close()
 	for _, r := range reqs {
@@ -534,7 +569,7 @@ func (s *session) close(err error) {
 	}
 }
 
-func (s *session) newRequest(match peerMatch, onReader func(*session, *message)) (*request, error) {
+func (s *session) newRequest(match peerMatch, onReader func(*session, *message), until time.Time) (*request, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dead {
@@ -543,8 +578,9 @@ func (s *session) newRequest(match peerMatch, onReader func(*session, *message))
 	for i := 0; i <= 0xffff; i++ {
 		s.nextSeq++
 		if !s.busy(s.nextSeq) {
-			r := &request{seq: s.nextSeq, match: match, onReader: onReader, signal: make(chan struct{}, 1), c: s.c}
+			r := &request{seq: s.nextSeq, match: match, onReader: onReader, signal: make(chan struct{}, 1), until: until, c: s.c}
 			s.reqs[r.seq] = r
+			s.watchLocked(until)
 			return r, nil
 		}
 	}
@@ -606,41 +642,40 @@ const staleSeqTTL = 2 * time.Minute
 
 // write sends one complete frame. A write interrupted after part of the
 // frame went out desynchronises the stream, so the session is closed.
-func (s *session) write(ctx context.Context, frame []byte, fd *os.File) error {
+// until is the end of the default request timeout, if one applies.
+//
+// The socket almost always takes a frame at once, so that is tried first;
+// deadlines and cancellation are set up only for a write that has to
+// wait.
+func (s *session) write(ctx context.Context, until time.Time, frame []byte, fd *os.File) error {
 	select {
 	case s.wlock <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.deadCh:
-		return ErrConnectionLost
+	default:
+		if err := s.lockWrite(ctx, until); err != nil {
+			return err
+		}
 	}
 	defer func() { <-s.wlock }()
 	if s.isDead() {
 		return ErrConnectionLost
 	}
-	// The write deadline is the earlier of the context deadline and the
-	// write timeout, so that a stuck ubusd cannot block a goroutine.
-	dl, _ := ctx.Deadline()
-	if wt := s.c.opts.writeTimeout; wt > 0 {
-		if limit := time.Now().Add(wt); dl.IsZero() || limit.Before(dl) {
-			dl = limit
-		}
+	if err := expired(ctx, until); err != nil {
+		return err
 	}
-	s.nc.SetWriteDeadline(dl)
-	fired := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		s.nc.SetWriteDeadline(time.Unix(1, 0))
-		close(fired)
-	})
 	var n int
 	var err error
 	if fd == nil {
-		n, err = s.nc.Write(frame)
+		n, err = s.try.write(frame)
+		if err == nil {
+			if n == len(frame) {
+				return nil
+			}
+			var m int
+			m, err = s.writeWaiting(ctx, until, frame[n:], nil)
+			n += m
+		}
 	} else {
-		n, err = writeWithFD(s.nc, frame, fd)
-	}
-	if !stop() {
-		<-fired
+		n, err = s.writeWaiting(ctx, until, frame, fd)
 	}
 	if err == nil {
 		return nil
@@ -652,8 +687,8 @@ func (s *session) write(ctx context.Context, frame []byte, fd *os.File) error {
 		s.close(ErrConnectionLost)
 		return ErrConnectionLost
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if cerr := expired(ctx, until); cerr != nil {
+		return cerr
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
@@ -664,6 +699,51 @@ func (s *session) write(ctx context.Context, frame []byte, fd *os.File) error {
 	}
 	s.close(ErrConnectionLost)
 	return ErrConnectionLost
+}
+
+// lockWrite waits for the write lock.
+func (s *session) lockWrite(ctx context.Context, until time.Time) error {
+	ctx, cancel := bounded(ctx, until)
+	defer cancel()
+	select {
+	case s.wlock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.deadCh:
+		return ErrConnectionLost
+	}
+}
+
+// writeWaiting writes frame, waiting as long as ctx, until and the write
+// timeout allow, so that a stuck ubusd cannot block a goroutine. It
+// leaves no write deadline behind; the write lock must be held.
+func (s *session) writeWaiting(ctx context.Context, until time.Time, frame []byte, fd *os.File) (int, error) {
+	dl, _ := ctx.Deadline()
+	if !until.IsZero() && (dl.IsZero() || until.Before(dl)) {
+		dl = until
+	}
+	if wt := s.c.opts.writeTimeout; wt > 0 {
+		if limit := time.Now().Add(wt); dl.IsZero() || limit.Before(dl) {
+			dl = limit
+		}
+	}
+	s.nc.SetWriteDeadline(dl)
+	defer s.nc.SetWriteDeadline(time.Time{})
+	fired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		s.nc.SetWriteDeadline(time.Unix(1, 0))
+		close(fired)
+	})
+	defer func() {
+		if !stop() {
+			<-fired
+		}
+	}()
+	if fd == nil {
+		return s.nc.Write(frame)
+	}
+	return writeWithFD(s.nc, frame, fd)
 }
 
 func (s *session) readLoop() {
@@ -754,6 +834,7 @@ type request struct {
 	match    peerMatch
 	onReader func(*session, *message)
 	signal   chan struct{}
+	until    time.Time // end of the default request timeout, or zero
 
 	mu    sync.Mutex // only the descriptor tracker is locked under it
 	queue []*message
@@ -803,6 +884,11 @@ func (r *request) push(m *message) {
 		r.bytes += cost(m.size)
 	}
 	r.mu.Unlock()
+	r.wake()
+}
+
+// wake lets next look at the request again.
+func (r *request) wake() {
 	select {
 	case r.signal <- struct{}{}:
 	default:
@@ -815,10 +901,7 @@ func (r *request) fail(err error) {
 		r.err = err
 	}
 	r.mu.Unlock()
-	select {
-	case r.signal <- struct{}{}:
-	default:
-	}
+	r.wake()
 }
 
 // next returns the next reply, waiting for it if needed. Replies queued
@@ -828,7 +911,7 @@ func (r *request) next(ctx context.Context, closed <-chan struct{}) (*message, e
 	for {
 		// Cancellation and Close take effect even while replies are
 		// buffered.
-		if err := ctx.Err(); err != nil {
+		if err := expired(ctx, r.until); err != nil {
 			return nil, err
 		}
 		select {

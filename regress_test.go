@@ -111,7 +111,7 @@ func TestTooManyReplies(t *testing.T) {
 
 func TestStaleSequenceQuarantine(t *testing.T) {
 	s := newSession(&Conn{}, nil)
-	r, err := s.newRequest(peerIs(0), nil)
+	r, err := s.newRequest(peerIs(0), nil, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestStaleSequenceQuarantine(t *testing.T) {
 	if !busy {
 		t.Fatal("abandoned sequence number reusable at once")
 	}
-	r2, _ := s.newRequest(peerIs(0), nil)
+	r2, _ := s.newRequest(peerIs(0), nil, time.Time{})
 	s.removeRequest(r2, true)
 	s.mu.Lock()
 	busy = s.busy(r2.seq)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
 )
@@ -120,28 +121,28 @@ func (c *Conn) callEach(ctx context.Context, path, method string, args any, fn f
 		return opError("call", path, method, err)
 	}
 	defer done()
-	ctx, cancel := c.withTimeout(ctx)
-	defer cancel()
+	// One default timeout covers the lookup and the invocation.
+	until := c.defaultUntil(ctx)
 
 	id, cached := c.cacheGet(path)
 	if strings.HasSuffix(path, "*") {
 		cached = false
 	}
 	if !cached {
-		if id, err = c.lookupID(ctx, path); err != nil {
+		if id, err = c.lookupID(ctx, until, path); err != nil {
 			return err
 		}
 	}
 	if h := c.opts.hooks.afterLookup; h != nil {
 		h()
 	}
-	fromDaemon, err := c.invoke(ctx, id, method, data, fn, fdx)
+	fromDaemon, err := c.invoke(ctx, until, id, method, data, fn, fdx)
 	if cached && fromDaemon && errors.Is(err, StatusNotFound) {
 		c.cacheDrop(path, id)
-		if id, err = c.lookupID(ctx, path); err != nil {
+		if id, err = c.lookupID(ctx, until, path); err != nil {
 			return err
 		}
-		_, err = c.invoke(ctx, id, method, data, fn, fdx)
+		_, err = c.invoke(ctx, until, id, method, data, fn, fdx)
 	}
 	return opError("call", path, method, err)
 }
@@ -184,16 +185,16 @@ func (c *Conn) callIDEach(ctx context.Context, id uint32, method string, args an
 		return opError("call", "", method, err)
 	}
 	defer done()
-	_, err = c.invoke(ctx, id, method, data, fn, fdx)
+	_, err = c.invoke(ctx, time.Time{}, id, method, data, fn, fdx)
 	return opError("call", "", method, err)
 }
 
 // invoke sends one INVOKE. fromDaemon reports whether a failure status
 // came from ubusd itself (it carries no object id) rather than from the
 // object's owner.
-func (c *Conn) invoke(ctx context.Context, id uint32, method string, data []byte, fn func(blobmsg.Table, int) error, fdx *fdExchange) (fromDaemon bool, err error) {
+func (c *Conn) invoke(ctx context.Context, until time.Time, id uint32, method string, data []byte, fn func(blobmsg.Table, int) error, fdx *fdExchange) (fromDaemon bool, err error) {
 	var fnErr error
-	err = c.do(ctx, exchange{typ: msgInvoke, peer: id, match: peerIs(id), fd: fdx.sendFile(), wantFD: fdx != nil, build: func(m *msgBuilder) error {
+	err = c.do(ctx, exchange{typ: msgInvoke, until: until, peer: id, match: peerIs(id), fd: fdx.sendFile(), wantFD: fdx != nil, build: func(m *msgBuilder) error {
 		m.u32(attrObjID, id)
 		m.str(attrMethod, method)
 		return m.nested(attrData, func(b []byte) ([]byte, error) { return append(b, data...), nil })
