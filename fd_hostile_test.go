@@ -19,9 +19,13 @@ import (
 // openFDs counts the descriptors of this process.
 func openFDs(t testing.TB) int {
 	t.Helper()
-	ents, err := os.ReadDir("/dev/fd")
+	// OpenWrt 21.02 has no /dev/fd.
+	ents, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
-		t.Skip("no /dev/fd")
+		ents, err = os.ReadDir("/dev/fd")
+	}
+	if err != nil {
+		t.Skip("no list of open descriptors")
 	}
 	return len(ents)
 }
