@@ -28,7 +28,7 @@ var ErrMultipleReplies = errors.New("ubusio: method sent more than one reply")
 // reached a handler.
 func (c *Conn) Call(ctx context.Context, path, method string, args any) (blobmsg.Table, error) {
 	var one singleReply
-	err := c.callEach(ctx, path, method, args, one.add, nil)
+	err := c.callEach(ctx, path, method, args, true, one.add, nil)
 	return one.result(err)
 }
 
@@ -39,7 +39,7 @@ func (c *Conn) Call(ctx context.Context, path, method string, args any) (blobmsg
 // with it.
 func (c *Conn) CallMany(ctx context.Context, path, method string, args any) ([]blobmsg.Table, error) {
 	k := c.newCollector()
-	err := c.callEach(ctx, path, method, args, k.add, nil)
+	err := c.callEach(ctx, path, method, args, false, k.add, nil)
 	return k.replies, err
 }
 
@@ -102,10 +102,10 @@ func (k *collector) add(t blobmsg.Table, size int) error {
 // data replies before their final status. If fn returns an error, the
 // remaining replies are discarded and that error is returned.
 func (c *Conn) CallEach(ctx context.Context, path, method string, args any, fn func(blobmsg.Table) error) error {
-	return c.callEach(ctx, path, method, args, func(t blobmsg.Table, _ int) error { return fn(t) }, nil)
+	return c.callEach(ctx, path, method, args, false, func(t blobmsg.Table, _ int) error { return fn(t) }, nil)
 }
 
-func (c *Conn) callEach(ctx context.Context, path, method string, args any, fn func(blobmsg.Table, int) error, fdx *fdExchange) error {
+func (c *Conn) callEach(ctx context.Context, path, method string, args any, single bool, fn func(blobmsg.Table, int) error, fdx *fdExchange) error {
 	if !validName(path) || !validName(method) {
 		return opError("call", path, method, ErrInvalidName)
 	}
@@ -136,13 +136,13 @@ func (c *Conn) callEach(ctx context.Context, path, method string, args any, fn f
 	if h := c.opts.hooks.afterLookup; h != nil {
 		h()
 	}
-	fromDaemon, err := c.invoke(ctx, until, id, method, data, fn, fdx)
+	fromDaemon, err := c.invoke(ctx, until, id, method, data, single, fn, fdx)
 	if cached && fromDaemon && errors.Is(err, StatusNotFound) {
 		c.cacheDrop(path, id)
 		if id, err = c.lookupID(ctx, until, path); err != nil {
 			return err
 		}
-		_, err = c.invoke(ctx, until, id, method, data, fn, fdx)
+		_, err = c.invoke(ctx, until, id, method, data, single, fn, fdx)
 	}
 	return opError("call", path, method, err)
 }
@@ -151,7 +151,7 @@ func (c *Conn) callEach(ctx context.Context, path, method string, args any, fn f
 // single data reply, like Call.
 func (c *Conn) CallID(ctx context.Context, id uint32, method string, args any) (blobmsg.Table, error) {
 	var one singleReply
-	err := c.callIDEach(ctx, id, method, args, one.add, nil)
+	err := c.callIDEach(ctx, id, method, args, true, one.add, nil)
 	return one.result(err)
 }
 
@@ -159,17 +159,17 @@ func (c *Conn) CallID(ctx context.Context, id uint32, method string, args any) (
 // all its data replies, like CallMany.
 func (c *Conn) CallIDMany(ctx context.Context, id uint32, method string, args any) ([]blobmsg.Table, error) {
 	k := c.newCollector()
-	err := c.callIDEach(ctx, id, method, args, k.add, nil)
+	err := c.callIDEach(ctx, id, method, args, false, k.add, nil)
 	return k.replies, err
 }
 
 // CallIDEach invokes method on the object with the given id and calls fn
 // for every data reply, like CallEach.
 func (c *Conn) CallIDEach(ctx context.Context, id uint32, method string, args any, fn func(blobmsg.Table) error) error {
-	return c.callIDEach(ctx, id, method, args, func(t blobmsg.Table, _ int) error { return fn(t) }, nil)
+	return c.callIDEach(ctx, id, method, args, false, func(t blobmsg.Table, _ int) error { return fn(t) }, nil)
 }
 
-func (c *Conn) callIDEach(ctx context.Context, id uint32, method string, args any, fn func(blobmsg.Table, int) error, fdx *fdExchange) error {
+func (c *Conn) callIDEach(ctx context.Context, id uint32, method string, args any, single bool, fn func(blobmsg.Table, int) error, fdx *fdExchange) error {
 	if !validName(method) {
 		return opError("call", "", method, ErrInvalidName)
 	}
@@ -185,16 +185,16 @@ func (c *Conn) callIDEach(ctx context.Context, id uint32, method string, args an
 		return opError("call", "", method, err)
 	}
 	defer done()
-	_, err = c.invoke(ctx, time.Time{}, id, method, data, fn, fdx)
+	_, err = c.invoke(ctx, time.Time{}, id, method, data, single, fn, fdx)
 	return opError("call", "", method, err)
 }
 
 // invoke sends one INVOKE. fromDaemon reports whether a failure status
 // came from ubusd itself (it carries no object id) rather than from the
 // object's owner.
-func (c *Conn) invoke(ctx context.Context, until time.Time, id uint32, method string, data []byte, fn func(blobmsg.Table, int) error, fdx *fdExchange) (fromDaemon bool, err error) {
+func (c *Conn) invoke(ctx context.Context, until time.Time, id uint32, method string, data []byte, single bool, fn func(blobmsg.Table, int) error, fdx *fdExchange) (fromDaemon bool, err error) {
 	var fnErr error
-	err = c.do(ctx, exchange{typ: msgInvoke, until: until, peer: id, match: peerIs(id), fd: fdx.sendFile(), wantFD: fdx != nil, build: func(m *msgBuilder) error {
+	err = c.do(ctx, exchange{typ: msgInvoke, single: single, until: until, peer: id, match: peerIs(id), fd: fdx.sendFile(), wantFD: fdx != nil, build: func(m *msgBuilder) error {
 		m.u32(attrObjID, id)
 		m.str(attrMethod, method)
 		return m.nested(attrData, func(b []byte) ([]byte, error) { return append(b, data...), nil })

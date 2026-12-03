@@ -112,7 +112,7 @@ type fdExchange struct {
 func (c *Conn) CallFD(ctx context.Context, path, method string, args any, fd *os.File) (blobmsg.Table, *os.File, error) {
 	var one singleReply
 	fdx := &fdExchange{send: fd}
-	err := c.callEach(ctx, path, method, args, one.add, fdx)
+	err := c.callEach(ctx, path, method, args, true, one.add, fdx)
 	t, err := one.result(err)
 	recv, err := fdx.result(err)
 	return t, recv, err
@@ -122,7 +122,7 @@ func (c *Conn) CallFD(ctx context.Context, path, method string, args any, fd *os
 func (c *Conn) CallIDFD(ctx context.Context, id uint32, method string, args any, fd *os.File) (blobmsg.Table, *os.File, error) {
 	var one singleReply
 	fdx := &fdExchange{send: fd}
-	err := c.callIDEach(ctx, id, method, args, one.add, fdx)
+	err := c.callIDEach(ctx, id, method, args, true, one.add, fdx)
 	t, err := one.result(err)
 	recv, err := fdx.result(err)
 	return t, recv, err

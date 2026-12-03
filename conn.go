@@ -357,6 +357,9 @@ type exchange struct {
 	// handle processes replies in the caller's goroutine until it
 	// reports completion. A nil handle means no reply is expected.
 	handle func(*session, *message) (bool, error)
+	// single is set when handle takes at most one data reply and has
+	// nothing to do with it before the status.
+	single bool
 	// until is the end of the default request timeout of the operation
 	// this exchange is part of; zero means that of the exchange itself,
 	// if its context has no deadline.
@@ -409,6 +412,7 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 		}
 		defer func() { s.removeRequest(req, clean) }()
 		req.wantFD.Store(x.wantFD)
+		req.single.Store(x.single)
 		seq = req.seq
 	} else {
 		seq = s.allocSeq()
@@ -748,11 +752,29 @@ func (s *session) writeWaiting(ctx context.Context, until time.Time, frame []byt
 
 func (s *session) readLoop() {
 	defer close(s.readerDone)
-	var hb [frameHeaderLen]byte
-	oob := newOOB()
+	src := newFrameSource(s.nc)
+	defer src.close()
+	// Callers are woken once for all the replies one receive brought:
+	// before the reader waits for the socket again.
+	var woken []*request
 	for {
-		h, body, fd, fdLost, err := readFrameConn(s.nc, hb[:], oob, s.c.opts.maxMessageSize, &s.bigMonitor)
+		if !src.ready() {
+			for i, r := range woken {
+				r.wake()
+				woken[i] = nil
+			}
+			woken = woken[:0]
+		}
+		select {
+		case <-s.deadCh:
+			src.close() // nothing buffered survives the session
+		default:
+		}
+		h, body, fd, fdLost, err := src.next(s.c.opts.maxMessageSize, &s.bigMonitor)
 		if err != nil {
+			for _, r := range woken {
+				r.wake()
+			}
 			s.close(ErrConnectionLost)
 			// Nothing more is queued for this session: release what
 			// waits for a worker, before a successor exists.
@@ -782,7 +804,9 @@ func (s *session) readLoop() {
 		m := &message{header: h, attrs: attrs, size: len(body), fd: fd, fdLost: fdLost}
 		switch h.typ {
 		case msgStatus, msgData:
-			s.deliver(m, perr)
+			if r := s.deliver(m, perr); r != nil && (len(woken) == 0 || woken[len(woken)-1] != r) {
+				woken = append(woken, r)
+			}
 		case msgInvoke, msgNotify, msgUnsubscribe:
 			if perr == nil {
 				s.c.incoming(s, m)
@@ -794,7 +818,9 @@ func (s *session) readLoop() {
 	}
 }
 
-func (s *session) deliver(m *message, perr error) {
+// deliver queues a reply for its request. It returns the request if its
+// caller has to be woken.
+func (s *session) deliver(m *message, perr error) *request {
 	s.mu.Lock()
 	r := s.reqs[m.seq]
 	if r == nil {
@@ -802,18 +828,18 @@ func (s *session) deliver(m *message, perr error) {
 			s.mu.Unlock()
 			s.c.dropFD(m) // nobody will take it
 			st.onReader(s, m)
-			return
+			return nil
 		}
 	}
 	s.mu.Unlock()
 	if r == nil || !r.match(m.peer) {
 		s.c.dropFD(m)
-		return
+		return nil
 	}
 	if perr != nil {
 		s.c.dropFD(m)
 		r.fail(perr)
-		return
+		return nil
 	}
 	if m.fd != nil && !r.wantFD.Load() {
 		// Like libubus, close descriptors nobody asked for at once:
@@ -823,7 +849,10 @@ func (s *session) deliver(m *message, perr error) {
 	if r.onReader != nil {
 		r.onReader(s, m)
 	}
-	r.push(m)
+	if r.push(m) {
+		return r
+	}
+	return nil
 }
 
 // request collects the replies to one outgoing message.
@@ -835,6 +864,9 @@ type request struct {
 	onReader func(*session, *message)
 	signal   chan struct{}
 	until    time.Time // end of the default request timeout, or zero
+	// single is set before the request is sent when its caller takes at
+	// most one data reply: the first one is then not worth waking it for.
+	single atomic.Bool
 
 	mu    sync.Mutex // only the descriptor tracker is locked under it
 	queue []*message
@@ -863,8 +895,10 @@ func (r *request) release() {
 // when the replies exceed WithReplyLimits.
 var ErrTooManyReplies = errors.New("ubusio: too many replies")
 
-func (r *request) push(m *message) {
+// push queues a reply and reports whether the caller has to be woken.
+func (r *request) push(m *message) (wake bool) {
 	r.mu.Lock()
+	typ := m.typ
 	switch {
 	case r.err != nil:
 		r.c.dropFD(m)
@@ -883,8 +917,11 @@ func (r *request) push(m *message) {
 		r.queue = append(r.queue, m)
 		r.bytes += cost(m.size)
 	}
+	// A single data reply can wait for the status that follows it; a
+	// second one fails the call at once.
+	wake = r.err != nil || typ != msgData || !r.single.Load() || len(r.queue) > 1
 	r.mu.Unlock()
-	r.wake()
+	return wake
 }
 
 // wake lets next look at the request again.
