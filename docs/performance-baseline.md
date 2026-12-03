@@ -3,7 +3,9 @@
 Status (2026-12-04): measurements of the code as it was before the
 performance changes, taken on two physical boards. The changes had
 already been written when the profiles marked "added" below were taken;
-they were taken with binaries built from the earlier code.
+they were taken with binaries built from the earlier code. The comparison with
+the code after the changes is in
+[performance-results.md](performance-results.md).
 
 ## Stands
 

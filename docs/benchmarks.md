@@ -7,7 +7,8 @@ not be mixed: **virtual machine numbers say nothing about router
 performance.** A baseline with profiles, taken on two physical boards
 (the MT7981 router and an Orange Pi Zero with OpenWrt 21.02) before the
 performance changes, is in
-[performance-baseline.md](performance-baseline.md).
+[performance-baseline.md](performance-baseline.md); the comparison after
+them is in [performance-results.md](performance-results.md).
 
 ## What is measured
 
