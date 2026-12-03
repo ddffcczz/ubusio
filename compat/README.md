@@ -93,9 +93,9 @@ instead (tests that restart the daemon or need ACL files are skipped).
 
 | Needs | Tests |
 |---|---|
-| ubusd and the `ubus` CLI only | `TestCompatShutdownGraceful`, `TestCompatShutdownTimeout`, `TestCompatCloseAndRestart`, `TestCompatFDGo`, `TestCompatMonitor`, `TestCompatOversizeDropsClient`, `TestCompatPartialRestore`, `TestCompatCloseWithFullQueues` |
+| ubusd and the `ubus` CLI only | `TestCompatShutdownGraceful`, `TestCompatShutdownTimeout`, `TestCompatCloseAndRestart`, `TestCompatFDGo`, `TestCompatMonitor`, `TestCompatOversizeDropsClient`, `TestCompatPartialRestore`, `TestCompatCloseWithFullQueues`, `TestCompatLifecycleStress` (`UBUSIO_STRESS=<duration>`, default 3 rounds) |
 | also the libubus peer | `TestCompatCallC`, `TestCompatLargeMessages`, `TestCompatObjectsAndCLI`, `TestCompatEvents`, `TestCompatSubscriptions`, `TestCompatReconnect`, `TestCompatEventFlood`, `TestCompatACL`, `TestCompatReconnectDuringNotify`, `TestCompatCancelDuringStream`, `TestCompatMemoryBudget`, `TestCompatFD` |
-| root | `TestCompatMonitor`, `TestCompatACL` (also `ACL_USER`); ubusd creates its default socket directory and refuses unprivileged publishing without ACL files |
+| root | `TestCompatMonitor`, `TestCompatLifecycleStress`, `TestCompatACL` (also `ACL_USER`); ubusd creates its default socket directory and refuses unprivileged publishing without ACL files |
 
 Without a peer the tests of the second row report SKIP. The peer needs
 `libubus` and `libubox` headers and libraries of the target's release.
