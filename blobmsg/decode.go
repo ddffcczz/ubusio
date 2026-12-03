@@ -1,6 +1,7 @@
 package blobmsg
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -186,10 +187,8 @@ func (st *decodeState) attr(a blob.Attr, off, depth int) (string, any, error) {
 			return "", nil, st.fail(off, "name not NUL-terminated")
 		}
 		nb := data[2 : 2+n]
-		for _, c := range nb {
-			if c == 0 {
-				return "", nil, st.fail(off, "name contains NUL")
-			}
+		if bytes.IndexByte(nb, 0) >= 0 {
+			return "", nil, st.fail(off, "name contains NUL")
 		}
 		name = string(nb)
 		data = data[hdr:]
@@ -210,10 +209,8 @@ func (st *decodeState) attr(a blob.Attr, off, depth int) (string, any, error) {
 			return "", nil, st.fail(off, "string not NUL-terminated")
 		}
 		s := data[:len(data)-1]
-		for _, c := range s {
-			if c == 0 {
-				return "", nil, st.fail(off, "string contains NUL")
-			}
+		if bytes.IndexByte(s, 0) >= 0 {
+			return "", nil, st.fail(off, "string contains NUL")
 		}
 		return name, string(s), nil
 	case TypeInt8:

@@ -1,11 +1,13 @@
 package ubusio
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync/atomic"
 
 	"github.com/ddffcczz/ubusio/internal/blob"
@@ -278,10 +280,8 @@ func cString(d []byte) (string, error) {
 	if len(d) == 0 || d[len(d)-1] != 0 {
 		return "", errors.New("string attribute not NUL-terminated")
 	}
-	for _, c := range d[:len(d)-1] {
-		if c == 0 {
-			return "", errors.New("string attribute contains NUL")
-		}
+	if bytes.IndexByte(d[:len(d)-1], 0) >= 0 {
+		return "", errors.New("string attribute contains NUL")
 	}
 	return string(d[:len(d)-1]), nil
 }
@@ -301,13 +301,5 @@ func u32List(b []byte) ([]uint32, error) {
 
 // validName reports whether s can be sent as a string attribute.
 func validName(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] == 0 {
-			return false
-		}
-	}
-	return true
+	return s != "" && strings.IndexByte(s, 0) < 0
 }
