@@ -201,7 +201,7 @@ What was run where. "Current" is the code listed as Unreleased in
 
 | Environment | ubusd, ubus CLI, libubus | Arch | Code | Result |
 |---|---|---|---|---|
-| Physical router, MediaTek MT7981, OpenWrt 25.12.5; private instances of its `ubusd` (`compat/bundle.sh`) | 25.12.5, as installed | arm64 | current | 21 compatibility tests, unit tests and 2 minute stress runs passed (no race detector) |
+| Physical router, MediaTek MT7981, OpenWrt 25.12.5; private instances of its `ubusd` (`compat/bundle.sh`) | 25.12.5, as installed | arm64 | current | 21 compatibility tests, unit tests and 2 minute stress runs passed (no race detector); [benchmark](#benchmarks) |
 | Virtual machine, Debian 11, kernel 5.10 (`compat/run.sh`) | 21.02 and 25.12, built from the upstream commits | arm64 | current | 21 compatibility tests passed for each; unit tests passed |
 | The same virtual machine | musl binaries of an OpenWrt 21.02.2 build | arm64 | current | 21 compatibility tests passed, also ten times over |
 | GitHub Actions, in-process stand-in instead of `ubusd` | none | amd64 | current | unit tests with the race detector passed |
@@ -218,9 +218,37 @@ SDK does not matter.
 
 ## Benchmarks
 
-Against libubus on a **virtual machine, not router hardware** (Debian 11,
-kernel 5.10, arm64, 4 virtual CPUs; ubusd and libubus of OpenWrt 21.02
-built on it), 2026-12-03, median [lowest - highest] of 7 runs:
+Against libubus, 2026-12-03, median [lowest - highest] of 7 runs. Method,
+commands, raw reports and caveats (the Go client does more work per call;
+the 8 and 64 client rows compare one Go process with as many C processes):
+[docs/benchmarks.md](docs/benchmarks.md). Not measured on an OpenWrt 21.02
+device.
+
+### Physical router: MT7981 (2 x Cortex-A53), OpenWrt 25.12.5
+
+| Metric | libubus | ubusio |
+|---|---:|---:|
+| Call latency p50, µs | 87.2 [86.6 - 150] | 331 [324 - 368] |
+| Call latency p99, µs | 202 [178 - 395] | 695 [645 - 750] |
+| Calls/sec, 1 client | 10 712 [10 110 - 10 896] | 2 760 [2 161 - 2 852] |
+| Calls/sec, 8 clients | 16 078 [14 525 - 16 832] | 6 322 [3 170 - 6 576] |
+| Calls/sec, 64 clients | 12 920 [12 622 - 14 258] | 8 187 [7 285 - 8 424] |
+| Event throughput, send, events/s | 14 754 [13 623 - 15 048] | 3 704 [3 553 - 3 906] |
+| Event throughput, receive, events/s | 14 501 [13 985 - 19 279] | 12 806 [10 019 - 19 971] |
+| Idle VmRSS (approximate), KiB | 844 [760 - 848] | 3 544 [3 520 - 3 560] |
+| VmRSS after load (approximate, summed), 1 client, KiB | 644 [612 - 684] | 8 480 [8 448 - 8 904] |
+| VmRSS after load (approximate, summed), 8 clients, KiB | 5 184 [4 928 - 5 448] | 9 028 [8 856 - 9 100] |
+| VmRSS after load (approximate, summed), 64 clients, KiB | 41 412 [39 304 - 43 980] | 10 336 [10 248 - 10 628] |
+| Client CPU, 1 client: cores / µs per call | 0.32 [0.31 - 0.32] / 29.9 [29.2 - 30.5] | 0.83 [0.73 - 0.84] / 303 [295 - 338] |
+| Client CPU, 8 clients: cores / µs per call | 0.58 [0.51 - 0.62] / 36.4 [35.1 - 37.0] | 1.05 [0.71 - 1.11] / 170 [157 - 225] |
+| Client CPU, 64 clients: cores / µs per call | 0.61 [0.60 - 0.66] / 46.9 [46.5 - 47.5] | 1.18 [1.08 - 1.19] / 143 [141 - 148] |
+| Cold start in a running process (connect, lookup, call), p50 / p99, µs | 601 [598 - 611] / 1 041 [934 - 1 385] | 1 505 [1 469 - 1 529] / 2 518 [2 278 - 5 759] |
+| Cold start of a whole process, p50 / p99, µs | 2 882 [2 862 - 3 287] / 4 545 [3 770 - 9 782] | 7 788 [7 703 - 9 908] / 11 874 [9 881 - 27 513] |
+
+### Virtual machine (not router hardware), ubusd and libubus of OpenWrt 21.02
+
+Debian 11, kernel 5.10, arm64, 4 virtual CPUs; the C programs use its
+glibc. RSS counts shared pages in every process.
 
 | Metric | libubus | ubusio |
 |---|---:|---:|
@@ -240,12 +268,6 @@ built on it), 2026-12-03, median [lowest - highest] of 7 runs:
 | Client CPU, 64 clients: cores / µs per call | 1.58 [1.58 - 1.59] / 9.59 [9.47 - 9.80] | 1.92 [1.91 - 1.93] / 10.4 [9.98 - 11.0] |
 | Cold start in a running process (connect, lookup, call), p50 / p99, µs | 154 [152 - 157] / 187 [179 - 207] | 182 [145 - 185] / 253 [239 - 427] |
 | Cold start of a whole process, p50 / p99, µs | 377 [375 - 387] / 465 [437 - 487] | 648 [589 - 652] / 769 [744 - 941] |
-
-Nothing has been measured on physical hardware. Method, commands, the
-25.12 table, raw report and caveats (RSS counts shared pages in every
-process; the 8 and 64 client rows compare one Go process with as many C
-processes; the Go client does more work per call, and the C programs use
-the glibc of the machine): [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Development
 

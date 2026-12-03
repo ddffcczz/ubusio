@@ -102,8 +102,9 @@
   optional. Lifecycle stress (`make stress`, short run in `scripts/ci.sh`)
   and an API comparison with the last release (`make apidiff`).
 - Benchmark harness against libubus (`make bench`, `compat/bench.sh`,
-  `compat/benchgo`, `compat/benchc.c`) and first results, measured on a
-  virtual machine only, not on router hardware
+  `compat/benchgo`, `compat/benchc.c`) and first results from a virtual
+  machine and, separately, from an MT7981 router with OpenWrt 25.12.5,
+  where ubusio is considerably slower than libubus
   (docs/benchmarks.md). `compat/bundle.sh` also builds the benchmark, and
   `compat/bench-on-target.sh` runs it on a target.
 - CI prints statement coverage per package and in total (without the

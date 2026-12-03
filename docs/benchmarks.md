@@ -1,9 +1,10 @@
 # Benchmarks: ubusio vs libubus
 
-Status (2026-12-03): measured **on a virtual machine only**, against ubusd
-and libubus of OpenWrt 21.02 and 25.12 built on it. Nothing has been
-measured on physical router hardware, and these numbers must not be read
-as router performance.
+Status (2026-12-03): measured on a physical MT7981 router with OpenWrt
+25.12.5 and, separately, on a virtual machine against ubusd and libubus of
+OpenWrt 21.02 and 25.12 built on it. The two sets differ a lot and must
+not be mixed: **virtual machine numbers say nothing about router
+performance.** Nothing has been measured on an OpenWrt 21.02 device.
 
 ## What is measured
 
@@ -55,8 +56,7 @@ BENCH_RUNS=5 SKIP_BUILD=1 compat/bench.sh > report.md
 On a target without a toolchain, `compat/bundle.sh` cross compiles both
 clients and the peer, and `./bench-on-target.sh` in the copied directory
 measures the same scenarios against the target's ubusd and writes a report
-which describes the stand (`RUNS`, default 5). It has been tried on the
-virtual machine under a BusyBox shell, not on a device.
+which describes the stand (`RUNS`, default 5).
 
 Requirements are those of the compatibility bench (Linux, cmake, a C
 compiler, json-c headers, Go >= 1.23); `compat/run.sh` and `compat/bench.sh`
@@ -103,6 +103,58 @@ other hosts.
 - The Go `object` scenario round-trips inside one process (client and
   server connection), the C one across two processes; the call path
   through ubusd is the same, scheduling differs.
+
+## Results: physical router, MT7981
+
+Stand: a router with MediaTek MT7981 (2 x Cortex-A53), OpenWrt 25.12.5
+r33051, kernel 6.12.94, 1 GB RAM, its installed ubusd and libubus. The
+router kept running its normal services (load average 0.26 before the
+run); CPU frequency and governor are not exposed. Clients cross compiled
+elsewhere from commit 5d5d9f4: Go 1.27.1 (`CGO_ENABLED=0`), C with the
+OpenWrt gcc 14.3.0 musl toolchain.
+
+```sh
+ARCHS=arm64 PEER_ARCH=arm64 TOOLCHAIN=... SYSROOT=... compat/bundle.sh bundle
+# copy bundle/arm64 to the router, then there:
+RUNS=7 ACL_USER=nobody ./bench-on-target.sh
+```
+
+7 runs per scenario; each cell is the median [lowest - highest]. Memory is
+only the approximate `VmRSS` (kernel without `CONFIG_PROC_PAGE_MONITOR`);
+no PSS. Raw report:
+[benchmarks-mt7981-2026-12-03.md](benchmarks-mt7981-2026-12-03.md). The
+compatibility tests run by the same command passed (21, none skipped), as
+did the unit tests.
+
+| Metric | libubus | ubusio |
+|---|---:|---:|
+| Call latency p50, µs | 87.2 [86.6 - 150] | 331 [324 - 368] |
+| Call latency p99, µs | 202 [178 - 395] | 695 [645 - 750] |
+| Calls/sec, 1 client | 10 712 [10 110 - 10 896] | 2 760 [2 161 - 2 852] |
+| Calls/sec, 8 clients | 16 078 [14 525 - 16 832] | 6 322 [3 170 - 6 576] |
+| Calls/sec, 64 clients | 12 920 [12 622 - 14 258] | 8 187 [7 285 - 8 424] |
+| Event throughput, send, events/s | 14 754 [13 623 - 15 048] | 3 704 [3 553 - 3 906] |
+| Event throughput, receive, events/s | 14 501 [13 985 - 19 279] | 12 806 [10 019 - 19 971] |
+| Idle VmRSS (approximate), KiB | 844 [760 - 848] | 3 544 [3 520 - 3 560] |
+| VmRSS after load (approximate, summed), 1 client, KiB | 644 [612 - 684] | 8 480 [8 448 - 8 904] |
+| VmRSS after load (approximate, summed), 8 clients, KiB | 5 184 [4 928 - 5 448] | 9 028 [8 856 - 9 100] |
+| VmRSS after load (approximate, summed), 64 clients, KiB | 41 412 [39 304 - 43 980] | 10 336 [10 248 - 10 628] |
+| Client CPU, 1 client: cores / µs per call | 0.32 [0.31 - 0.32] / 29.9 [29.2 - 30.5] | 0.83 [0.73 - 0.84] / 303 [295 - 338] |
+| Client CPU, 8 clients: cores / µs per call | 0.58 [0.51 - 0.62] / 36.4 [35.1 - 37.0] | 1.05 [0.71 - 1.11] / 170 [157 - 225] |
+| Client CPU, 64 clients: cores / µs per call | 0.61 [0.60 - 0.66] / 46.9 [46.5 - 47.5] | 1.18 [1.08 - 1.19] / 143 [141 - 148] |
+| Cold start in a running process (connect, lookup, call), p50 / p99, µs | 601 [598 - 611] / 1 041 [934 - 1 385] | 1 505 [1 469 - 1 529] / 2 518 [2 278 - 5 759] |
+| Cold start of a whole process, p50 / p99, µs | 2 882 [2 862 - 3 287] / 4 545 [3 770 - 9 782] | 7 788 [7 703 - 9 908] / 11 874 [9 881 - 27 513] |
+
+On this router ubusio is well behind libubus in speed: p50 of a sequential
+call is about 3.8 times higher, one caller makes about a quarter of the
+calls, 8 callers 0.4 and 64 callers 0.6 of them, at 3 to 10 times the
+client CPU per call. Sending events reaches about a quarter of the rate;
+receiving is close, with overlapping ranges. Process start takes about 2.7
+times as long. An idle client holds about 3.5 MiB against 0.8 MiB; with
+64 callers, but not with 8, one Go process is smaller than as many C
+processes. The
+causes have not been profiled. The caveats above apply, including the
+extra encoding work of the Go client.
 
 ## Results: virtual machine
 
@@ -188,9 +240,9 @@ listing scenarios and static sizes:
 
 ## Not measured
 
-- **Physical hardware**: no benchmark has run on a router or board, so
-  there is no hardware column. The compatibility tests on an MT7981 router
-  ([README](../README.md#compatibility)) are not a benchmark.
+- **Other hardware**: only one MT7981 router with OpenWrt 25.12.5; no
+  OpenWrt 21.02 device, no 32 bit ARM or MIPS board.
+- PSS on hardware; CPU frequency during the runs.
 - CPU use of ubusd and of the test peer; power; behaviour under memory
-  pressure; mips, mipsle, arm and amd64 performance.
+  pressure; amd64 performance.
 - File descriptor passing and the monitor interface.
