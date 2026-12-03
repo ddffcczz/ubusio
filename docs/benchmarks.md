@@ -4,7 +4,10 @@ Status (2026-12-03): measured on a physical MT7981 router with OpenWrt
 25.12.5 and, separately, on a virtual machine against ubusd and libubus of
 OpenWrt 21.02 and 25.12 built on it. The two sets differ a lot and must
 not be mixed: **virtual machine numbers say nothing about router
-performance.** Nothing has been measured on an OpenWrt 21.02 device.
+performance.** A baseline with profiles, taken on two physical boards
+(the MT7981 router and an Orange Pi Zero with OpenWrt 21.02) before the
+performance changes, is in
+[performance-baseline.md](performance-baseline.md).
 
 ## What is measured
 
