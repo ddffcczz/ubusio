@@ -57,14 +57,15 @@
 - `Shutdown` waits for a `Subscribe` (also `Conn.Subscribe`),
   `Watch` or `SubscribeID` under way instead of closing the connection
   under it.
-- No callback (event, monitor, `OnSubscribers`,
-  `OnTargetRemoved`) begins any more once the connection was closed by
-  force; `CallFD` and `TakeFD` do not return a descriptor that such a
-  close has already closed; before closing, a drain waits for ubusd to
-  confirm that it has processed the last replies, so that they are not
-  lost with the connection. The wait is best effort and bounded by five
-  seconds: with a daemon that does not answer, `Shutdown` returns nil after
-  it, and a `Shutdown` with a shorter context returns its context error.
+- No callback (event, monitor, `OnSubscribers`, `OnTargetRemoved`) begins
+  any more once the connection was closed by force, except one whose start
+  was decided just before (docs/lifecycle.md); `CallFD` and `TakeFD` do not
+  return a descriptor that such a close has already closed; before
+  closing, a drain waits for ubusd to confirm that it has processed the
+  last replies, so that they are not lost with the connection. The wait is
+  best effort and bounded by five seconds: with a daemon that does not
+  answer, `Shutdown` returns nil after it, and a `Shutdown` with a shorter
+  context returns its context error.
 - Lifecycle fixes after review: registration changes are carried through
   by the library (the caller's context bounds only the wait; an abandoned
   creation is undone, an abandoned removal goes on), so a registration
@@ -133,6 +134,8 @@
   where ubusio is considerably slower than libubus
   (docs/benchmarks.md). `compat/bundle.sh` also builds the benchmark, and
   `compat/bench-on-target.sh` runs it on a target.
+- Performance baseline and comparison on two physical routers
+  (docs/performance-baseline.md, docs/performance-results.md).
 - CI prints statement coverage per package and in total (without the
   test-only `internal/fakeubusd` and the benchmark driver) and fails below minimums set in
   `scripts/ci.sh`.
@@ -142,17 +145,17 @@
 
 ### Verification
 
-Verified on arm64: unit tests, compatibility tests (21 passed, none
-skipped) and two minute lifecycle and state transition stress runs on an
-OpenWrt 25.12.5 router against its ubusd. On a Debian 11 virtual machine
-(kernel 5.10): `compat/run.sh` with ubusd, the ubus CLI and libubus built
-from the 21.02 and 25.12 commits (unit tests passed, 21 compatibility
-tests passed for each release); the compatibility tests against the musl
-binaries of an OpenWrt 21.02.2 build (ubus and libubox unpatched), once
-and then ten times over (210 passed, none skipped); the unit tests with
-the race detector, three times with 1 and 4 CPUs; three minute lifecycle
-and state transition stress runs with the race detector. Not repeated for
-these changes: arm/v7 and amd64. No run on an OpenWrt 21.02 device.
+Unit, compatibility and stress runs on two physical routers (OpenWrt
+25.12.5 on arm64, OpenWrt 21.02.2 on ARMv7) against private instances of
+their ubusd, on an arm64 virtual machine (21.02 and 25.12, with the race
+detector) and, with x86-64 binaries, under emulation. No amd64 or mips
+hardware. Restarts of the system ubusd and a reboot on both routers.
+Counts, commits and the runs not made are in
+[docs/compatibility.md](docs/compatibility.md#verification-of-v020).
+Comparison with libubus on both routers, where libubus is faster:
+[docs/performance-results.md](docs/performance-results.md). Exported API
+against v0.1.2: only additions
+([docs/api-diff-v0.1.2.md](docs/api-diff-v0.1.2.md)).
 
 ## v0.1.2 (2026-12-02)
 

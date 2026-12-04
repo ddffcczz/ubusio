@@ -1,6 +1,8 @@
 # Benchmarks: ubusio vs libubus
 
-Status (2026-12-03): measured on a physical MT7981 router with OpenWrt
+Status (2026-12-04): the numbers below are of the client before the
+performance changes; the current client is in
+[performance-results.md](performance-results.md). Measured on a physical MT7981 router with OpenWrt
 25.12.5 and, separately, on a virtual machine against ubusd and libubus of
 OpenWrt 21.02 and 25.12 built on it. The two sets differ a lot and must
 not be mixed: **virtual machine numbers say nothing about router

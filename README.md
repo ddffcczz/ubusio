@@ -19,13 +19,12 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 
 **Pre-1.0.** The API may still change before v1.0.0. All features
 below are implemented and covered by unit tests against an in-process
-stand-in for ubusd. The unit and compatibility tests of the current tree
-pass on arm64: on an OpenWrt 25.12.5 router against private instances of
-its ubusd, with its ubus CLI and libubus, and on a Debian virtual machine
-against those of OpenWrt 21.02 and 25.12 (see [compat/](compat/)). It has
-not been run on an OpenWrt 21.02 device. The arm/v7 and amd64 runs of the
-bench predate the changes listed as Unreleased in
-[CHANGELOG.md](CHANGELOG.md) and have not been repeated for them.
+stand-in for ubusd. The unit, compatibility and stress tests of the
+current tree pass on two physical routers, against private instances of
+their ubusd, with their ubus CLI and libubus: arm64 with OpenWrt 25.12.5
+and ARMv7 with OpenWrt 21.02.2. Virtual machine and emulation runs are
+listed separately under [Compatibility](#compatibility). amd64 and mips
+hardware has not been used.
 
 | Area | State |
 |---|---|
@@ -34,10 +33,10 @@ bench predate the changes listed as Unreleased in
 | Exporting objects and method handlers | implemented |
 | Events: listen (patterns), send | implemented |
 | Subscriptions and notifications (both sides) | implemented |
-| File descriptor passing (SCM_RIGHTS) | implemented; real ubusd of 25.12.5 and 21.02 (both arm64) verified |
-| Traffic monitor (`ubus monitor`, root only) | implemented; real ubusd of 25.12.5 and 21.02 (both arm64) verified |
+| File descriptor passing (SCM_RIGHTS) | implemented; verified against the real ubusd of 25.12.5 (arm64) and 21.02 (ARMv7, arm64) |
+| Traffic monitor (`ubus monitor`, root only) | implemented; verified against the real ubusd of 25.12.5 (arm64) and 21.02 (ARMv7, arm64) |
 | Reconnect with restoration of objects, listeners and subscriptions | implemented |
-| Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/); current tree: 25.12 and 21.02 on arm64 |
+| Compatibility test bench against real `ubusd`/`libubus` | [compat/](compat/) |
 
 ## Usage
 
@@ -197,19 +196,17 @@ Targets are OpenWrt 25.12 and 21.02, default socket
 `/var/run/ubus/ubus.sock`. 19.07 and older (`/var/run/ubus.sock`, tried as
 a fallback) are not targeted.
 
-What was run where. "Current" is the code listed as Unreleased in
-[CHANGELOG.md](CHANGELOG.md). Only the first row is physical hardware.
+What was run for v0.2.0, by kind of environment. Details and test counts:
+[docs/compatibility.md](docs/compatibility.md).
 
-| Environment | ubusd, ubus CLI, libubus | Arch | Code | Result |
-|---|---|---|---|---|
-| Physical router, MediaTek MT7981, OpenWrt 25.12.5; private instances of its `ubusd` (`compat/bundle.sh`) | 25.12.5, as installed | arm64 | current | 21 compatibility tests, unit tests and 2 minute stress runs passed (no race detector); [benchmark](#benchmarks) |
-| Virtual machine, Debian 11, kernel 5.10 (`compat/run.sh`) | 21.02 and 25.12, built from the upstream commits | arm64 | current | 21 compatibility tests passed for each; unit tests passed |
-| The same virtual machine | musl binaries of an OpenWrt 21.02.2 build | arm64 | current | 21 compatibility tests passed, also ten times over |
-| GitHub Actions, in-process stand-in instead of `ubusd` | none | amd64 | current | unit tests with the race detector passed |
-| Compatibility bench in software, foreign architectures under qemu-user | 21.02 and 25.12, built from the upstream commits | arm64, arm/v7, amd64 | v0.1.1 | passed (without the later scenarios, e.g. file descriptors and monitor) |
-| Physical OpenWrt 21.02 device | | | current | **not run** |
-| Real `ubusd` on arm/v7 or amd64 | | | current | **not run** |
-| mips, mipsle | | | current | cross-compiled and vetted only, not run |
+| Kind | Environment | Arch | Result |
+|---|---|---|---|
+| Hardware | MediaTek MT7981 router, OpenWrt 25.12.5; private instances of its `ubusd` | arm64 | unit, compatibility (C peer, ACL) and 10 minute stress runs passed; no race detector |
+| Hardware | Orange Pi Zero, OpenWrt 21.02.2; private instances of its `ubusd` | ARMv7 | the same; no race detector (Go has none for 32-bit ARM) |
+| Virtual machine | Debian 11, kernel 5.10; `ubusd` and libubus built from the 21.02 and 25.12 commits | arm64 | compatibility passed for both releases, plain and with the race detector; unit tests and 3 minute stress runs with the race detector passed |
+| Emulation | x86-64 macOS test binaries under Rosetta (unit and stress with the race detector, in-process stand-in) passed | amd64 | no real `ubusd`; macOS uses the unbuffered receive path |
+| Emulation | x86-64 test binaries under qemu-user 7.2 on that virtual machine, against its arm64 `ubusd` | amd64 | compatibility, unit (2 skipped: qemu does not report truncated ancillary data) and 3 minute stress runs passed; no race detector |
+| Not run | amd64 hardware; mips, mipsle (cross-compiled and vetted only) | | |
 
 Details per feature: [docs/compatibility.md](docs/compatibility.md).
 
@@ -219,56 +216,36 @@ SDK does not matter.
 
 ## Benchmarks
 
-Against libubus, 2026-12-03, median [lowest - highest] of 7 runs. Method,
-commands, raw reports and caveats (the Go client does more work per call;
-the 8 and 64 client rows compare one Go process with as many C processes):
-[docs/benchmarks.md](docs/benchmarks.md). Not measured on an OpenWrt 21.02
-device.
+Against libubus on the two physical routers: medians of 7 alternating runs
+of the ubusio client (commit 4c024fa; later library changes are in error
+and close paths) and of 14 runs of the libubus client on the same boards
+in the same sessions. **libubus is faster in every speed row on both
+boards and uses much less client CPU and, with few clients, memory.** The
+Go client also does more work per call, and the 8 and 64 client rows
+compare one Go process with as many C processes. Ranges, method, the
+comparison with the previous client and a virtual machine run (of the
+previous client; it says nothing about routers):
+[docs/performance-results.md](docs/performance-results.md),
+[docs/benchmarks.md](docs/benchmarks.md).
 
-### Physical router: MT7981 (2 x Cortex-A53), OpenWrt 25.12.5
-
-| Metric | libubus | ubusio |
-|---|---:|---:|
-| Call latency p50, µs | 87.2 [86.6 - 150] | 331 [324 - 368] |
-| Call latency p99, µs | 202 [178 - 395] | 695 [645 - 750] |
-| Calls/sec, 1 client | 10 712 [10 110 - 10 896] | 2 760 [2 161 - 2 852] |
-| Calls/sec, 8 clients | 16 078 [14 525 - 16 832] | 6 322 [3 170 - 6 576] |
-| Calls/sec, 64 clients | 12 920 [12 622 - 14 258] | 8 187 [7 285 - 8 424] |
-| Event throughput, send, events/s | 14 754 [13 623 - 15 048] | 3 704 [3 553 - 3 906] |
-| Event throughput, receive, events/s | 14 501 [13 985 - 19 279] | 12 806 [10 019 - 19 971] |
-| Idle VmRSS (approximate), KiB | 844 [760 - 848] | 3 544 [3 520 - 3 560] |
-| VmRSS after load (approximate, summed), 1 client, KiB | 644 [612 - 684] | 8 480 [8 448 - 8 904] |
-| VmRSS after load (approximate, summed), 8 clients, KiB | 5 184 [4 928 - 5 448] | 9 028 [8 856 - 9 100] |
-| VmRSS after load (approximate, summed), 64 clients, KiB | 41 412 [39 304 - 43 980] | 10 336 [10 248 - 10 628] |
-| Client CPU, 1 client: cores / µs per call | 0.32 [0.31 - 0.32] / 29.9 [29.2 - 30.5] | 0.83 [0.73 - 0.84] / 303 [295 - 338] |
-| Client CPU, 8 clients: cores / µs per call | 0.58 [0.51 - 0.62] / 36.4 [35.1 - 37.0] | 1.05 [0.71 - 1.11] / 170 [157 - 225] |
-| Client CPU, 64 clients: cores / µs per call | 0.61 [0.60 - 0.66] / 46.9 [46.5 - 47.5] | 1.18 [1.08 - 1.19] / 143 [141 - 148] |
-| Cold start in a running process (connect, lookup, call), p50 / p99, µs | 601 [598 - 611] / 1 041 [934 - 1 385] | 1 505 [1 469 - 1 529] / 2 518 [2 278 - 5 759] |
-| Cold start of a whole process, p50 / p99, µs | 2 882 [2 862 - 3 287] / 4 545 [3 770 - 9 782] | 7 788 [7 703 - 9 908] / 11 874 [9 881 - 27 513] |
-
-### Virtual machine (not router hardware), ubusd and libubus of OpenWrt 21.02
-
-Debian 11, kernel 5.10, arm64, 4 virtual CPUs; the C programs use its
-glibc. RSS counts shared pages in every process.
-
-| Metric | libubus | ubusio |
-|---|---:|---:|
-| Call latency p50, µs | 71.9 [71.0 - 78.6] | 89.6 [88.9 - 94.8] |
-| Call latency p99, µs | 155 [152 - 701] | 203 [182 - 211] |
-| Calls/sec, 1 client | 13 914 [13 292 - 14 678] | 10 982 [10 464 - 11 560] |
-| Calls/sec, 8 clients | 100 610 [98 787 - 106 756] | 112 683 [98 715 - 113 860] |
-| Calls/sec, 64 clients | 164 682 [161 722 - 167 239] | 183 561 [175 016 - 191 058] |
-| Event throughput, send, events/s | 24 010 [23 591 - 24 241] | 23 963 [23 578 - 24 693] |
-| Event throughput, receive, events/s | 22 958 [22 258 - 25 289] | 25 491 [25 295 - 28 236] |
-| Idle RSS / PSS, KiB | 1 212 [1 124 - 1 292] / 257 [253 - 258] | 7 092 [7 084 - 7 096] / 7 088 [7 080 - 7 092] |
-| RSS / PSS after load, 1 client, KiB | 1 116 [1 100 - 1 180] / 206 [204 - 209] | 10 004 [9 480 - 11 704] / 10 000 [9 476 - 11 700] |
-| RSS / PSS after load, 8 clients, KiB | 8 892 [8 752 - 9 344] / 1 246 [1 220 - 1 254] | 11 116 [10 216 - 11 856] / 11 112 [10 212 - 11 852] |
-| RSS / PSS after load, 64 clients, KiB | 71 268 [70 456 - 74 688] / 7 834 [7 769 - 8 040] | 13 012 [11 224 - 13 412] / 13 008 [11 220 - 13 408] |
-| Client CPU, 1 client: cores / µs per call | 0.31 [0.31 - 0.32] / 22.3 [21.5 - 23.9] | 0.94 [0.93 - 0.96] / 85.8 [83.0 - 90.1] |
-| Client CPU, 8 clients: cores / µs per call | 1.52 [1.49 - 1.53] / 15.1 [14.0 - 15.4] | 1.90 [1.82 - 1.90] / 16.8 [16.6 - 18.4] |
-| Client CPU, 64 clients: cores / µs per call | 1.58 [1.58 - 1.59] / 9.59 [9.47 - 9.80] | 1.92 [1.91 - 1.93] / 10.4 [9.98 - 11.0] |
-| Cold start in a running process (connect, lookup, call), p50 / p99, µs | 154 [152 - 157] / 187 [179 - 207] | 182 [145 - 185] / 253 [239 - 427] |
-| Cold start of a whole process, p50 / p99, µs | 377 [375 - 387] / 465 [437 - 487] | 648 [589 - 652] / 769 [744 - 941] |
+| Metric (median) | MT7981: libubus | MT7981: ubusio | Orange Pi Zero: libubus | Orange Pi Zero: ubusio |
+|---|---:|---:|---:|---:|
+| Small call p50, µs | 87.5 | 268 | 177 | 333 |
+| Small call p99, µs | 223 | 605 | 204 | 477 |
+| 64 KiB call p50, µs | 1 048 | 1 741 | 1 257 | 3 217 |
+| Calls/s, 1 client | 10 043 | 2 854 | 5 713 | 2 804 |
+| Calls/s, 8 clients | 14 988 | 8 901 | 13 371 | 7 680 |
+| Calls/s, 64 clients | 13 263 | 9 607 | 10 782 | 9 110 |
+| CPU µs/call, 1 client | 30.1 | 241 | 56.4 | 407 |
+| CPU µs/call, 64 clients | 47 | 99 | 73.5 | 250 |
+| Events sent/s | 14 589 | 4 216 | 9 276 | 3 396 |
+| Events received/s | 14 212 | 12 457 | 9 274 | 5 927 |
+| Incoming invoke p50, µs | 88.6 | 383 | 172 | 463 |
+| List 1000 objects p50, µs | 6 731 | 9 454 | 9 882 | 13 873 |
+| Connect, lookup, call p50, µs | 601 | 1 493 | 525 | 1 631 |
+| Process start to exit p50, µs | 2 900 | 7 889 | 3 688 | 12 164 |
+| Idle VmRSS, KB | 848 | 3 936 | 532 | 3 372 |
+| After sequential calls VmRSS, KB | 1 052 | 8 532 | 872 | 7 700 |
 
 ## Development
 

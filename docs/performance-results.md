@@ -8,7 +8,7 @@ median of the MT7981 recheck did not repeat in two further comparisons of
 ## Method
 
 - Before: client built at 5d5d9f4. After: client built at 4c024fa (fixes
-  1-3 and the review fixes; later commits do not change the library).
+  1-3 and the review fixes; the later library change, 76955b3, is in error and close paths).
 - Go 1.27.1 with the flags of the baseline; the C programs and the stands
   are those of the baseline.
 - Both clients are on the board at once and alternate in one session

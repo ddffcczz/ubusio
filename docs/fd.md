@@ -79,7 +79,11 @@ its final status; data replies cannot carry one.
 
 Tested against the in-process stand-in (which implements the forwarding
 and closing rules above) with real pipes, split headers, extra
-descriptors and leak checks. `TestCompatFDGo` and the C-peer scenario
-`TestCompatFD` (the `fdwrite`/`fdpipe` methods of `compat/peer.c`) pass
-against the real ubusd and libubus of OpenWrt 25.12.5 and 21.02 on arm64
-(21.02 on a Debian virtual machine, not on a device).
+descriptors and leak checks. `TestCompatFDGo`, the C-peer scenario
+`TestCompatFD` (the `fdwrite`/`fdpipe` methods of `compat/peer.c`) and the
+lifecycle stress with descriptors pass against the real ubusd and libubus
+on two physical boards (OpenWrt 25.12.5 on arm64, OpenWrt 21.02.2 on
+ARMv7), on an arm64 virtual machine (21.02 and 25.12) and, with x86-64
+test binaries under emulation, against that machine's arm64 ubusd; see
+[compatibility.md](compatibility.md#verification-of-v020). An x86-64
+ubusd has not been used.
