@@ -91,8 +91,7 @@ no race reported.
 
 An earlier run, at 76955b3, failed in `TestWriteAfterBlockedWrite`: its
 deadlines were too tight for the race detector on several CPUs (it failed
-in about a third of repeated runs, also with the code from before this
-release's last fix). 5832c97 changes that test only.
+in about a third of repeated runs). 5832c97 changes that test only.
 
 ### Emulation: x86-64 under qemu-user 7.2 (not amd64 hardware)
 
