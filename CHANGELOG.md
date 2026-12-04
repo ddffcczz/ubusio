@@ -31,7 +31,7 @@ No change of the exported API.
 
 - If the removal request of `Unsubscribe` or `UnsubscribeID` cannot be sent
   in time (a stuck socket, no free in-flight slot; the limit is the request
-  timeout, or the deadline of the call), the subscription stays at ubusd
+  timeout, or a later deadline of the call), the subscription stays at ubusd
   until the `Subscriber` is closed, and subscribing again then delivers
   twice. The error is returned if the call still waits.
 

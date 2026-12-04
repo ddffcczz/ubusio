@@ -188,8 +188,8 @@ way, for other changes and for ubusd.
   remove it at ubusd whatever happens to the caller's context, without
   taking a turn among the changes. A subscription to the same object waits
   for that removal, and with it the later changes of the `Subscriber`. A
-  removal request that cannot be sent in time (the request timeout, or the
-  deadline of the call) leaves the subscription at ubusd until the
+  removal request that cannot be sent in time (the request timeout, or a
+  later deadline of the call) leaves the subscription at ubusd until the
   `Subscriber` is closed. A target that goes away before the subscription
   to it is recorded leaves a watched path pending; a `Subscribe` that was
   making it fails with `StatusNotFound`.
