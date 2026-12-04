@@ -1,7 +1,14 @@
-# Keeps the commit SHA pins of the workflows up to date. The module has no
-# Go dependencies. The golangci-lint version in ci.yml is updated by hand.
+# Keeps the commit SHA pins of the workflows and the base image digest of the
+# compatibility container up to date. The module has no Go dependencies. The
+# golangci-lint version in ci.yml is updated by hand.
 version: 2
 updates:
+  - package-ecosystem: docker
+    directory: /compat
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
   - package-ecosystem: github-actions
     directory: /
     schedule:

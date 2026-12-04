@@ -5,7 +5,7 @@
 #
 # Foreign architectures run through qemu-user inside the container; no
 # binfmt registration on the host is needed.
-FROM debian:bookworm
+FROM debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates git cmake make gcc libc6-dev pkg-config libjson-c-dev \
