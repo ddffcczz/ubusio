@@ -203,7 +203,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 		for _, p := range paths {
 			p := p
 			items = append(items, &restoreItem{
-				kind: "subscription", name: p.path, op: sub.op,
+				kind: "subscription", name: p.path, op: sub.changes,
 				alive: func() bool { return !sub.closed.Load() && sub.pathPending(p) },
 				done:  func(*session) bool { return false },
 				retry: func(ctx context.Context, s *session) error { return sub.trySubscribeOn(ctx, s, p) },

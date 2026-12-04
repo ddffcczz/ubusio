@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -272,4 +273,158 @@ func TestCompatShutdownUnderLoad(t *testing.T) {
 		}
 	}
 	t.Logf("%d admitted calls, all answered", answered)
+}
+
+// TestCompatSubscribeStalledUbusd: subscriptions given up or made
+// concurrently while ubusd answers nothing (stopped by a signal), and the
+// default request timeout against such a daemon.
+func TestCompatSubscribeStalledUbusd(t *testing.T) {
+	b := newBench(t, "")
+	if b.ubusd == nil {
+		t.Skip("needs a private ubusd started by the test (UBUSIO_UBUSD)")
+	}
+	cx := ctx(t)
+	pub, c := b.dial(), b.dial()
+	obj, err := pub.AddObject(cx, "compat.stall", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.NewSubscriber(cx, func(context.Context, *ubusio.Request) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Watch(cx, "compat.stall.absent"); err != nil {
+		t.Fatal(err)
+	}
+	signal := func(sig syscall.Signal) {
+		if err := b.ubusd.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer b.ubusd.Process.Signal(syscall.SIGCONT)
+	subscribers := func() int {
+		res, err := obj.NotifyWait(cx, "n", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(res)
+	}
+	abandon := func(f func(context.Context) error) {
+		t.Helper()
+		short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := f(short)
+		if d := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || d > 2*time.Second {
+			t.Fatalf("got %v after %v", err, d)
+		}
+	}
+	later := func(f func(context.Context) error) <-chan error {
+		res := make(chan error, 1)
+		go func() { res <- f(cx) }()
+		return res
+	}
+	for name, k := range map[string]struct{ sub, unsub func(context.Context) error }{
+		"path": {
+			func(cx context.Context) error { return s.Subscribe(cx, "compat.stall") },
+			func(cx context.Context) error { return s.Unsubscribe(cx, "compat.stall") },
+		},
+		"id": {
+			func(cx context.Context) error { return s.SubscribeID(cx, obj.ID()) },
+			func(cx context.Context) error { return s.UnsubscribeID(cx, obj.ID()) },
+		},
+	} {
+		// Given up: ubusd keeps nothing.
+		signal(syscall.SIGSTOP)
+		abandon(k.sub)
+		signal(syscall.SIGCONT)
+		eventually(t, func() bool { return subscribers() == 0 })
+		// Given up and followed by another call: the removal of the
+		// first does not take the second away.
+		signal(syscall.SIGSTOP)
+		abandon(k.sub)
+		next := later(k.sub)
+		time.Sleep(100 * time.Millisecond)
+		signal(syscall.SIGCONT)
+		if err := <-next; err != nil {
+			t.Fatal(name, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if n := subscribers(); n != 1 {
+			t.Fatalf("%s: %d subscribers", name, n)
+		}
+		if err := k.unsub(cx); err != nil {
+			t.Fatal(name, err)
+		}
+		// Concurrent calls: neither succeeds before ubusd answers.
+		signal(syscall.SIGSTOP)
+		one, two := later(k.sub), later(k.sub)
+		time.Sleep(200 * time.Millisecond)
+		if len(one) != 0 || len(two) != 0 {
+			t.Fatalf("%s: success without an answer", name)
+		}
+		signal(syscall.SIGCONT)
+		for _, ch := range []<-chan error{one, two} {
+			if err := <-ch; err != nil {
+				t.Fatal(name, err)
+			}
+		}
+		if n := subscribers(); n != 1 {
+			t.Fatalf("%s: %d subscribers", name, n)
+		}
+		if err := k.unsub(cx); err != nil {
+			t.Fatal(name, err)
+		}
+		eventually(t, func() bool { return subscribers() == 0 })
+	}
+
+	// By path and by id: one subscription at ubusd, kept until both are
+	// removed.
+	if err := s.SubscribeID(cx, obj.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Subscribe(cx, "compat.stall"); err != nil {
+		t.Fatal(err)
+	}
+	if n := subscribers(); n != 1 {
+		t.Fatalf("both: %d subscribers", n)
+	}
+	if err := s.UnsubscribeID(cx, obj.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if n := subscribers(); n != 1 {
+		t.Fatalf("path left: %d subscribers", n)
+	}
+	if err := s.Unsubscribe(cx, "compat.stall"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return subscribers() == 0 })
+
+	// The default request timeout bounds whole operations.
+	const timeout = 500 * time.Millisecond
+	d := b.dial(ubusio.WithRequestTimeout(timeout))
+	ds, err := d.NewSubscriber(cx, func(context.Context, *ubusio.Request) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.Watch(cx, "compat.stall.absent"); err != nil {
+		t.Fatal(err)
+	}
+	signal(syscall.SIGSTOP)
+	for name, f := range map[string]func(context.Context) error{
+		"Subscribe": func(cx context.Context) error { return ds.Subscribe(cx, "compat.stall") },
+		"AddObject": func(cx context.Context) error { _, err := d.AddObject(cx, "compat.stall.new", nil); return err },
+	} {
+		start := time.Now()
+		err := f(context.Background())
+		if el := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || el < timeout || el > 3*timeout {
+			t.Fatalf("%s: got %v after %v", name, err, el)
+		}
+	}
+	signal(syscall.SIGCONT)
+	eventually(t, func() bool { return subscribers() == 0 })
+	eventually(t, func() bool {
+		_, err := d.AddObject(cx, "compat.stall.new", nil)
+		return err == nil
+	})
 }

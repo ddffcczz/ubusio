@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
 )
@@ -301,15 +302,21 @@ var ErrNotRegistered = errors.New("ubusio: not registered on the current connect
 
 // pinned waits for a live session and returns it with the entity's id on
 // that session. Holding the registration lock while reading guarantees
-// that a restore has either completed or not started.
-func (c *Conn) pinned(ctx context.Context, b *bound) (*session, uint32, error) {
+// that a restore has either completed or not started. until is the end of
+// the default request timeout of the operation, as in exchange.
+func (c *Conn) pinned(ctx context.Context, b *bound, until time.Time) (*session, uint32, error) {
 	for {
-		s, err := c.session(ctx)
+		s, err := c.sessionUntil(ctx, until)
 		if err != nil {
 			return nil, 0, err
 		}
-		if err := c.regSem.RLock(ctx); err != nil {
-			return nil, 0, err
+		if !c.regSem.tryRLock() {
+			bctx, cancel := bounded(ctx, until)
+			err := c.regSem.RLock(bctx)
+			cancel()
+			if err != nil {
+				return nil, 0, err
+			}
 		}
 		id, ok := b.idOn(s)
 		cur, _ := c.liveSession()
@@ -321,6 +328,9 @@ func (c *Conn) pinned(ctx context.Context, b *bound) (*session, uint32, error) {
 			return nil, 0, ErrNotRegistered
 		}
 		// The session changed meanwhile: try again.
+		if err := expired(ctx, until); err != nil {
+			return nil, 0, err
+		}
 	}
 }
 
@@ -499,11 +509,12 @@ func (o *Object) Notify(ctx context.Context, method string, data any) error {
 		return opError("notify", o.path, method, err)
 	}
 	defer done()
-	s, id, err := o.c.pinned(ctx, &o.bind)
+	until := o.c.defaultUntil(ctx) // of the operation as a whole
+	s, id, err := o.c.pinned(ctx, &o.bind, until)
 	if err != nil {
 		return opError("notify", o.path, method, err)
 	}
-	err = o.c.do(ctx, exchange{typ: msgNotify, peer: id, sess: s, build: func(m *msgBuilder) error {
+	err = o.c.do(ctx, exchange{typ: msgNotify, peer: id, sess: s, until: until, build: func(m *msgBuilder) error {
 		m.u32(attrObjID, id)
 		m.str(attrMethod, method)
 		if err := m.nested(attrData, func(b []byte) ([]byte, error) { return append(b, payload...), nil }); err != nil {
@@ -544,7 +555,8 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 		return nil, opError("notify", o.path, method, err)
 	}
 	defer done()
-	s, id, err := o.c.pinned(ctx, &o.bind)
+	until := o.c.defaultUntil(ctx) // of the operation as a whole
+	s, id, err := o.c.pinned(ctx, &o.bind, until)
 	if err != nil {
 		return nil, opError("notify", o.path, method, err)
 	}
@@ -558,6 +570,7 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 		typ:   msgNotify,
 		peer:  id,
 		sess:  s,
+		until: until,
 		match: func(uint32) bool { return true },
 		build: func(m *msgBuilder) error {
 			m.u32(attrObjID, id)

@@ -1,0 +1,528 @@
+//go:build unix
+
+package ubusio
+
+import (
+	"context"
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// subFixture is a published object and a subscriber on another
+// connection.
+type subFixture struct {
+	srv   interface{ Subscribers(string) int }
+	c     *Conn
+	obj   *Object
+	s     *Subscriber
+	notes atomic.Int32
+}
+
+func noopHandler(context.Context, *Request) error { return nil }
+
+// subscribeBoth are the two ways to subscribe.
+var subscribeBoth = []struct {
+	name        string
+	subscribe   func(ctx context.Context, f *subFixture) error
+	unsubscribe func(ctx context.Context, f *subFixture) error
+}{
+	{"path",
+		func(ctx context.Context, f *subFixture) error { return f.s.Subscribe(ctx, "src") },
+		func(ctx context.Context, f *subFixture) error { return f.s.Unsubscribe(ctx, "src") }},
+	{"id",
+		func(ctx context.Context, f *subFixture) error { return f.s.SubscribeID(ctx, f.obj.ID()) },
+		func(ctx context.Context, f *subFixture) error { return f.s.UnsubscribeID(ctx, f.obj.ID()) }},
+}
+
+func newSubFixture(t *testing.T, opts ...Option) (*subFixture, func(method string) (<-chan struct{}, func())) {
+	t.Helper()
+	srv := startServer(t)
+	pub := dialT(t, srv)
+	obj, err := pub.AddObject(ctxT(t), "src", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &subFixture{srv: srv, c: dialT(t, srv, opts...), obj: obj}
+	f.s, err = f.c.NewSubscriber(ctxT(t), func(context.Context, *Request) error { f.notes.Add(1); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The connection's watcher is in place from here on.
+	if err := f.s.Watch(ctxT(t), "absent"); err != nil {
+		t.Fatal(err)
+	}
+	return f, srv.Hold
+}
+
+// delivered expects exactly one delivery of one notification.
+func (f *subFixture) delivered(t *testing.T) {
+	t.Helper()
+	before := f.notes.Load()
+	if _, err := f.obj.NotifyWait(ctxT(t), "n", nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.notes.Load() - before; n != 1 {
+		t.Fatalf("notification delivered %d times", n)
+	}
+}
+
+func (f *subFixture) subscribers(t *testing.T, want int) {
+	t.Helper()
+	waitFor(t, func() bool { return f.srv.Subscribers("src") == want })
+}
+
+func start(f func() error) <-chan error {
+	ch := make(chan error, 1)
+	go func() { ch <- f() }()
+	return ch
+}
+
+// A subscription whose caller gave up after the request was sent is
+// removed again, and a later call makes a new one.
+func TestAbandonedSubscribeIsUndone(t *testing.T) {
+	for _, k := range subscribeBoth {
+		t.Run(k.name, func(t *testing.T) {
+			f, hold := newSubFixture(t)
+			seen, release := hold("subscribe")
+			ctx, cancel := context.WithCancel(context.Background())
+			res := start(func() error { return k.subscribe(ctx, f) })
+			await(t, seen, "subscribe")
+			cancel()
+			// Without waiting for ubusd.
+			if err := recvErr(t, res, "subscribe"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v", err)
+			}
+			if err := k.unsubscribe(ctxT(t), f); !errors.Is(err, StatusNotFound) {
+				t.Fatalf("unsubscribe: %v", err)
+			}
+			release()
+			f.subscribers(t, 0)
+			if err := k.subscribe(ctxT(t), f); err != nil {
+				t.Fatal(err)
+			}
+			f.subscribers(t, 1)
+			f.delivered(t)
+		})
+	}
+}
+
+// The caller does not wait for the removal either.
+func TestAbandonedSubscribeDoesNotWaitForRemoval(t *testing.T) {
+	for _, k := range subscribeBoth {
+		t.Run(k.name, func(t *testing.T) {
+			f, hold := newSubFixture(t)
+			seen, release := hold("subscribe")
+			removal, releaseRemoval := hold("unsubscribe")
+			ctx, cancel := context.WithCancel(context.Background())
+			res := start(func() error { return k.subscribe(ctx, f) })
+			await(t, seen, "subscribe")
+			cancel()
+			if err := recvErr(t, res, "subscribe"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v", err)
+			}
+			release()
+			await(t, removal, "unsubscribe")
+			// A new subscription is not sent before the removal is over.
+			next := start(func() error { return k.subscribe(ctxT(t), f) })
+			pending(t, next, "subscribe during the removal")
+			releaseRemoval()
+			if err := recvErr(t, next, "subscribe"); err != nil {
+				t.Fatal(err)
+			}
+			f.subscribers(t, 1)
+			f.delivered(t)
+		})
+	}
+}
+
+// A call made while an abandoned one is still unanswered is not undone by
+// the removal of the abandoned one.
+func TestSubscribeAfterAbandonedOne(t *testing.T) {
+	for _, k := range subscribeBoth {
+		t.Run(k.name, func(t *testing.T) {
+			f, hold := newSubFixture(t)
+			seen, release := hold("subscribe")
+			ctx, cancel := context.WithCancel(context.Background())
+			first := start(func() error { return k.subscribe(ctx, f) })
+			await(t, seen, "subscribe")
+			second := start(func() error { return k.subscribe(ctxT(t), f) })
+			pending(t, second, "second subscribe")
+			cancel()
+			if err := recvErr(t, first, "first"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v", err)
+			}
+			pending(t, second, "second subscribe")
+			release()
+			if err := recvErr(t, second, "second"); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+			f.subscribers(t, 1)
+			f.delivered(t)
+		})
+	}
+}
+
+// A request that ubusd does not answer in time is undone too.
+func TestUnansweredSubscribeIsUndone(t *testing.T) {
+	for _, k := range subscribeBoth {
+		t.Run(k.name, func(t *testing.T) {
+			f, hold := newSubFixture(t, WithRequestTimeout(testTimeout))
+			_, release := hold("subscribe")
+			defer release()
+			if err := k.subscribe(context.Background(), f); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("got %v", err)
+			}
+			f.subscribers(t, 0)
+		})
+	}
+}
+
+// A concurrent call for the same target reports success only once the
+// subscription exists, and its own context bounds its wait.
+func TestConcurrentSubscribeSameTarget(t *testing.T) {
+	for _, k := range subscribeBoth {
+		t.Run(k.name, func(t *testing.T) {
+			f, hold := newSubFixture(t)
+			seen, release := hold("subscribe")
+			first := start(func() error { return k.subscribe(ctxT(t), f) })
+			await(t, seen, "subscribe")
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			if err := k.subscribe(ctx, f); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("impatient call: %v", err)
+			}
+			second := start(func() error { return k.subscribe(ctxT(t), f) })
+			pending(t, second, "second subscribe")
+			release()
+			for _, ch := range []<-chan error{first, second} {
+				if err := recvErr(t, ch, "subscribe"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.subscribers(t, 1)
+			f.delivered(t)
+		})
+	}
+}
+
+// A waiting call does not inherit the failure of the one before it.
+func TestConcurrentSubscribeAfterFailure(t *testing.T) {
+	var armed atomic.Bool
+	at, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	f, _ := newSubFixture(t, withHooks(testHooks{registering: func() {
+		if armed.CompareAndSwap(true, false) {
+			close(at)
+			<-resume
+		}
+	}}))
+	defer unblock()
+	armed.Store(true)
+	first := start(func() error { return f.s.Subscribe(ctxT(t), "none") })
+	await(t, at, "subscription")
+	second := start(func() error { return f.s.Subscribe(ctxT(t), "none") })
+	pending(t, second, "second subscribe")
+	unblock()
+	for _, ch := range []<-chan error{first, second} {
+		if err := recvErr(t, ch, "subscribe"); !errors.Is(err, StatusNotFound) {
+			t.Fatalf("got %v", err)
+		}
+	}
+}
+
+// An object that appears while Subscribe is under way does not make it
+// fail: the retry the appearance triggers waits for its turn.
+func TestSubscribeWhileTargetAppears(t *testing.T) {
+	srv := startServer(t)
+	pub := dialT(t, srv)
+	var armed atomic.Bool
+	at, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	c := dialT(t, srv, withHooks(testHooks{registering: func() {
+		if armed.CompareAndSwap(true, false) {
+			close(at)
+			<-resume
+		}
+	}}))
+	defer unblock()
+	s, err := c.NewSubscriber(ctxT(t), noopHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Watch(ctxT(t), "absent"); err != nil {
+		t.Fatal(err)
+	}
+	armed.Store(true)
+	res := start(func() error { return s.Subscribe(ctxT(t), "late") })
+	await(t, at, "subscription")
+	if _, err := pub.AddObject(ctxT(t), "late", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		sub := s.byPath["late"]
+		return sub != nil && sub.queued
+	})
+	unblock()
+	if err := recvErr(t, res, "Subscribe"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.byPath["late"].queued
+	})
+	if n := srv.Subscribers("late"); n != 1 {
+		t.Fatalf("%d subscriptions", n)
+	}
+}
+
+// UnsubscribeID of a subscription still being made leaves nothing behind.
+func TestUnsubscribeIDDuringSubscribe(t *testing.T) {
+	f, hold := newSubFixture(t)
+	seen, release := hold("subscribe")
+	res := start(func() error { return f.s.SubscribeID(ctxT(t), f.obj.ID()) })
+	await(t, seen, "subscribe")
+	if err := f.s.UnsubscribeID(ctxT(t), f.obj.ID()); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := recvErr(t, res, "SubscribeID"); err != nil {
+		t.Fatal(err)
+	}
+	f.subscribers(t, 0)
+}
+
+// A subscriber subscribes to a target once, by path and by id together;
+// removing one of the two leaves the other.
+func TestSubscribeSameTargetBothWays(t *testing.T) {
+	for i, first := range subscribeBoth {
+		second := subscribeBoth[1-i]
+		for _, remove := range subscribeBoth {
+			t.Run(first.name+" first, remove "+remove.name, func(t *testing.T) {
+				f, _ := newSubFixture(t)
+				for _, k := range []func(context.Context, *subFixture) error{first.subscribe, second.subscribe} {
+					if err := k(ctxT(t), f); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.subscribers(t, 1)
+				f.delivered(t)
+				if err := remove.unsubscribe(ctxT(t), f); err != nil {
+					t.Fatal(err)
+				}
+				f.subscribers(t, 1)
+				f.delivered(t)
+				other := subscribeBoth[0]
+				if remove.name == other.name {
+					other = subscribeBoth[1]
+				}
+				if err := other.unsubscribe(ctxT(t), f); err != nil {
+					t.Fatal(err)
+				}
+				f.subscribers(t, 0)
+			})
+		}
+	}
+}
+
+// Subscribe of an object that is only watched for does not report success;
+// the watch stays.
+func TestSubscribeAfterWatchOfMissing(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		srv := startServer(t)
+		var armed atomic.Bool
+		entered, proceed := make(chan struct{}), make(chan struct{})
+		pub := dialT(t, srv)
+		c := dialT(t, srv, withHooks(testHooks{registering: func() {
+			if armed.CompareAndSwap(true, false) {
+				close(entered)
+				<-proceed
+			}
+		}}))
+		s, err := c.NewSubscriber(ctxT(t), noopHandler)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Watch(ctxT(t), "absent"); err != nil {
+			t.Fatal(err)
+		}
+		var watch <-chan error
+		if concurrent {
+			armed.Store(true)
+			watch = start(func() error { return s.Watch(ctxT(t), "late") })
+			await(t, entered, "Watch")
+		} else if err := s.Watch(ctxT(t), "late"); err != nil {
+			t.Fatal(err)
+		}
+		res := start(func() error { return s.Subscribe(ctxT(t), "late") })
+		if concurrent {
+			// Subscribe waits for the Watch under way.
+			select {
+			case err := <-res:
+				t.Fatalf("returned during Watch: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+			close(proceed)
+		}
+		if err := recvErr(t, res, "Subscribe"); !errors.Is(err, StatusNotFound) {
+			t.Fatalf("concurrent=%v: got %v", concurrent, err)
+		}
+		if concurrent {
+			if err := recvErr(t, watch, "Watch"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := pub.AddObject(ctxT(t), "late", nil); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool { return srv.Subscribers("late") == 1 })
+		if err := s.Subscribe(ctxT(t), "late"); err != nil {
+			t.Fatal(err)
+		}
+		if n := srv.Subscribers("late"); n != 1 {
+			t.Fatalf("%d subscriptions", n)
+		}
+	}
+}
+
+// Calls given up while they wait for another subscription change leave
+// nothing waiting, also without a request timeout.
+func TestAbandonedWaitersDoNotPileUp(t *testing.T) {
+	f, hold := newSubFixture(t, WithRequestTimeout(0))
+	seen, release := hold("subscribe")
+	defer release()
+	first := start(func() error { return f.s.SubscribeID(ctxT(t), f.obj.ID()) })
+	await(t, seen, "subscribe")
+	before := runtime.NumGoroutine()
+	for range 50 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		if err := f.s.SubscribeID(ctx, f.obj.ID()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		cancel()
+	}
+	waitFor(t, func() bool { return runtime.NumGoroutine() <= before+5 })
+	release()
+	if err := recvErr(t, first, "first"); err != nil {
+		t.Fatal(err)
+	}
+	f.subscribers(t, 1)
+}
+
+// Close does not wait for a subscription that ubusd has not answered.
+func TestCloseDuringUnansweredSubscribe(t *testing.T) {
+	f, hold := newSubFixture(t, WithRequestTimeout(0))
+	seen, release := hold("subscribe")
+	defer release()
+	res := start(func() error { return f.s.SubscribeID(ctxT(t), f.obj.ID()) })
+	await(t, seen, "subscribe")
+	closed := start(f.s.Close)
+	if err := recvErr(t, closed, "Close"); err != nil {
+		t.Fatal(err)
+	}
+	f.subscribers(t, 0)
+	release()
+	recvErr(t, res, "SubscribeID")
+}
+
+// The retry that the appearance of an object triggers does not wait for a
+// connection without bound: in lazy mode it may be the one that dials.
+func TestRetryDialIsBounded(t *testing.T) {
+	c, err := Dial(ctxT(t), WithSocketPath(silentServer(t)), WithLazyConnect(), WithRequestTimeout(testTimeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	s := &Subscriber{c: c, byPath: map[string]*subscription{}, byID: map[uint32]*subscription{},
+		op: newCtxMutex(), changes: newCtxMutex()}
+	s.byPath["late"] = &subscription{path: "late"}
+	s.objectAdded("late")
+	waitFor(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.byPath["late"].queued
+	})
+}
+
+// The session may be lost while an abandoned subscription is unanswered.
+func TestAbandonedSubscribeLostSession(t *testing.T) {
+	srv := startServer(t)
+	pub := dialT(t, srv, WithReconnect(ExponentialBackoff(10*time.Millisecond, 50*time.Millisecond)))
+	if _, err := pub.AddObject(ctxT(t), "src", nil); err != nil {
+		t.Fatal(err)
+	}
+	c := dialT(t, srv, WithReconnect(ExponentialBackoff(10*time.Millisecond, 50*time.Millisecond)))
+	s, err := c.NewSubscriber(ctxT(t), noopHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Watch(ctxT(t), "absent"); err != nil {
+		t.Fatal(err)
+	}
+	seen, release := srv.Hold("subscribe")
+	ctx, cancel := context.WithCancel(context.Background())
+	res := start(func() error { return s.Subscribe(ctx, "src") })
+	await(t, seen, "subscribe")
+	cancel()
+	if err := recvErr(t, res, "Subscribe"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	old := c.ID()
+	srv.DropClients()
+	release()
+	waitFor(t, func() bool { id := c.ID(); return id != 0 && id != old && srv.HasPath("src") })
+	if n := srv.Subscribers("src"); n != 0 {
+		t.Fatalf("%d subscriptions restored", n)
+	}
+	if err := s.Subscribe(ctxT(t), "src"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return srv.Subscribers("src") == 1 })
+}
+
+// Waiting for the connection's object watcher, which another call is
+// registering, is bounded by the caller's own context.
+func TestSubscribeWaitingForWatcher(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv)
+	s, err := c.NewSubscriber(ctxT(t), noopHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen, release := srv.Hold("register")
+	first := start(func() error { return s.Watch(ctxT(t), "a") })
+	await(t, seen, "register")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	second := start(func() error { return s.Watch(ctx, "b") })
+	if err := recvErr(t, second, "second Watch"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	release()
+	if err := recvErr(t, first, "first Watch"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Conn.Subscribe does not wait for the removal of what it made once its
+// context has ended.
+func TestConnSubscribeCancelled(t *testing.T) {
+	f, hold := newSubFixture(t)
+	seen, release := hold("subscribe")
+	ctx, cancel := context.WithCancel(context.Background())
+	res := start(func() error { _, err := f.c.Subscribe(ctx, "src", noopHandler); return err })
+	await(t, seen, "subscribe")
+	cancel()
+	if err := recvErr(t, res, "Subscribe"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	release()
+	f.subscribers(t, 0)
+}

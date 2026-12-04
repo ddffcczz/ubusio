@@ -13,6 +13,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -211,6 +212,13 @@ const addObjectHold = "add_object"
 
 // pingHold is the Hold name for the whole answer to a ping.
 const pingHold = "ping"
+
+// subscribeHold and unsubscribeHold are the Hold names for the status of
+// a successful subscribe or unsubscribe, which takes effect at once.
+const (
+	subscribeHold   = "subscribe"
+	unsubscribeHold = "unsubscribe"
+)
 
 // Hold keeps back the daemon's answer (for the built-in objects, whose
 // effect still happens at once) or the forwarding (for published objects)
@@ -610,8 +618,16 @@ func (s *Server) handle(c *client, typ uint8, seq uint16, peer uint32, body []by
 		return
 	case msgSubscribe:
 		st = s.subscribe(c, a)
+		if st == 0 {
+			s.answer(subscribeHold, func() { status(c, seq, peer, 0) })
+			return
+		}
 	case msgUnsubscribe:
 		st = s.unsubscribe(c, a)
+		if st == 0 {
+			s.answer(unsubscribeHold, func() { status(c, seq, peer, 0) })
+			return
+		}
 	case msgNotify:
 		st = s.notify(c, seq, peer, a)
 		if st == 0 {
@@ -882,9 +898,15 @@ func (s *Server) unsubscribe(c *client, a map[uint8][]byte) uint32 {
 	if o.owner != c {
 		return stInvalidArgument
 	}
+	// Like ubusd: every subscribe adds an entry, an unsubscribe removes
+	// one.
 	for _, t := range o.targets {
 		if t.id == tid {
-			s.unlink(o, t)
+			t.subscribers = withoutOne(t.subscribers, o)
+			o.targets = withoutOne(o.targets, t)
+			if len(t.subscribers) == 0 && s.objects[t.id] == t {
+				s.notifyActive(t)
+			}
 			return 0
 		}
 	}
@@ -907,6 +929,13 @@ func without(l []*object, o *object) []*object {
 		}
 	}
 	return out
+}
+
+func withoutOne(l []*object, o *object) []*object {
+	if i := slices.Index(l, o); i >= 0 {
+		return slices.Delete(l, i, i+1)
+	}
+	return l
 }
 
 func (s *Server) notifyActive(t *object) {

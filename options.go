@@ -103,10 +103,9 @@ func WithMaxInflight(n int) Option {
 	}
 }
 
-// WithRequestTimeout sets the timeout applied to requests whose context
-// has no deadline. It does not bound the wait for a new connection in
-// notifications and registrations; give those a context deadline. Zero
-// disables the implicit timeout; a registration or removal that ubusd
+// WithRequestTimeout sets the timeout applied to operations whose context
+// has no deadline. It bounds the operation as a whole, from the wait for a
+// connection to the last reply. Zero disables the implicit timeout; a registration or removal that ubusd
 // never answers then lasts, also after its caller gave up, until the
 // connection is lost or closed, and Shutdown waits for a registration as
 // long as its own context allows.

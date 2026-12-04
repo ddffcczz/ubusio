@@ -103,11 +103,10 @@ More in [example_test.go](example_test.go) and the package documentation.
   `ErrMultipleReplies` if a method sends more than one; `CallMany` returns
   all, `CallEach` streams them, `CallInto` decodes into a struct. A path
   ending in `*` must match exactly one object (`ErrMultipleObjects`
-  otherwise); `Objects` lists matches. Requests without a context
-  deadline get a default timeout (30 s; it does not bound the wait for a
-  new connection in notifications and registrations), and every socket write is
-  bounded by a write timeout (10 s) so a stuck ubusd cannot block
-  goroutines.
+  otherwise); `Objects` lists matches. Operations without a context
+  deadline get a default timeout (30 s) for the operation as a whole, the
+  wait for a new connection included, and every socket write is bounded by
+  a write timeout (10 s) so a stuck ubusd cannot block goroutines.
 - **Errors** are `*ubusio.Error` wrapping a `Status` or one of the `Err*`
   values; use `errors.Is(err, ubusio.StatusNotFound)`. They never contain
   call data.
@@ -157,7 +156,7 @@ More in [example_test.go](example_test.go) and the package documentation.
   [docs/lifecycle.md](docs/lifecycle.md).
 - **Registrations** (`AddObject`, `Listen`, `Monitor`, `NewSubscriber`/`Subscribe`)
   return handles with an idempotent `Close` and `CloseOnDone(ctx)`.
-  The `ctx` passed to these calls bounds only the registration request
+  The `ctx` passed to these calls bounds only the wait for the registration
   (the convention of `net.Dialer.DialContext`), not the lifetime of the
   registration; use `CloseOnDone` to tie a registration to a context.
   With `WithReconnect` or `WithLazyConnect`, active registrations are

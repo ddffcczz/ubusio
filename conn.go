@@ -56,7 +56,7 @@ type Conn struct {
 	writers sync.WaitGroup // outbox writers of all sessions
 	bg      sync.WaitGroup // registration changes in progress (see spawn)
 
-	watcherMu sync.Mutex
+	watcherMu ctxMutex
 	watcher   *Listener
 
 	budget budget
@@ -111,13 +111,14 @@ func newConn(opts []Option) *Conn {
 		f(&o)
 	}
 	c := &Conn{
-		opts:     o,
-		decoder:  blobmsg.Decoder{MaxDepth: o.maxDepth, MaxSize: o.maxMessageSize},
-		inflight: make(chan struct{}, o.maxInflight),
-		closeCh:  make(chan struct{}),
-		torn:     make(chan struct{}),
-		monOp:    newCtxMutex(),
-		idCache:  make(map[string]uint32),
+		opts:      o,
+		decoder:   blobmsg.Decoder{MaxDepth: o.maxDepth, MaxSize: o.maxMessageSize},
+		inflight:  make(chan struct{}, o.maxInflight),
+		closeCh:   make(chan struct{}),
+		torn:      make(chan struct{}),
+		monOp:     newCtxMutex(),
+		watcherMu: newCtxMutex(),
+		idCache:   make(map[string]uint32),
 	}
 	c.reg.init()
 	c.worker = newWorkerPool(o.handlerWorkers, o.handlerQueue)
@@ -523,9 +524,8 @@ func newSession(c *Conn, nc *net.UnixConn) *session {
 }
 
 func (s *session) handshake(ctx context.Context) error {
-	if dl, ok := ctx.Deadline(); ok {
-		s.nc.SetReadDeadline(dl)
-	}
+	// Not the context's deadline: the socket could reach it before the
+	// context does, and the error would not be the context's.
 	stop := context.AfterFunc(ctx, func() { s.nc.SetReadDeadline(time.Unix(1, 0)) })
 	defer stop()
 	var hb [frameHeaderLen]byte

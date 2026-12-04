@@ -28,6 +28,9 @@ type Subscriber struct {
 	closed  atomic.Bool
 	dropped atomic.Uint64
 	op      ctxMutex // see ops.go
+	// changes makes the subscription changes take turns. It is not op:
+	// Close does not wait for them.
+	changes ctxMutex
 	rm      remover
 
 	mu     sync.Mutex
@@ -36,10 +39,16 @@ type Subscriber struct {
 }
 
 type subscription struct {
-	path    string // empty for subscriptions made by id
-	target  uint32 // 0 while pending
-	running bool
-	dirty   bool
+	path   string // empty for subscriptions made by id
+	target uint32 // 0 while pending
+	// on is the session on which ubusd holds the subscription to target,
+	// nil while it does not.
+	on *session
+	// claimed while the call that makes the subscription has not
+	// returned: it may still be undone.
+	claimed bool
+	// queued while a retry waits for its turn.
+	queued bool
 }
 
 // SubscriberOption configures a Subscriber.
@@ -68,6 +77,7 @@ func (c *Conn) NewSubscriber(ctx context.Context, h Handler, opts ...SubscriberO
 		byPath:  make(map[string]*subscription),
 		byID:    make(map[uint32]*subscription),
 		op:      newCtxMutex(),
+		changes: newCtxMutex(),
 	}
 	for _, f := range opts {
 		f(s)
@@ -114,7 +124,8 @@ func (s *Subscriber) ID() uint32 { return s.bind.ID() }
 // were handled (those expecting no reply).
 func (s *Subscriber) Dropped() uint64 { return s.dropped.Load() }
 
-// Subscribe subscribes to the object at path, which must exist. ctx
+// Subscribe subscribes to the object at path, which must exist (also if
+// the path is already watched). ctx
 // bounds only this request; the subscription lasts until Unsubscribe or
 // Close.
 func (s *Subscriber) Subscribe(ctx context.Context, path string) error {
@@ -135,78 +146,240 @@ func (s *Subscriber) subscribePath(ctx context.Context, path string, pending boo
 		return opError("subscribe", path, "", ErrClosed)
 	}
 	defer s.c.holdDrain()() // Shutdown waits for a subscription under way
+	// One default timeout for all the steps.
+	ctx, cancel := s.c.withTimeout(ctx)
+	defer cancel()
 	// Watch for the target appearing before looking it up, so that no
 	// registration can slip between the two.
 	if err := s.c.ensureWatcher(ctx); err != nil {
 		return opError("subscribe", path, "", err)
 	}
+	sub := &subscription{path: path}
+	err := s.add(ctx, sub, !pending, func(ctx context.Context, sess *session) error {
+		if err := s.trySubscribeOn(ctx, sess, sub); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !pending && sub.target == 0 {
+			return StatusNotFound
+		}
+		return nil
+	})
+	return opError("subscribe", path, "", err)
+}
+
+// find returns the subscription that sub would duplicate; s.mu held.
+func (s *Subscriber) find(sub *subscription) *subscription {
+	if sub.path != "" {
+		return s.byPath[sub.path]
+	}
+	return s.byID[sub.target]
+}
+
+// forget drops sub from the subscriber's state; s.mu held.
+func (s *Subscriber) forget(sub *subscription) {
+	switch {
+	case s.find(sub) != sub:
+	case sub.path != "":
+		delete(s.byPath, sub.path)
+	default:
+		delete(s.byID, sub.target)
+	}
+}
+
+// held reports whether ubusd holds a subscription to target for another
+// subscription than sub, on session sess (nil: on any); s.mu held. ubusd
+// would keep a second one for the same target and deliver everything
+// twice, so a subscriber subscribes to a target once, whatever it was
+// asked to by.
+func (s *Subscriber) held(target uint32, sess *session, sub *subscription) bool {
+	holds := func(o *subscription) bool {
+		return o != nil && o != sub && o.target == target && o.on != nil && (sess == nil || o.on == sess)
+	}
+	if holds(s.byID[target]) {
+		return true
+	}
+	for _, o := range s.byPath {
+		if holds(o) {
+			return true
+		}
+	}
+	return false
+}
+
+// add makes the new subscription sub with subscribe, unless there is one
+// already; with active, one that is still pending does not count and is
+// tried first. The change is owned by the library like a registration (see
+// ops.go): it holds s.changes, so that it never overlaps another change of the
+// subscriber, a concurrent call for the same target waits for its
+// outcome, and what it did for a caller that gave up is undone before the
+// next change starts.
+func (s *Subscriber) add(ctx context.Context, sub *subscription, active bool,
+	subscribe func(ctx context.Context, sess *session) error) error {
 	s.mu.Lock()
-	if _, ok := s.byPath[path]; ok {
+	if old := s.find(sub); old != nil && !old.claimed && !(active && old.target == 0) {
 		s.mu.Unlock()
 		return nil
 	}
-	sub := &subscription{path: path}
-	s.byPath[path] = sub
 	s.mu.Unlock()
-
-	err := s.resync(ctx, sub)
+	var gaveUp bool // under s.mu
+	err := s.c.create(ctx, creation{
+		op: s.changes,
+		run: func(ctx context.Context, sess *session) error {
+			s.mu.Lock()
+			switch {
+			case s.closed.Load():
+				s.mu.Unlock()
+				return ErrClosed
+			case gaveUp:
+				s.mu.Unlock()
+				return context.Canceled
+			}
+			if old := s.find(sub); old != nil {
+				// Made by an earlier call.
+				pending := active && old.target == 0
+				s.mu.Unlock()
+				if !pending {
+					return nil
+				}
+				if err := s.trySubscribeOn(ctx, sess, old); err != nil {
+					return err
+				}
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if old.target == 0 {
+					return StatusNotFound
+				}
+				return nil
+			}
+			sub.claimed = true
+			if sub.path != "" {
+				s.byPath[sub.path] = sub
+			} else {
+				s.byID[sub.target] = sub
+			}
+			s.mu.Unlock()
+			if h := s.c.opts.hooks.registering; h != nil {
+				h()
+			}
+			err := subscribe(ctx, sess)
+			if err != nil {
+				s.mu.Lock()
+				s.forget(sub)
+				s.mu.Unlock()
+			}
+			return err
+		},
+		abandon: func() {
+			s.mu.Lock()
+			gaveUp = true
+			s.forget(sub)
+			s.mu.Unlock()
+		},
+		undo: func(_ context.Context, sess *session) {
+			s.mu.Lock()
+			target, made := sub.target, sub.on != nil
+			s.mu.Unlock()
+			if made {
+				s.withdrawTarget(sess, target, sub)
+			}
+		},
+	})
 	if err == nil {
 		s.mu.Lock()
-		missing := sub.target == 0
+		sub.claimed = false
 		s.mu.Unlock()
-		if missing && !pending {
-			err = StatusNotFound
-		}
 	}
-	if err != nil && !(pending && errors.Is(err, StatusNotFound)) {
-		s.mu.Lock()
-		if s.byPath[path] == sub {
-			delete(s.byPath, path)
+	return err
+}
+
+// withdrawTarget removes at ubusd what an attempt to make sub may have
+// left there for target, unless another subscription of s holds it.
+// s.changes is held, so no later subscription is sent before this removal.
+func (s *Subscriber) withdrawTarget(sess *session, target uint32, sub *subscription) {
+	s.mu.Lock()
+	needed := s.held(target, sess, sub)
+	s.mu.Unlock()
+	if needed {
+		return
+	}
+	ctx, cancel := s.c.cleanupContext(sess)
+	defer cancel()
+	s.watchMsg(ctx, sess, msgUnsubscribe, target)
+}
+
+// subscribeTarget makes sub hold target on sess, sending a request only if
+// no other subscription of s holds it. A request that fails without an
+// answer of ubusd may have taken effect: it is undone. So is one that
+// succeeds after sub was removed; s.changes held.
+func (s *Subscriber) subscribeTarget(ctx context.Context, sess *session, target uint32, sub *subscription) error {
+	// commit records that ubusd holds sub, unless it was removed.
+	commit := func() bool {
+		if s.find(sub) != sub {
+			return false
 		}
-		target := sub.target
-		if target != 0 {
-			delete(s.byID, target)
-		}
+		sub.target, sub.on = target, sess
+		return true
+	}
+	s.mu.Lock()
+	if s.find(sub) != sub {
 		s.mu.Unlock()
-		if target != 0 {
-			s.unsubscribeRaw(context.Background(), target)
+		return nil // unsubscribed or given up: nothing to send
+	}
+	if s.held(target, sess, sub) {
+		commit()
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+	if err := s.watchMsg(ctx, sess, msgSubscribe, target); err != nil {
+		if leftBehind(err) {
+			s.withdrawTarget(sess, target, sub)
 		}
-		return opError("subscribe", path, "", err)
+		return err
+	}
+	s.mu.Lock()
+	kept := commit()
+	s.mu.Unlock()
+	if !kept {
+		s.withdrawTarget(sess, target, sub)
 	}
 	return nil
 }
 
-// resync looks up and subscribes a pending path subscription. Concurrent
-// attempts for the same subscription are folded into one, re-run if a
-// trigger arrived meanwhile.
-func (s *Subscriber) resync(ctx context.Context, sub *subscription) error {
-	s.mu.Lock()
-	if sub.running {
-		sub.dirty = true
-		s.mu.Unlock()
-		return nil
-	}
-	sub.running = true
-	s.mu.Unlock()
-	for {
-		err := s.trySubscribe(ctx, sub)
+// retry subscribes the pending path subscription sub, after the changes of
+// the subscriber that are under way.
+func (s *Subscriber) retry(sub *subscription) {
+	dequeue := func() {
 		s.mu.Lock()
-		if sub.dirty && sub.target == 0 && s.byPath[sub.path] == sub {
-			sub.dirty = false
-			s.mu.Unlock()
-			continue
-		}
-		sub.running = false
-		sub.dirty = false
+		sub.queued = false
 		s.mu.Unlock()
-		return err
+	}
+	ran := false
+	// The wait for a connection is bounded like that of a caller: in lazy
+	// mode this attempt may be the one that dials.
+	wctx, wcancel := s.c.withTimeout(s.c.reconnectCtx)
+	defer wcancel()
+	s.c.registration(wctx, func(sess *session) error {
+		if err := s.changes.Lock(s.c.reconnectCtx); err != nil {
+			return err
+		}
+		defer s.changes.Unlock()
+		// A trigger arriving from now on needs another attempt.
+		ran = true
+		dequeue()
+		ctx, cancel := s.c.withTimeout(s.c.reconnectCtx)
+		defer cancel()
+		return s.trySubscribeOn(ctx, sess, sub)
+	})
+	if !ran {
+		dequeue()
 	}
 }
 
-func (s *Subscriber) trySubscribe(ctx context.Context, sub *subscription) error {
-	return s.c.registration(ctx, func(sess *session) error { return s.trySubscribeOn(ctx, sess, sub) })
-}
-
+// trySubscribeOn subscribes the path subscription sub on sess if it is
+// pending and its target exists; s.changes held.
 func (s *Subscriber) trySubscribeOn(ctx context.Context, sess *session, sub *subscription) error {
 	s.mu.Lock()
 	if sub.target != 0 || s.byPath[sub.path] != sub {
@@ -222,23 +395,11 @@ func (s *Subscriber) trySubscribeOn(ctx context.Context, sess *session, sub *sub
 		return err
 	}
 	target := objs[0].ID
-	if err := s.watchMsg(ctx, sess, msgSubscribe, target); err != nil {
-		if errors.Is(err, StatusNotFound) {
-			return nil // vanished again: pending
-		}
-		return err
+	err = s.subscribeTarget(ctx, sess, target, sub)
+	if errors.Is(err, StatusNotFound) {
+		return nil // vanished again: pending
 	}
-	s.mu.Lock()
-	if s.byPath[sub.path] != sub {
-		// Unsubscribed meanwhile.
-		s.mu.Unlock()
-		s.watchMsg(ctx, sess, msgUnsubscribe, target)
-		return nil
-	}
-	sub.target = target
-	s.byID[target] = sub
-	s.mu.Unlock()
-	return nil
+	return err
 }
 
 // SubscribeID subscribes to the object with the given id. Such
@@ -249,24 +410,11 @@ func (s *Subscriber) SubscribeID(ctx context.Context, id uint32) error {
 		return opError("subscribe", "", "", ErrClosed)
 	}
 	defer s.c.holdDrain()() // Shutdown waits for a subscription under way
-	s.mu.Lock()
-	if _, ok := s.byID[id]; ok {
-		s.mu.Unlock()
-		return nil
-	}
 	sub := &subscription{target: id}
-	s.byID[id] = sub
-	s.mu.Unlock()
-	err := s.c.registration(ctx, func(sess *session) error { return s.watchMsg(ctx, sess, msgSubscribe, id) })
-	if err != nil {
-		s.mu.Lock()
-		if s.byID[id] == sub {
-			delete(s.byID, id)
-		}
-		s.mu.Unlock()
-		return opError("subscribe", "", "", err)
-	}
-	return nil
+	err := s.add(ctx, sub, false, func(ctx context.Context, sess *session) error {
+		return s.subscribeTarget(ctx, sess, id, sub)
+	})
+	return opError("subscribe", "", "", err)
 }
 
 // Unsubscribe ends a subscription made by path.
@@ -279,11 +427,10 @@ func (s *Subscriber) Unsubscribe(ctx context.Context, path string) error {
 	}
 	delete(s.byPath, path)
 	target := sub.target
-	if target != 0 && s.byID[target] == sub {
-		delete(s.byID, target)
-	}
+	// A subscription by id of the same target keeps what ubusd holds.
+	keep := target == 0 || s.held(target, sub.on, sub)
 	s.mu.Unlock()
-	if target == 0 {
+	if keep {
 		return nil
 	}
 	err := s.unsubscribeRaw(ctx, target)
@@ -297,12 +444,18 @@ func (s *Subscriber) Unsubscribe(ctx context.Context, path string) error {
 func (s *Subscriber) UnsubscribeID(ctx context.Context, id uint32) error {
 	s.mu.Lock()
 	sub, ok := s.byID[id]
-	if !ok || sub.path != "" {
+	if !ok {
 		s.mu.Unlock()
 		return opError("unsubscribe", "", "", StatusNotFound)
 	}
 	delete(s.byID, id)
+	// One that ubusd has not confirmed yet is removed by the call that
+	// is making it.
+	keep := sub.on == nil || s.held(id, sub.on, sub)
 	s.mu.Unlock()
+	if keep {
+		return nil
+	}
 	err := s.unsubscribeRaw(ctx, id)
 	if errors.Is(err, StatusNotFound) {
 		err = nil
@@ -325,6 +478,8 @@ func (s *Subscriber) CloseOnDone(ctx context.Context) {
 // closed); use CloseOnDone to tie it to a context.
 func (c *Conn) Subscribe(ctx context.Context, path string, h Handler, opts ...SubscriberOption) (*Subscriber, error) {
 	defer c.holdDrain()() // one operation: no drain closes between its steps
+	ctx, cancel := c.withTimeout(ctx)
+	defer cancel()
 	s, err := c.NewSubscriber(ctx, h, opts...)
 	if err != nil {
 		return nil, err
@@ -333,7 +488,7 @@ func (c *Conn) Subscribe(ctx context.Context, path string, h Handler, opts ...Su
 		h()
 	}
 	if err := s.Subscribe(ctx, path); err != nil {
-		s.Close()
+		s.close(ctx)
 		return nil, err
 	}
 	return s, nil
@@ -347,10 +502,15 @@ func (c *Conn) Subscribe(ctx context.Context, path string, h Handler, opts ...Su
 // request timeout, Close returns the error while the removal goes on; a
 // further Close waits for it.
 func (s *Subscriber) Close() error {
+	ctx, cancel := s.c.withTimeout(context.Background())
+	defer cancel()
+	return s.close(ctx)
+}
+
+// close is Close waiting no longer than ctx; the removal goes on.
+func (s *Subscriber) close(ctx context.Context) error {
 	s.withdraw()
 	c := s.c
-	ctx, cancel := c.withTimeout(context.Background())
-	defer cancel()
 	err := c.remove(ctx, &s.rm, s.op, func(ctx context.Context) error { return c.removeAnywhere(ctx, &s.bind) })
 	return opError("subscriber close", "", "", err)
 }
@@ -372,15 +532,13 @@ func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
 func (s *Subscriber) prepare() []*subscription {
 	s.mu.Lock()
 	var ended []uint32
-	for target, sub := range s.byID {
-		if sub.path == "" {
-			ended = append(ended, target)
-		}
+	for target := range s.byID {
+		ended = append(ended, target)
 	}
 	s.byID = make(map[uint32]*subscription)
 	subs := make([]*subscription, 0, len(s.byPath))
 	for _, sub := range s.byPath {
-		sub.target = 0
+		sub.target, sub.on = 0, nil
 		subs = append(subs, sub)
 	}
 	s.mu.Unlock()
@@ -405,6 +563,26 @@ func (s *Subscriber) register(ctx context.Context, sess *session) error {
 	}
 	s.bind.set(sess, id)
 	return nil
+}
+
+// targets lists the subscribed targets.
+func (s *Subscriber) targets() []uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	set := make(map[uint32]bool, len(s.byID))
+	for id := range s.byID {
+		set[id] = true
+	}
+	for _, sub := range s.byPath {
+		if sub.target != 0 {
+			set[sub.target] = true
+		}
+	}
+	ids := make([]uint32, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // pathPending reports whether sub still needs subscribing on sess.
@@ -509,15 +687,19 @@ func (s *Subscriber) sessionGone(req *Request) {
 // goroutine).
 func (s *Subscriber) targetRemoved(target uint32) {
 	s.mu.Lock()
-	sub, ok := s.byID[target]
+	_, ok := s.byID[target]
+	delete(s.byID, target)
+	path := ""
+	for p, sub := range s.byPath {
+		if sub.target == target {
+			sub.target, sub.on = 0, nil
+			path, ok = p, true
+		}
+	}
+	s.mu.Unlock()
 	if !ok {
-		s.mu.Unlock()
 		return
 	}
-	delete(s.byID, target)
-	sub.target = 0
-	path := sub.path
-	s.mu.Unlock()
 	if fn := s.onRemove; fn != nil {
 		s.queue.submit(func() {
 			if !s.closed.Load() && !s.c.halted() {
@@ -531,23 +713,21 @@ func (s *Subscriber) targetRemoved(target uint32) {
 // goroutine, via the object watcher).
 func (s *Subscriber) objectAdded(path string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	sub, ok := s.byPath[path]
-	pending := ok && sub.target == 0
-	s.mu.Unlock()
-	if !pending {
+	if !ok || sub.target != 0 || sub.queued {
 		return
 	}
-	go func() {
-		ctx, cancel := s.c.withTimeout(s.c.reconnectCtx)
-		defer cancel()
-		s.resync(ctx, sub)
-	}()
+	sub.queued = true
+	go s.retry(sub)
 }
 
 // ensureWatcher registers the connection's internal listener for object
 // registrations, used to restore path subscriptions.
 func (c *Conn) ensureWatcher(ctx context.Context) error {
-	c.watcherMu.Lock()
+	if err := c.watcherMu.Lock(ctx); err != nil {
+		return err
+	}
 	defer c.watcherMu.Unlock()
 	if c.watcher != nil {
 		return nil

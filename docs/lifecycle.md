@@ -153,9 +153,12 @@ effort: a peer that never stops calling cannot delay the shutdown.
 ## Registrations (Object, Listener, Subscriber, Monitor)
 
 Changes of a registration at ubusd (adding, restoring, repairing,
-removing) belong to the library. They never overlap for one registration,
-and once started they are carried through under the connection's context:
-the caller's context bounds only how long the caller waits.
+removing, subscribing) belong to the library. They never overlap for one
+registration, and once started they are carried through under the
+connection's context: the caller's context bounds only how long the caller
+waits. Without a deadline of its own the caller waits no longer than the
+request timeout for the whole call: for a connection, for a restore under
+way, for other changes and for ubusd.
 
 - A creation (`AddObject`, `Listen`, `NewSubscriber`, `Monitor`) whose
   caller gave up is undone when ubusd answers. Until then the path or the
@@ -169,6 +172,18 @@ the caller's context bounds only how long the caller waits.
   request timeouts (without a request timeout: until ubusd answers).
 - A creation in flight when `Shutdown` starts completes; its listener or
   monitor is then removed at ubusd like the others.
+- Subscribing (`Subscribe`, `Watch`, `SubscribeID`) follows the same rule.
+  A `Subscriber` subscribes to an object once, also when asked to both by
+  path and by id, and keeps the subscription until both are removed.
+  The changes of one `Subscriber` take turns; a call for a target that
+  another call is subscribing waits for it, as long as its own context
+  allows, and tries itself if that one failed or was given up. A
+  subscription whose caller gave up, or whose request ubusd did not answer,
+  is removed at ubusd before the next change of the subscriber starts, so
+  the removal cannot take a later subscription away. Until ubusd has
+  answered, notifications may still reach the handler. The removal is best
+  effort: if ubusd does not answer it within two seconds, the subscription
+  may stay until the `Subscriber` is closed.
 - A removal whose caller gave up goes on; a further `Close` or `Remove`
   waits for it and returns its result. A failed removal is tried again by
   the next one. Losing the connection removes the registration too.

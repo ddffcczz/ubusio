@@ -1,5 +1,54 @@
 # Changelog
 
+## v0.2.1
+
+Fixes the known issues listed for v0.2.0. No change of the exported API.
+
+### Changed (behaviour differs from v0.2.0)
+
+- The default request timeout bounds a whole operation, as one budget for
+  all its steps: also the wait for a new connection and for a restore
+  under way, in `Notify`, `NotifyWait`, `AddObject`, `Listen`, `Monitor`,
+  `NewSubscriber`, `Subscribe` (also `Conn.Subscribe`), `Watch` and
+  `SubscribeID`. Such a call without a context deadline now fails with
+  `context.DeadlineExceeded` instead of waiting for the connection, or for
+  several requests that each stayed within the timeout. A deadline of the
+  caller replaces the timeout as before; `WithRequestTimeout(0)` disables
+  it.
+- The subscription changes of one `Subscriber` take turns.
+- `Subscribe` of a path that the subscriber only watches, because the
+  object is missing, tries again and returns `StatusNotFound` (the watch
+  stays) instead of nil.
+
+### Fixed
+
+- A call waiting for another subscription change, in particular for the
+  first `Subscribe` or `Watch` of a connection, ignored its own context.
+- A `Subscribe`, `Watch` or `SubscribeID` whose context ended after the
+  request was sent failed but could leave the subscription at ubusd. It is
+  now removed, without delaying the return of the call; `Conn.Subscribe`
+  does not wait for its cleanup either once its context has ended.
+- A concurrent `Subscribe`, `Watch` or `SubscribeID` for the same target
+  could report success before the subscription existed, also when it then
+  failed.
+- Subscribing one `Subscriber` to the same object by path and by id left
+  two subscriptions at ubusd: notifications arrived twice and `NotifyWait`
+  of the object could time out. It now subscribes once, and removing one
+  of the two keeps the other.
+- A lazy connection attempt cut off by a context deadline could report a
+  socket `i/o timeout` instead of `context.DeadlineExceeded`.
+- `Subscribe` racing with the appearance of the object could report
+  `StatusNotFound` although the subscription was being made.
+
+### Known issues (present in v0.2.0 as well)
+
+- `Unsubscribe` or `UnsubscribeID` whose context has already ended forgets
+  the subscription without removing it at ubusd. It stays until the
+  `Subscriber` is closed; subscribing again then delivers twice.
+- A target removed at the very moment its subscription is confirmed can be
+  recorded as subscribed; a path subscription is then not made again when
+  the object returns.
+
 ## v0.2.0 (2026-12-04)
 
 ### Added

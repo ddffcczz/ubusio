@@ -32,6 +32,17 @@ func (l *rwSem) wake() {
 	}
 }
 
+// tryRLock takes the lock if that needs no waiting.
+func (l *rwSem) tryRLock() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writer || l.waiting > 0 {
+		return false
+	}
+	l.readers++
+	return true
+}
+
 func (l *rwSem) RLock(ctx context.Context) error {
 	for {
 		l.mu.Lock()

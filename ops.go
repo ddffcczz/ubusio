@@ -81,9 +81,13 @@ type creation struct {
 	quiesce func(ctx context.Context, s *session)
 }
 
-// create makes a new registration on the current session. ctx bounds the
-// wait for a connection and for the result.
+// create makes a new registration on the current session. ctx, or the
+// default request timeout if it has no deadline, bounds the whole call:
+// the wait for a connection, for the registration lock and for the
+// result.
 func (c *Conn) create(ctx context.Context, cr creation) error {
+	ctx, release := c.withTimeout(ctx)
+	defer release()
 	if err := c.registrable(); err != nil {
 		return err
 	}
@@ -122,12 +126,15 @@ func (c *Conn) create(ctx context.Context, cr creation) error {
 		return err
 	}
 	opctx, cancel := c.opContext(ctx)
+	// A change nobody waits for any more does not queue behind others.
+	queue, unqueue := context.WithCancel(opctx)
 	started := c.spawn(func() {
 		defer close(done)
 		defer finish()
 		defer c.regSem.RUnlock()
 		defer cancel()
-		if err := cr.op.Lock(opctx); err != nil {
+		defer unqueue()
+		if err := cr.op.Lock(queue); err != nil {
 			mu.Lock()
 			finished, result = true, c.closedOr(err)
 			mu.Unlock()
@@ -157,6 +164,7 @@ func (c *Conn) create(ctx context.Context, cr creation) error {
 		}
 	})
 	if !started {
+		unqueue()
 		cancel()
 		finish()
 		c.regSem.RUnlock()
@@ -176,6 +184,7 @@ func (c *Conn) create(ctx context.Context, cr creation) error {
 	abandoned = true
 	cr.abandon()
 	mu.Unlock()
+	unqueue()
 	if t := c.opts.requestTimeout; t > 0 {
 		// Nobody waits any more: do not go on for as long as the
 		// caller's deadline would have allowed.

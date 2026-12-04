@@ -90,8 +90,9 @@ type testHooks struct {
 	// afterLookup runs in a call by path between the lookup and the
 	// invocation.
 	afterLookup func()
-	// registering runs in a subscription change after it passed the state
-	// checks, before its request is sent.
+	// registering runs in a subscription change, and in an attempt to
+	// restore a path subscription, after it passed the state checks,
+	// before its request is sent.
 	registering func()
 	// subscriberMade runs in Conn.Subscribe between creating the
 	// subscriber and subscribing it.
@@ -429,19 +430,13 @@ func (c *Conn) unregisterAll(ctx context.Context) {
 		}
 	}
 	for _, sub := range subscribers {
-		if sub.op.Lock(ctx) != nil {
+		if sub.changes.Lock(ctx) != nil {
 			continue
 		}
-		sub.mu.Lock()
-		targets := make([]uint32, 0, len(sub.byID))
-		for id := range sub.byID {
-			targets = append(targets, id)
-		}
-		sub.mu.Unlock()
-		for _, id := range targets {
+		for _, id := range sub.targets() {
 			sub.watchMsg(ctx, s, msgUnsubscribe, id)
 		}
-		sub.op.Unlock()
+		sub.changes.Unlock()
 	}
 	if mon != nil && c.monOp.Lock(ctx) == nil {
 		mon.removeLocked(ctx)
