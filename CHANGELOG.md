@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.2.2 (2026-12-04)
 
-No change of the exported API.
+Fixes three defects of subscriptions and notifications. No change of the
+exported API against v0.2.1.
 
 ### Changed (behaviour differs from v0.2.1)
 
@@ -34,6 +35,12 @@ No change of the exported API.
   timeout, or a later deadline of the call), the subscription stays at ubusd
   until the `Subscriber` is closed, and subscribing again then delivers
   twice. The error is returned if the call still waits.
+
+### Project
+
+- golangci-lint, CodeQL and OpenSSF Scorecard run on GitHub, the actions
+  are pinned by commit and kept up to date by Dependabot. The security
+  policy says how to report a vulnerability.
 
 ## v0.2.1 (2026-12-04)
 

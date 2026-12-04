@@ -51,6 +51,46 @@ The resulting static binaries do not depend on the router SDK, libc or
 libubus. Kernel requirements of the Go runtime (Linux >= 3.2 since Go
 1.24) are met by both releases (kernel 5.4 and 6.x).
 
+## Verification of v0.2.2
+
+Library code and tests of commit 7cf8f9c.
+
+Physical hardware: an MT7981 router with OpenWrt 25.12.5 (arm64) and an
+Orange Pi Zero with OpenWrt 21.02.2 (ARMv7), against private instances of
+the `ubusd` of the board: compatibility tests with the C peer and the ACL
+user, stress duration 2 minutes, 23/0/0 on each; unit tests of
+`internal/blob`, `blobmsg` and the root package against the in-process
+stand-in, 4/0/0, 110/0/0 and 362/0/0 on each. No race detector on the
+boards.
+
+Virtual machine (Debian 11, kernel 5.10, arm64, Go 1.26.6), with `ubusd`
+and libubus built from the 21.02 and 25.12 commits: compatibility tests
+with the C peer and the ACL user, stress duration 1 minute,
+passed/failed/skipped 23/0/0 for each release, plain and with the race
+detector; `TestCompatSubscribeStalledUbusd` ten times with the race
+detector for each; unit tests of all packages with the race detector,
+`-cpu=1,4`. All passed, no race reported.
+
+The three fixes of this release were also checked on both boards and
+against both `ubusd` builds of the virtual machine (there with the race
+detector) with one-off tests that are not part of the repository, run on
+v0.2.1 and on 7cf8f9c:
+
+| Check | v0.2.1 | 7cf8f9c |
+|---|---|---|
+| `Unsubscribe` with an ended context, subscribe again, 50 times by path and 50 by id | failed everywhere: `NotifyWait` did not return | one delivery every time |
+| object removed during `Watch` and added again, for up to 60 s | subscription lost 5 times in 47 tries (MT7981), 38 (Orange Pi), 24 (VM, 25.12) and 84 (VM, 21.02) | none lost in 15057, 14155, 16090 and 15246 tries |
+| `NotifyWait` to a libubus client subscribed twice | not back after 5 s | one result with both replies |
+
+Build host (macOS, arm64): `scripts/ci.sh` passed on 858690f, which has
+the same Go code and scripts (race detector, coverage of the root package
+93.1%, `blobmsg` 86.2%, `internal/blob` 95.0%, lifecycle stress,
+cross-builds). `scripts/apidiff.sh v0.2.1` reports no change of the
+exported API. GitHub Actions: `ci`, `golangci-lint`, `codeql` and
+`scorecard` succeeded on 7cf8f9c.
+
+Not run for v0.2.2: emulation, 10 minute stress runs and benchmarks.
+
 ## Verification of v0.2.1
 
 Library code and tests of commit c0ba7cb.
