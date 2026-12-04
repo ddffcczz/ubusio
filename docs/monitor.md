@@ -93,5 +93,5 @@ Every call argument and reply on the bus is visible to a monitor.
 Implemented against the sources above and tested with the in-process
 stand-in (`internal/fakeubusd`), which emulates the report format. The
 `TestCompatMonitor` scenario of the compatibility bench passes against the
-real ubusd of OpenWrt 25.12.5 and 21.02 on arm64 (21.02 on a Debian
-virtual machine, not on a device).
+real ubusd of OpenWrt 25.12.5 on an arm64 router, of 21.02.2 on an ARMv7
+board, and of 21.02 and 25.12 on an arm64 virtual machine.

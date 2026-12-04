@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 (2026-12-04)
 
 ### Added
 
@@ -104,7 +104,7 @@
 - A connection lost while `Dial` was still finishing is reconnected in the
   background without waiting for the next request.
 
-### Known issues (also in v0.1.2)
+### Known issues (older than this release; `Monitor` itself is new)
 
 - The default request timeout does not bound the wait for a new
   connection in `Notify`, `NotifyWait`, `AddObject`, `Listen`, `Monitor`,

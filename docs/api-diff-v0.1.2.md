@@ -1,6 +1,7 @@
 # Exported API: current tree against v0.1.2
 
-Produced by `./scripts/apidiff.sh v0.1.2`, which exits with an error if
+The output of `./scripts/apidiff.sh v0.1.2`, with the import path of
+`blobmsg` shortened. The script exits with an error if
 an exported item of the root package or of `blobmsg` was removed or its
 declaration changed. It exited 0: 64 items were added to the root
 package, nothing was removed or changed, and `blobmsg` is unchanged.

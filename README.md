@@ -19,11 +19,11 @@ router architecture Go supports (`arm`, `arm64`, `mips`, `mipsle`, `386`,
 
 **Pre-1.0.** The API may still change before v1.0.0. All features
 below are implemented and covered by unit tests against an in-process
-stand-in for ubusd. The unit, compatibility and stress tests of the
-current tree pass on two physical routers, against private instances of
-their ubusd, with their ubus CLI and libubus: arm64 with OpenWrt 25.12.5
-and ARMv7 with OpenWrt 21.02.2. Virtual machine and emulation runs are
-listed separately under [Compatibility](#compatibility). amd64 and mips
+stand-in for ubusd. These unit tests, and the compatibility and stress
+tests of the same library code against private instances of ubusd with
+the ubus CLI and libubus, pass on two physical routers: arm64 with
+OpenWrt 25.12.5 and ARMv7 with OpenWrt 21.02.2. Virtual machine and
+emulation runs are listed separately under [Compatibility](#compatibility). amd64 and mips
 hardware has not been used.
 
 | Area | State |
@@ -204,7 +204,7 @@ What was run for v0.2.0, by kind of environment. Details and test counts:
 | Hardware | MediaTek MT7981 router, OpenWrt 25.12.5; private instances of its `ubusd` | arm64 | unit, compatibility (C peer, ACL) and 10 minute stress runs passed; no race detector |
 | Hardware | Orange Pi Zero, OpenWrt 21.02.2; private instances of its `ubusd` | ARMv7 | the same; no race detector (Go has none for 32-bit ARM) |
 | Virtual machine | Debian 11, kernel 5.10; `ubusd` and libubus built from the 21.02 and 25.12 commits | arm64 | compatibility passed for both releases, plain and with the race detector; unit tests and 3 minute stress runs with the race detector passed |
-| Emulation | x86-64 macOS test binaries under Rosetta (unit and stress with the race detector, in-process stand-in) passed | amd64 | no real `ubusd`; macOS uses the unbuffered receive path |
+| Emulation | x86-64 macOS test binaries under Rosetta; in-process stand-in, no real `ubusd` | amd64 | unit and 3 minute stress runs with the race detector passed; macOS uses the unbuffered receive path |
 | Emulation | x86-64 test binaries under qemu-user 7.2 on that virtual machine, against its arm64 `ubusd` | amd64 | compatibility, unit (2 skipped: qemu does not report truncated ancillary data) and 3 minute stress runs passed; no race detector |
 | Not run | amd64 hardware; mips, mipsle (cross-compiled and vetted only) | | |
 

@@ -53,7 +53,11 @@ libubus. Kernel requirements of the Go runtime (Linux >= 3.2 since Go
 
 ## Verification of v0.2.0
 
-Library code of commit 76955b3. Test binaries were built on a build host
+Library code of commit 76955b3. The commits after it change tests and
+documentation only: unit tests and the virtual machine runs were repeated
+at 36f2d92, which has those test changes; the compatibility and 10 minute
+stress runs on the boards and the emulation under qemu-user are those of
+76955b3. Test binaries were built on a build host
 with `CGO_ENABLED=0` and run with `compat/run-on-target.sh`; the C peer
 was built against the libubus of the target's release. Counts are
 passed/failed/skipped.
@@ -64,28 +68,31 @@ passed/failed/skipped.
 |---|---|---|
 | Compatibility, with C peer and ACL user | 22/0/0 | 22/0/0 |
 | Unit: `internal/blob`, `blobmsg` | 4/0/0, 110/0/0 | 4/0/0, 110/0/0 |
-| Unit: root package | 274/0/0 | 274/0/0 (see below) |
+| Unit: root package | 274/0/0 | 274/0/0 |
 | `TestLifecycleStress`, 10 minutes | passed, 2 678 rounds | passed, 2 689 rounds |
 | `TestStateTransitionsStress`, 10 minutes | passed, 4 830 rounds | passed, 4 475 rounds |
 | `TestCompatLifecycleStress`, 10 minutes | passed: 403 rounds, 202 restarts of ubusd, 68 277 calls answered, 2 169 failed with an expected error | passed: 397 rounds, 199 restarts, 65 203 answered, 2 117 failed |
 | Descriptors / goroutines after it (after the first round) | 7 / 2 (7 / 2) | 7 / 2 (7 / 2) |
 
-All against private instances of the `ubusd` of the board. The Orange
-root package suite is the one of commit 94e04df, which only changes how a
-test counts open descriptors (the earlier binary skipped 3 subtests there
-for lack of `/dev/fd`). No run with the race detector on the boards.
+Compatibility runs against private instances of the `ubusd` of the board,
+unit tests against the in-process stand-in. The unit rows are of 36f2d92;
+the binary of 76955b3 skipped 3 subtests on the Orange Pi for lack of
+`/dev/fd` (changed in 94e04df, a test only). No run with the race
+detector on the boards.
 
 ### Virtual machine: Debian 11, kernel 5.10, arm64, 4 CPUs, Go 1.26.6
 
-`ubusd`, ubus CLI and libubus built from the 21.02 and 25.12 commits:
-compatibility tests 22/0/0 for each, plain and with the race detector;
-3 minute `TestStateTransitionsStress` (1 427 rounds) and
-`TestLifecycleStress` (736 rounds) with the race detector passed, no race
-reported. Unit tests of all packages with
-the race detector, `-count=3 -cpu=1,4`, passed at commit 5832c97. That
-commit changes only `TestWriteAfterBlockedWrite`, whose deadlines were too
-tight for the race detector on several CPUs (it failed there in about a
-third of the runs).
+`ubusd`, ubus CLI and libubus built from the 21.02 and 25.12 commits, at
+commit 36f2d92: compatibility tests 22/0/0 for each, plain and with the
+race detector; unit tests of all packages with the race detector,
+`-count=3 -cpu=1,4`; 3 minute `TestStateTransitionsStress` (1 378 rounds)
+and `TestLifecycleStress` (745 rounds) with the race detector. All passed,
+no race reported.
+
+An earlier run, at 76955b3, failed in `TestWriteAfterBlockedWrite`: its
+deadlines were too tight for the race detector on several CPUs (it failed
+in about a third of repeated runs, also with the code from before this
+release's last fix). 5832c97 changes that test only.
 
 ### Emulation: x86-64 under qemu-user 7.2 (not amd64 hardware)
 
@@ -97,27 +104,34 @@ lost descriptor skip; they ran on both boards); 3 minute
 (836 rounds) passed; peak resident size of the test processes 70 MB. No
 race detector.
 
-Peak resident size, kB, of the root package tests, same source:
+Peak resident size, kB, of the root package tests, without the race
+detector. Native runs are of 36f2d92, emulated ones of 76955b3:
 
 | Run | arm64 VM | MT7981 | Orange Pi Zero | qemu-user 7.2 | qemu-user 5.2 |
 |---|---:|---:|---:|---:|---|
-| whole suite | 28 944 | 23 588 | 23 408 | 67 108 | crashed 3 of 4 runs, 1 run grew past a 1.5 GB limit |
-| `TestCallTimeoutAndLateReply` x500 | 14 936 | 11 924 | 11 112 | 49 492 | crashed 3 of 3 runs |
+| whole suite | 29 984 | 23 424 | 21 416 | 67 108 | crashed 3 of 4 runs, 1 run grew past a 1.5 GB limit |
+| `TestCallTimeoutAndLateReply` x500 | 14 580 | 11 668 | 11 132 | 49 492 | crashed 3 of 3 runs |
+
+On the virtual machine each test was also run alone; the largest peak was
+24 MB.
 
 qemu-user 5.2 (the one of Debian 11) cannot run these Go binaries: it
-ends them with runtime errors such as "found pointer to free object", as
-it does tests of the Go standard library. Once its process grew until the
-system ran out of memory, during `TestCallTimeoutAndLateReply`; repeated
-under a limit, the same happened with the Go heap, as reported by the
-runtime, never above 10 MB. The same test neither grows natively nor
-under qemu-user 7.2, so the growth is attributed to the emulator; its
+ends them with runtime errors such as "found pointer to free object". On
+the same machine the tests of the Go standard library packages `sync` and
+`encoding/json`, built for amd64, failed in 3 of 3 runs each under it
+(`context` passed). Once the process of the root package tests grew until
+the system ran out of memory, during `TestCallTimeoutAndLateReply`;
+repeated under a limit, a run grew past it with the Go heap, as reported
+by the runtime, never above 10 MB. The same test neither grows natively
+nor under qemu-user 7.2, so the growth is attributed to the emulator; its
 mechanism was not examined.
 
 ### Emulation: x86-64 macOS binaries under Rosetta (not amd64 hardware)
 
-Unit tests of all packages with the race detector, `-cpu=1,4`, and 3
-minute `TestLifecycleStress` (682 rounds) and `TestStateTransitionsStress`
-(1 444 rounds) passed, no race reported. Against the in-process stand-in
+At commit 36f2d92, Go 1.27.1 with `GOARCH=amd64`: unit tests of all
+packages with the race detector, `-cpu=1,4`, and 3 minute
+`TestLifecycleStress` (702 rounds) and `TestStateTransitionsStress`
+(1 490 rounds) passed, no race reported. Against the in-process stand-in
 only; macOS uses the unbuffered receive path.
 
 ### Restart of the system ubusd and reboot (both boards)
@@ -140,7 +154,10 @@ firmware did not register again after the restart (131 objects before, 83
 after on the router; 46 and 36 on the Orange Pi, the program's own
 included in the later counts): that is their
 behaviour, not the library's, and an application cannot rely on them
-coming back. After a reboot the object lists were as before, and the
+coming back. In each run one event fewer arrived than was sent
+successfully, and on the Orange Pi also one notification fewer: nothing
+guarantees delivery while registrations are being restored (the lost
+messages were not traced). After a reboot the object lists were as before, and the
 program ran 30 s without a failed call on both boards. The library itself
 was not running across the reboot.
 

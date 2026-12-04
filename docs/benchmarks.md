@@ -246,8 +246,10 @@ listing scenarios and static sizes:
 
 ## Not measured
 
-- **Other hardware**: only one MT7981 router with OpenWrt 25.12.5; no
-  OpenWrt 21.02 device, no 32 bit ARM or MIPS board.
+- **Other hardware**: the measurements of this document are of one MT7981
+  router with OpenWrt 25.12.5 and no other device. Later measurements on
+  an ARMv7 board with OpenWrt 21.02.2 are in
+  [performance-results.md](performance-results.md). No MIPS board.
 - PSS on hardware; CPU frequency during the runs.
 - CPU use of ubusd and of the test peer; power; behaviour under memory
   pressure; amd64 performance.
