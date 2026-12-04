@@ -165,5 +165,12 @@ was not running across the reboot.
 amd64 hardware and an x86-64 `ubusd` (not available for this release);
 mips and mipsle (cross-compiled and vetted only); a Go 1.23 toolchain
 (`go vet` with a newer one checks that no newer standard library API is
-used); GitHub Actions on these commits (it runs after they are
-pushed).
+used).
+
+### GitHub Actions
+
+[Run 47286895092](https://github.com/ddffcczz/ubusio/actions/runs/47286895092)
+of the `ci` workflow succeeded on d7b2e56, the commit tagged v0.2.0:
+`scripts/ci.sh` on `ubuntu-latest` (gofmt, vet, unit tests with the race
+detector against the in-process stand-in, coverage minimums, a short
+lifecycle stress and cross-builds).

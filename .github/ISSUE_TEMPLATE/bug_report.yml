@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in ubusio behaves differently than expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Security problems do not belong in a public issue: see
+        [SECURITY.md](https://github.com/ddffcczz/ubusio/blob/main/SECURITY.md).
+        Remove secrets from code and logs before posting them.
+  - type: input
+    id: ubusio
+    attributes:
+      label: ubusio version
+      description: Tag or commit.
+      placeholder: v0.2.0
+    validations:
+      required: true
+  - type: input
+    id: go
+    attributes:
+      label: Go version
+      description: Output of `go version`.
+    validations:
+      required: true
+  - type: input
+    id: openwrt
+    attributes:
+      label: OpenWrt release and ubusd version
+      description: Write "unknown" if you cannot tell, or name the other system that runs ubusd.
+    validations:
+      required: true
+  - type: input
+    id: arch
+    attributes:
+      label: CPU architecture
+      placeholder: arm64, arm/v7, mipsle, amd64
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Include error values and status codes.
+    validations:
+      required: true
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducer
+      description: The shortest program or snippet that shows the problem.
+      render: go
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Optional, for example the output of `ubus monitor` or `logread`.
+      render: text
