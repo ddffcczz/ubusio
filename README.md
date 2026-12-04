@@ -1,6 +1,8 @@
 # ubusio
 
 [![CI](https://github.com/ddffcczz/ubusio/actions/workflows/ci.yml/badge.svg)](https://github.com/ddffcczz/ubusio/actions/workflows/ci.yml)
+[![golangci-lint](https://img.shields.io/github/check-runs/ddffcczz/ubusio/main?nameFilter=golangci-lint&label=golangci-lint)](https://github.com/ddffcczz/ubusio/actions/workflows/ci.yml?query=branch%3Amain)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/ddffcczz/ubusio/badge)](https://scorecard.dev/viewer/?uri=github.com/ddffcczz/ubusio)
 [![Go Reference](https://pkg.go.dev/badge/github.com/ddffcczz/ubusio.svg)](https://pkg.go.dev/github.com/ddffcczz/ubusio)
 [![Version](https://img.shields.io/github/v/tag/ddffcczz/ubusio?sort=semver&label=version)](https://github.com/ddffcczz/ubusio/tags)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

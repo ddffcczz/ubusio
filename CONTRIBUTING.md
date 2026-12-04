@@ -59,6 +59,7 @@ make fmt-check    # fail if gofmt would change anything
 make fuzz         # every Fuzz* target, FUZZTIME=30s each by default
 make cover        # coverage summary
 make ci           # gofmt check, vet, race tests, cross-build (scripts/ci.sh)
+golangci-lint run # checks of .golangci.yml; CI uses v2.15.0
 make compat       # tests against real ubusd/libubus (Linux, see compat/README.md)
 make bench        # ubusio vs libubus benchmark (Linux, see docs/benchmarks.md)
 make stress       # randomized lifecycle stress under -race (STRESSTIME=2m)
