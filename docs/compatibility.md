@@ -89,7 +89,18 @@ cross-builds). `scripts/apidiff.sh v0.2.1` reports no change of the
 exported API. GitHub Actions: `ci`, `golangci-lint`, `codeql` and
 `scorecard` succeeded on 7cf8f9c.
 
-Not run for v0.2.2: emulation, 10 minute stress runs and benchmarks.
+10 minute stress runs on the same boards, one test after another, private
+`ubusd` instances, no race detector:
+
+| Test, 10 minutes | MT7981 router | Orange Pi Zero |
+|---|---|---|
+| `TestLifecycleStress` | passed, 2 664 rounds | passed, 2 640 rounds |
+| `TestStateTransitionsStress` | passed, 4 774 rounds | passed, 4 414 rounds |
+| `TestCompatLifecycleStress` | passed: 417 rounds, 209 restarts of ubusd, 73 546 calls answered, 2 114 failed with an expected error | passed: 395 rounds, 198 restarts, 64 407 answered, 2 409 failed |
+| Descriptors / goroutines after it (after the first round) | 7 / 2 (7 / 2) | 7 / 2 (7 / 2) |
+
+Not run for v0.2.2: emulation, 10 minute stress runs on the virtual
+machine and benchmarks.
 
 ## Verification of v0.2.1
 

@@ -24,10 +24,9 @@ below are implemented and covered by unit tests against an in-process
 stand-in for ubusd. These unit tests, and the compatibility and stress
 tests of the same library code against private instances of ubusd with
 the ubus CLI and libubus, pass on two physical routers: arm64 with
-OpenWrt 25.12.5 and ARMv7 with OpenWrt 21.02.2. The 10 minute stress runs
-on them are those of v0.2.0. Virtual machine and emulation runs are listed
-separately under [Compatibility](#compatibility). amd64 and mips hardware
-has not been used.
+OpenWrt 25.12.5 and ARMv7 with OpenWrt 21.02.2, including 10 minute stress
+runs. Virtual machine and emulation runs are listed separately under
+[Compatibility](#compatibility). amd64 and mips hardware has not been used.
 
 | Area | State |
 |---|---|
@@ -198,10 +197,10 @@ Targets are OpenWrt 25.12 and 21.02, default socket
 `/var/run/ubus/ubus.sock`. 19.07 and older (`/var/run/ubus.sock`, tried as
 a fallback) are not targeted.
 
-What was run for v0.2.0, by kind of environment. For v0.2.2 the
-compatibility and unit tests ran again on both routers and the virtual
-machine, with shorter stress runs and without emulation. Details and test
-counts: [docs/compatibility.md](docs/compatibility.md).
+What was run for v0.2.0, by kind of environment. For v0.2.2 the runs on
+both routers were repeated, 10 minute stress runs included, and those on
+the virtual machine with shorter stress runs; emulation was not repeated.
+Details and test counts: [docs/compatibility.md](docs/compatibility.md).
 
 | Kind | Environment | Arch | Result |
 |---|---|---|---|
