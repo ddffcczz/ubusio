@@ -32,7 +32,7 @@ No change of the exported API.
   written within the request timeout, the subscription stays at ubusd until
   the `Subscriber` is closed. The error is returned if the call still waits.
 
-## v0.2.1
+## v0.2.1 (2026-12-04)
 
 Fixes the known issues listed for v0.2.0. No change of the exported API.
 
@@ -80,8 +80,6 @@ Fixes the known issues listed for v0.2.0. No change of the exported API.
 - A target removed at the very moment its subscription is confirmed can be
   recorded as subscribed; a path subscription is then not made again when
   the object returns.
-- `NotifyWait` waits until its context ends if ubusd lists a subscriber
-  twice.
 
 ## v0.2.0 (2026-12-04)
 
