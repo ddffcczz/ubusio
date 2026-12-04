@@ -51,6 +51,27 @@ The resulting static binaries do not depend on the router SDK, libc or
 libubus. Kernel requirements of the Go runtime (Linux >= 3.2 since Go
 1.24) are met by both releases (kernel 5.4 and 6.x).
 
+## Verification of v0.2.1
+
+Library code and tests of commit c0ba7cb.
+
+Virtual machine (Debian 11, kernel 5.10, arm64, Go 1.26.6), with `ubusd`
+and libubus built from the 21.02 and 25.12 commits: compatibility tests
+with the C peer and the ACL user, stress duration 1 minute,
+passed/failed/skipped 23/0/0 for each release, plain and with the race
+detector; `TestCompatSubscribeStalledUbusd` (subscriptions and timeouts
+against a stopped `ubusd`) ten times with the race detector for each; unit
+tests of all packages with the race detector, `-cpu=1,4`. All passed, no
+race reported.
+
+Build host (macOS, arm64, Go 1.27.1): `scripts/ci.sh` passed (race
+detector, coverage of the root package 92.5%, `blobmsg` 86.2%,
+`internal/blob` 95.0%, 20 s lifecycle stress, cross-builds).
+`scripts/apidiff.sh v0.2.0` reports no change of the exported API.
+
+Not run for v0.2.1: physical hardware, emulation, 10 minute stress runs,
+benchmarks and GitHub Actions. The results below are those of v0.2.0.
+
 ## Verification of v0.2.0
 
 Library code of commit 76955b3. The commits after it change tests and
