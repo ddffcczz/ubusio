@@ -78,9 +78,9 @@ func (c *Conn) startListener(ctx context.Context, l *Listener) error {
 		abandon: l.withdraw,
 		undo: func(ctx context.Context, _ *session) {
 			l.withdraw()
-			c.removeAnywhere(ctx, &l.bind)
+			_ = c.removeAnywhere(ctx, &l.bind)
 		},
-		quiesce: func(ctx context.Context, s *session) { c.removeBound(ctx, s, &l.bind) },
+		quiesce: func(ctx context.Context, s *session) { _ = c.removeBound(ctx, s, &l.bind) },
 	})
 	return opError("listen", strings.Join(l.patterns, ","), "", err)
 }
@@ -112,7 +112,7 @@ func (l *Listener) register(ctx context.Context, s *session) error {
 		if err != nil {
 			cctx, cancel := c.cleanupContext(s)
 			defer cancel()
-			c.removeObject(cctx, s, id)
+			_ = c.removeObject(cctx, s, id)
 			return err
 		}
 	}

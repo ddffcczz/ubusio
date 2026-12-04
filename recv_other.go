@@ -2,10 +2,29 @@
 
 package ubusio
 
-import "net"
+import (
+	"net"
+	"os"
+	"sync/atomic"
+)
 
 // Other systems do not promise where a receive that returns a descriptor
 // ends (see bufferedSource), so messages are read one at a time.
 func newFrameSource(nc *net.UnixConn) frameSource {
 	return &directSource{nc: nc, oob: newOOB()}
 }
+
+// directSource reads exactly one message at a time from the socket.
+type directSource struct {
+	nc  *net.UnixConn
+	hdr [frameHeaderLen]byte
+	oob []byte
+}
+
+func (d *directSource) next(maxSize int, bigMonitor *atomic.Bool) (header, []byte, *os.File, bool, error) {
+	return readFrameConn(d.nc, d.hdr[:], d.oob, maxSize, bigMonitor)
+}
+
+func (*directSource) ready() bool { return false }
+
+func (*directSource) close() {}

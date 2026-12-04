@@ -16,7 +16,7 @@ import (
 func main() {
 	var mu sync.Mutex
 	if len(os.Args) > 5 {
-		http.ListenAndServe(os.Args[1], nil)
+		_ = http.ListenAndServe(os.Args[1], nil)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

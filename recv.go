@@ -22,21 +22,6 @@ type frameSource interface {
 	close()
 }
 
-// directSource reads exactly one message at a time from the socket.
-type directSource struct {
-	nc  *net.UnixConn
-	hdr [frameHeaderLen]byte
-	oob []byte
-}
-
-func (d *directSource) next(maxSize int, bigMonitor *atomic.Bool) (header, []byte, *os.File, bool, error) {
-	return readFrameConn(d.nc, d.hdr[:], d.oob, maxSize, bigMonitor)
-}
-
-func (*directSource) ready() bool { return false }
-
-func (*directSource) close() {}
-
 // recvBufferSize is how much one receive of a buffered source can take.
 const recvBufferSize = 4096
 

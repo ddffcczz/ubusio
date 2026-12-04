@@ -31,7 +31,7 @@ type outer struct {
 	Opt   string           `blobmsg:"opt,omitempty"`
 	Skip  string           `blobmsg:"-"`
 	Plain string
-	priv  int
+	priv  int //nolint:unused // unexported fields must be skipped
 }
 
 func TestStructRoundTrip(t *testing.T) {

@@ -216,8 +216,8 @@ func (c *Conn) Monitor(ctx context.Context, handler func(MonitorEvent), opts ...
 			m.closed.Store(true)
 			m.queue.close()
 		},
-		undo:    func(ctx context.Context, _ *session) { m.removeLocked(ctx) },
-		quiesce: func(ctx context.Context, _ *session) { m.removeLocked(ctx) },
+		undo:    func(ctx context.Context, _ *session) { _ = m.removeLocked(ctx) },
+		quiesce: func(ctx context.Context, _ *session) { _ = m.removeLocked(ctx) },
 	})
 	if err != nil {
 		m.queue.close()
@@ -284,7 +284,7 @@ func (m *Monitor) registerLocked(ctx context.Context, s *session) error {
 		// registration.
 		cctx, cancel := c.cleanupContext(s)
 		defer cancel()
-		c.removeMonitor(cctx, s)
+		_ = c.removeMonitor(cctx, s)
 	}
 	return err
 }
@@ -486,7 +486,7 @@ func (m *Monitor) handle(f monitorFrame) {
 	if m.closed.Load() {
 		return
 	}
-	defer func() { recover() }() // a panicking handler must not kill the process
+	defer func() { _ = recover() }() // a panicking handler must not kill the process
 	ev := m.c.decodeMonitor(f)
 	if m.closed.Load() || m.c.halted() {
 		return

@@ -270,9 +270,6 @@ func (p *workerPool) isStopped() bool {
 	}
 }
 
-// wait blocks until all workers have exited (tests only).
-func (p *workerPool) wait() { p.wg.Wait() }
-
 // orderedQueue serialises the jobs of one receiver (an event listener or
 // a subscriber) on the shared pool: at most one of its jobs runs at a
 // time, in submission order. Its backlog is bounded by limit. The pool

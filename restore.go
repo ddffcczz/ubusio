@@ -151,7 +151,6 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 
 	var items []*restoreItem
 	for _, o := range objects {
-		o := o
 		o.setActive(false)
 		o.bind.clear()
 		items = append(items, &restoreItem{
@@ -170,7 +169,6 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 	// Listeners before subscribers: the object watcher must be in place
 	// before path subscriptions are looked up.
 	for _, l := range listeners {
-		l := l
 		l.bind.clear()
 		items = append(items, &restoreItem{
 			kind: "listener", name: joinPatterns(l.patterns), op: l.op,
@@ -190,7 +188,6 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 		})
 	}
 	for _, sub := range subscribers {
-		sub := sub
 		sub.bind.clear()
 		paths := sub.prepare()
 		items = append(items, &restoreItem{
@@ -201,7 +198,6 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 			retry: sub.register,
 		})
 		for _, p := range paths {
-			p := p
 			items = append(items, &restoreItem{
 				kind: "subscription", name: p.path, op: sub.changes,
 				alive: func() bool { return !sub.closed.Load() && sub.pathPending(p) },

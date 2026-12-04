@@ -179,7 +179,7 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 				var err error
 				switch {
 				case n%7 == 0:
-					err = caller.Send(all, "tr.x", nil)
+					_ = caller.Send(all, "tr.x", nil)
 					continue
 				case n%3 == 0:
 					_, _, err = caller.CallIDFD(all, id, "m", args, pw)

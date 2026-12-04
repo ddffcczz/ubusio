@@ -2,7 +2,6 @@ package ubusio
 
 import (
 	"context"
-	"errors"
 	"math/rand"
 	"sync"
 	"time"
@@ -84,7 +83,7 @@ type reconnector struct {
 // barrier on r.mu guarantees that nothing new registers with wg.
 func (r *reconnector) wait() {
 	r.mu.Lock()
-	r.mu.Unlock()
+	r.mu.Unlock() //nolint:staticcheck // SA2001: the barrier is the point
 	r.wg.Wait()
 }
 
@@ -417,26 +416,4 @@ func (c *Conn) registration(ctx context.Context, fn func(s *session) error) erro
 		h()
 	}
 	return fn(s)
-}
-
-// onCurrent runs fn on the current session, if there is one, with the
-// registration lock held shared. Without a live connection there is
-// nothing to undo on the daemon side.
-func (c *Conn) onCurrent(ctx context.Context, fn func(s *session) error) error {
-	if err := c.regSem.RLock(ctx); err != nil {
-		return err
-	}
-	defer c.regSem.RUnlock()
-	s, err := c.liveSession()
-	if s == nil {
-		if errors.Is(err, ErrClosed) {
-			return nil
-		}
-		return err
-	}
-	err = fn(s)
-	if errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) {
-		return nil
-	}
-	return err
 }

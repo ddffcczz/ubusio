@@ -67,7 +67,7 @@ type handlerKey struct{}
 // returned (or, for a deferred request, completed) no longer counts.
 func (c *Conn) invocationOf(ctx context.Context) *Request {
 	r, _ := ctx.Value(handlerKey{}).(*Request)
-	if r == nil || r.sess.c != c || !(r.running.Load() || r.open.Load()) {
+	if r == nil || r.sess.c != c || !r.running.Load() && !r.open.Load() {
 		return nil
 	}
 	return r
@@ -388,7 +388,7 @@ const confirmTimeout = 5 * time.Second
 func (c *Conn) confirm(s *session) {
 	ctx, cancel := context.WithTimeout(c.closedCtx, confirmTimeout)
 	defer cancel()
-	c.do(ctx, exchange{
+	_ = c.do(ctx, exchange{
 		typ:    msgPing,
 		match:  peerIs(0),
 		sess:   s,
@@ -425,7 +425,7 @@ func (c *Conn) unregisterAll(ctx context.Context) {
 
 	for _, l := range listeners {
 		if l.op.Lock(ctx) == nil {
-			c.removeBound(ctx, s, &l.bind)
+			_ = c.removeBound(ctx, s, &l.bind)
 			l.op.Unlock()
 		}
 	}
@@ -434,12 +434,12 @@ func (c *Conn) unregisterAll(ctx context.Context) {
 			continue
 		}
 		for _, id := range sub.targets() {
-			sub.watchMsg(ctx, s, msgUnsubscribe, id)
+			_ = sub.watchMsg(ctx, s, msgUnsubscribe, id)
 		}
 		sub.changes.Unlock()
 	}
 	if mon != nil && c.monOp.Lock(ctx) == nil {
-		mon.removeLocked(ctx)
+		_ = mon.removeLocked(ctx)
 		c.monOp.Unlock()
 	}
 }

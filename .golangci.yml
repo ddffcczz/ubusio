@@ -1,0 +1,34 @@
+# golangci-lint v2. gofmt, go vet, tests and coverage are in scripts/ci.sh
+# and are not repeated here.
+version: "2"
+
+run:
+  build-tags: [compat]
+
+linters:
+  default: standard
+  disable:
+    - govet # scripts/ci.sh runs go vet for every target
+  enable:
+    - copyloopvar
+    - misspell
+    - nilerr
+    - nolintlint
+    - unconvert
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    presets:
+      # Unchecked Close, Flush, os.Remove and printing.
+      - std-error-handling
+    rules:
+      # Tests drop the errors of cleanup and of calls made to provoke a
+      # state; what they check is asserted.
+      - path: _test\.go
+        linters: [errcheck]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

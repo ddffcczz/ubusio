@@ -379,12 +379,6 @@ type exchange struct {
 	wantFD bool
 }
 
-// roundTrip runs a standard exchange on the current session.
-func (c *Conn) roundTrip(ctx context.Context, typ uint8, peer uint32, match peerMatch,
-	build func(m *msgBuilder) error, handle func(*session, *message) (bool, error)) error {
-	return c.do(ctx, exchange{typ: typ, peer: peer, match: match, build: build, handle: handle})
-}
-
 func (c *Conn) do(ctx context.Context, x exchange) error {
 	until := x.until
 	if until.IsZero() {
@@ -526,7 +520,7 @@ func newSession(c *Conn, nc *net.UnixConn) *session {
 func (s *session) handshake(ctx context.Context) error {
 	// Not the context's deadline: the socket could reach it before the
 	// context does, and the error would not be the context's.
-	stop := context.AfterFunc(ctx, func() { s.nc.SetReadDeadline(time.Unix(1, 0)) })
+	stop := context.AfterFunc(ctx, func() { _ = s.nc.SetReadDeadline(time.Unix(1, 0)) })
 	defer stop()
 	var hb [frameHeaderLen]byte
 	h, _, err := readFrame(s.nc, hb[:], s.c.opts.maxMessageSize)
@@ -543,7 +537,7 @@ func (s *session) handshake(ctx context.Context) error {
 		// The cancellation callback ran; the context is done.
 		return ctx.Err()
 	}
-	s.nc.SetReadDeadline(time.Time{})
+	_ = s.nc.SetReadDeadline(time.Time{})
 	s.id = h.peer
 	return nil
 }
@@ -750,11 +744,11 @@ func (s *session) writeWaiting(ctx context.Context, until time.Time, frame []byt
 			dl = limit
 		}
 	}
-	s.nc.SetWriteDeadline(dl)
-	defer s.nc.SetWriteDeadline(time.Time{})
+	_ = s.nc.SetWriteDeadline(dl)
+	defer func() { _ = s.nc.SetWriteDeadline(time.Time{}) }()
 	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		s.nc.SetWriteDeadline(time.Unix(1, 0))
+		_ = s.nc.SetWriteDeadline(time.Unix(1, 0))
 		close(fired)
 	})
 	defer func() {

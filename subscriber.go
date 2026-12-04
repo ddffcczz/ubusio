@@ -103,7 +103,7 @@ func (c *Conn) NewSubscriber(ctx context.Context, h Handler, opts ...SubscriberO
 		abandon: s.withdraw,
 		undo: func(ctx context.Context, _ *session) {
 			s.withdraw()
-			c.removeAnywhere(ctx, &s.bind)
+			_ = c.removeAnywhere(ctx, &s.bind)
 		},
 	})
 	if err != nil {
@@ -224,7 +224,7 @@ func (s *Subscriber) held(target uint32, sess *session, sub *subscription) bool 
 func (s *Subscriber) add(ctx context.Context, sub *subscription, active bool,
 	subscribe func(ctx context.Context, sess *session) error) error {
 	s.mu.Lock()
-	if old := s.find(sub); old != nil && !old.claimed && !(active && old.target == 0) {
+	if old := s.find(sub); old != nil && !old.claimed && (!active || old.target != 0) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -312,7 +312,7 @@ func (s *Subscriber) withdrawTarget(sess *session, target uint32, sub *subscript
 	}
 	ctx, cancel := s.c.cleanupContext(sess)
 	defer cancel()
-	s.watchMsg(ctx, sess, msgUnsubscribe, target)
+	_ = s.watchMsg(ctx, sess, msgUnsubscribe, target)
 }
 
 // subscribeTarget makes sub hold target on sess, sending a request only if
@@ -388,7 +388,7 @@ func (s *Subscriber) retry(sub *subscription) {
 	// mode this attempt may be the one that dials.
 	wctx, wcancel := s.c.withTimeout(s.c.reconnectCtx)
 	defer wcancel()
-	s.c.registration(wctx, func(sess *session) error {
+	_ = s.c.registration(wctx, func(sess *session) error {
 		if err := s.changes.Lock(s.c.reconnectCtx); err != nil {
 			return err
 		}
@@ -607,7 +607,6 @@ func (s *Subscriber) prepare() []*subscription {
 	s.mu.Unlock()
 	if fn := s.onRemove; fn != nil {
 		for _, target := range ended {
-			target := target
 			s.queue.submit(func() {
 				if !s.closed.Load() && !s.c.halted() {
 					fn(target, "")

@@ -225,7 +225,7 @@ func (c *Conn) invoke(ctx context.Context, until time.Time, id uint32, method st
 		}
 		if err := fn(t, m.size); err != nil {
 			fnErr = err
-			return true, nil
+			return true, nil //nolint:nilerr // fnErr is returned after the exchange
 		}
 		return false, nil
 	}})

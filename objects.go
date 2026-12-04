@@ -427,7 +427,7 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 		abandon: o.withdraw,
 		undo: func(ctx context.Context, s *session) {
 			o.withdraw()
-			o.unpublish(ctx)
+			_ = o.unpublish(ctx)
 		},
 	})
 	if err != nil {
@@ -566,9 +566,12 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 	var (
 		results []NotifyResult
 		index   map[uint32]int
-		again   map[int]int // answers owed beyond one, by result
-		pending int
-		k       = o.c.newCollector()
+		// One variable, so that it costs no allocation more.
+		owed struct {
+			results int
+			again   map[int]int // answers beyond one, by result
+		}
+		k = o.c.newCollector()
 	)
 	err = o.c.do(ctx, exchange{
 		typ:   msgNotify,
@@ -603,10 +606,10 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 					results = append(results, NotifyResult{Subscriber: sid})
 				}
 				if len(index) < len(ids) {
-					results, again = mergeListed(ids, index)
+					results, owed.again = mergeListed(ids, index)
 				}
-				pending = len(results)
-				return pending == 0, nil
+				owed.results = len(results)
+				return owed.results == 0, nil
 			}
 			i, ok := index[m.peer]
 			if !ok || results[i].Done {
@@ -628,13 +631,13 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 			if results[i].Status == StatusOK {
 				results[i].Status = Status(m.attrs.status)
 			}
-			if again[i] > 0 {
-				again[i]--
+			if owed.again[i] > 0 {
+				owed.again[i]--
 				return false, nil
 			}
 			results[i].Done = true
-			pending--
-			return pending == 0, nil
+			owed.results--
+			return owed.results == 0, nil
 		},
 	})
 	return results, opError("notify", o.path, method, err)
@@ -781,7 +784,7 @@ func (k *idClaim) abandon() (uint32, bool) {
 func (c *Conn) discardObject(s *session, id uint32) {
 	ctx, cancel := c.cleanupContext(s)
 	defer cancel()
-	c.removeObject(ctx, s, id)
+	_ = c.removeObject(ctx, s, id)
 }
 
 // removeObject removes an object on session s. An object that is
