@@ -21,16 +21,19 @@ No change of the exported API.
   delivered twice.
 - A target removed before the subscription to it was recorded left a path
   subscription marked as made, so it was not made again when the object
-  returned. It now stays pending (`Subscribe` returns `StatusNotFound`) and
-  `OnTargetRemoved` is called.
+  returned. A watched path now stays pending; a `Subscribe` that was making
+  the subscription returns `StatusNotFound` and keeps nothing it added.
+  `OnTargetRemoved` is called in both cases.
 - `NotifyWait` did not return before its context ended when another client
   had subscribed the same subscriber to the object twice.
 
 ### Known issues
 
-- If the removal request of `Unsubscribe` or `UnsubscribeID` cannot be
-  written within the request timeout, the subscription stays at ubusd until
-  the `Subscriber` is closed. The error is returned if the call still waits.
+- If the removal request of `Unsubscribe` or `UnsubscribeID` cannot be sent
+  in time (a stuck socket, no free in-flight slot; the limit is the request
+  timeout, or the deadline of the call), the subscription stays at ubusd
+  until the `Subscriber` is closed, and subscribing again then delivers
+  twice. The error is returned if the call still waits.
 
 ## v0.2.1 (2026-12-04)
 

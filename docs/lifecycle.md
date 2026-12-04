@@ -186,11 +186,13 @@ way, for other changes and for ubusd.
   may stay until the `Subscriber` is closed.
 - `Unsubscribe` and `UnsubscribeID` forget the subscription at once and
   remove it at ubusd whatever happens to the caller's context, without
-  taking a turn among the changes; only a subscription to the same object
-  waits for that removal. A removal request that cannot be sent within the
-  request timeout leaves the subscription at ubusd until the `Subscriber`
-  is closed. A target that goes away before the subscription to it is
-  recorded leaves a path subscription pending.
+  taking a turn among the changes. A subscription to the same object waits
+  for that removal, and with it the later changes of the `Subscriber`. A
+  removal request that cannot be sent in time (the request timeout, or the
+  deadline of the call) leaves the subscription at ubusd until the
+  `Subscriber` is closed. A target that goes away before the subscription
+  to it is recorded leaves a watched path pending; a `Subscribe` that was
+  making it fails with `StatusNotFound`.
 - A removal whose caller gave up goes on; a further `Close` or `Remove`
   waits for it and returns its result. A failed removal is tried again by
   the next one. Losing the connection removes the registration too.
