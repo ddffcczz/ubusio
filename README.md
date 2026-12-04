@@ -219,36 +219,37 @@ SDK does not matter.
 
 ## Benchmarks
 
-Against libubus on the two physical routers: medians of 7 alternating runs
-of the ubusio client (commit 4c024fa; not measured again after later
-library changes) and of 14 runs of the libubus client on the same boards
-in the same sessions. **libubus is faster in every speed row on both
-boards and uses much less client CPU and, with few clients, memory.** The
-Go client also does more work per call, and the 8 and 64 client rows
-compare one Go process with as many C processes. Ranges, method, the
-comparison with the previous client and a virtual machine run (of the
-previous client; it says nothing about routers):
+Against libubus on the two physical routers, v0.2.2: medians of 7 runs of
+the ubusio client and 14 of the libubus client, taken in the same sessions.
+**libubus is faster in every speed row on both boards and uses much less
+client CPU and, with few clients, memory.** The Go client also does more
+work per call, and the 8 and 64 client rows compare one Go process with as
+many C processes. No row differs beyond the spread of the runs from the
+client measured before the release (4c024fa). Ranges and method:
+[docs/benchmarks-v0.2.2.md](docs/benchmarks-v0.2.2.md); earlier
+measurements, among them a virtual machine run of an older client (it says
+nothing about routers):
 [docs/performance-results.md](docs/performance-results.md),
 [docs/benchmarks.md](docs/benchmarks.md).
 
 | Metric (median) | MT7981: libubus | MT7981: ubusio | Orange Pi Zero: libubus | Orange Pi Zero: ubusio |
 |---|---:|---:|---:|---:|
-| Small call p50, µs | 87.5 | 268 | 177 | 333 |
-| Small call p99, µs | 223 | 605 | 204 | 477 |
-| 64 KiB call p50, µs | 1 048 | 1 741 | 1 257 | 3 217 |
-| Calls/s, 1 client | 10 043 | 2 854 | 5 713 | 2 804 |
-| Calls/s, 8 clients | 14 988 | 8 901 | 13 371 | 7 680 |
-| Calls/s, 64 clients | 13 263 | 9 607 | 10 782 | 9 110 |
-| CPU µs/call, 1 client | 30.1 | 241 | 56.4 | 407 |
-| CPU µs/call, 64 clients | 47 | 99 | 73.5 | 250 |
-| Events sent/s | 14 589 | 4 216 | 9 276 | 3 396 |
-| Events received/s | 14 212 | 12 457 | 9 274 | 5 927 |
-| Incoming invoke p50, µs | 88.6 | 383 | 172 | 463 |
-| List 1000 objects p50, µs | 6 731 | 9 454 | 9 882 | 13 873 |
-| Connect, lookup, call p50, µs | 601 | 1 493 | 525 | 1 631 |
-| Process start to exit p50, µs | 2 900 | 7 889 | 3 688 | 12 164 |
-| Idle VmRSS, KB | 848 | 3 936 | 532 | 3 372 |
-| After sequential calls VmRSS, KB | 1 052 | 8 532 | 872 | 7 700 |
+| Small call p50, µs | 87 | 271 | 174 | 334 |
+| Small call p99, µs | 203 | 618 | 206 | 554 |
+| 64 KiB call p50, µs | 983 | 1 704 | 1 258 | 3 252 |
+| Calls/s, 1 client | 10 796 | 3 455 | 5 842 | 2 822 |
+| Calls/s, 8 clients | 15 857 | 8 910 | 13 678 | 8 138 |
+| Calls/s, 64 clients | 13 481 | 10 391 | 10 456 | 8 120 |
+| CPU µs/call, 1 client | 29.8 | 226 | 56.6 | 405 |
+| CPU µs/call, 64 clients | 47 | 95.6 | 74 | 266 |
+| Events sent/s | 14 771 | 4 316 | 9 375 | 3 437 |
+| Events received/s | 14 217 | 11 260 | 9 320 | 5 726 |
+| Incoming invoke p50, µs | 88.4 | 382 | 171 | 454 |
+| List 1000 objects p50, µs | 6 697 | 9 448 | 9 898 | 14 109 |
+| Connect, lookup, call p50, µs | 606 | 1 474 | 527 | 1 640 |
+| Process start to exit p50, µs | 2 908 | 7 842 | 3 695 | 12 125 |
+| Idle VmRSS, KB | 854 | 3 924 | 532 | 3 144 |
+| After sequential calls VmRSS, KB | 1 048 | 8 556 | 872 | 7 904 |
 
 ## Development
 

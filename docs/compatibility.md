@@ -99,8 +99,11 @@ exported API. GitHub Actions: `ci`, `golangci-lint`, `codeql` and
 | `TestCompatLifecycleStress` | passed: 417 rounds, 209 restarts of ubusd, 73 546 calls answered, 2 114 failed with an expected error | passed: 395 rounds, 198 restarts, 64 407 answered, 2 409 failed |
 | Descriptors / goroutines after it (after the first round) | 7 / 2 (7 / 2) | 7 / 2 (7 / 2) |
 
-Not run for v0.2.2: emulation, 10 minute stress runs on the virtual
-machine and benchmarks.
+Benchmarks on the two boards, measured after the release:
+[benchmarks-v0.2.2.md](benchmarks-v0.2.2.md).
+
+Not run for v0.2.2: emulation and 10 minute stress runs on the virtual
+machine.
 
 ## Verification of v0.2.1
 

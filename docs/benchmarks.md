@@ -1,5 +1,8 @@
 # Benchmarks: ubusio vs libubus
 
+The numbers of the current release on physical boards are in
+[benchmarks-v0.2.2.md](benchmarks-v0.2.2.md).
+
 Status (2026-12-04): the numbers below are of the client before the
 performance changes; the current client is in
 [performance-results.md](performance-results.md). Measured on a physical MT7981 router with OpenWrt
