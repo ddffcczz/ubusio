@@ -540,8 +540,11 @@ type NotifyResult struct {
 // answered or ctx ends. The number of subscribers and the data replies
 // collected are bounded by WithReplyLimits (ErrTooManyReplies). It
 // returns one result per subscriber present when the notification was
-// sent; on timeout the results collected so
-// far are returned together with the context error.
+// sent; on timeout the results collected so far are returned together with
+// the context error. A subscriber that ubusd lists several times, having
+// subscribed several times, is sent the notification as often: its result
+// is Done when all are answered, holds the data of all and the first
+// status other than StatusOK.
 func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]NotifyResult, error) {
 	if !validName(method) {
 		return nil, opError("notify", o.path, method, ErrInvalidName)
@@ -563,6 +566,7 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 	var (
 		results []NotifyResult
 		index   map[uint32]int
+		again   map[int]int // answers owed beyond one, by result
 		pending int
 		k       = o.c.newCollector()
 	)
@@ -598,7 +602,10 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 					index[sid] = len(results)
 					results = append(results, NotifyResult{Subscriber: sid})
 				}
-				pending = len(ids)
+				if len(index) < len(ids) {
+					results, again = mergeListed(ids, index)
+				}
+				pending = len(results)
 				return pending == 0, nil
 			}
 			i, ok := index[m.peer]
@@ -618,13 +625,37 @@ func (o *Object) NotifyWait(ctx context.Context, method string, data any) ([]Not
 				}
 				return false, nil
 			}
-			results[i].Status = Status(m.attrs.status)
+			if results[i].Status == StatusOK {
+				results[i].Status = Status(m.attrs.status)
+			}
+			if again[i] > 0 {
+				again[i]--
+				return false, nil
+			}
 			results[i].Done = true
 			pending--
 			return pending == 0, nil
 		},
 	})
 	return results, opError("notify", o.path, method, err)
+}
+
+// mergeListed makes one result of each subscriber in ids, some of which
+// are listed more than once, and counts the further answers each owes. It
+// rewrites index.
+func mergeListed(ids []uint32, index map[uint32]int) ([]NotifyResult, map[int]int) {
+	clear(index)
+	results := make([]NotifyResult, 0, len(ids))
+	again := make(map[int]int)
+	for _, id := range ids {
+		if i, ok := index[id]; ok {
+			again[i]++
+			continue
+		}
+		index[id] = len(results)
+		results = append(results, NotifyResult{Subscriber: id})
+	}
+	return results, again
 }
 
 // addObject registers an object on session s (nil: current session) and

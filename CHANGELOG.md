@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+No change of the exported API.
+
+### Changed (behaviour differs from v0.2.1)
+
+- `Unsubscribe` and `UnsubscribeID` carry the removal through whatever
+  happens to their context, which bounds only the wait. A later
+  subscription to the same object is sent after it. While the connection is
+  lost they return nil: the subscription went with the session.
+- `NotifyWait` returns one result for a subscriber that ubusd lists
+  several times. It is done when every delivery is answered, holds the data
+  of all and the first status other than `StatusOK`.
+
+### Fixed
+
+- `Unsubscribe` or `UnsubscribeID` with an already ended context forgot the
+  subscription without removing it at ubusd; subscribing again then
+  delivered twice.
+- A target removed before the subscription to it was recorded left a path
+  subscription marked as made, so it was not made again when the object
+  returned. It now stays pending (`Subscribe` returns `StatusNotFound`) and
+  `OnTargetRemoved` is called.
+- `NotifyWait` did not return before its context ended when another client
+  had subscribed the same subscriber to the object twice.
+
+### Known issues
+
+- If the removal request of `Unsubscribe` or `UnsubscribeID` cannot be
+  written within the request timeout, the subscription stays at ubusd until
+  the `Subscriber` is closed. The error is returned if the call still waits.
+
 ## v0.2.1
 
 Fixes the known issues listed for v0.2.0. No change of the exported API.
@@ -48,6 +80,8 @@ Fixes the known issues listed for v0.2.0. No change of the exported API.
 - A target removed at the very moment its subscription is confirmed can be
   recorded as subscribed; a path subscription is then not made again when
   the object returns.
+- `NotifyWait` waits until its context ends if ubusd lists a subscriber
+  twice.
 
 ## v0.2.0 (2026-12-04)
 

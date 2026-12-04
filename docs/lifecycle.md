@@ -184,6 +184,13 @@ way, for other changes and for ubusd.
   answered, notifications may still reach the handler. The removal is best
   effort: if ubusd does not answer it within two seconds, the subscription
   may stay until the `Subscriber` is closed.
+- `Unsubscribe` and `UnsubscribeID` forget the subscription at once and
+  remove it at ubusd whatever happens to the caller's context, without
+  taking a turn among the changes; only a subscription to the same object
+  waits for that removal. A removal request that cannot be sent within the
+  request timeout leaves the subscription at ubusd until the `Subscriber`
+  is closed. A target that goes away before the subscription to it is
+  recorded leaves a path subscription pending.
 - A removal whose caller gave up goes on; a further `Close` or `Remove`
   waits for it and returns its result. A failed removal is tried again by
   the next one. Losing the connection removes the registration too.

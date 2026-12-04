@@ -36,6 +36,9 @@ type Subscriber struct {
 	mu     sync.Mutex
 	byPath map[string]*subscription
 	byID   map[uint32]*subscription
+	// leaving holds, by target, the removals started by Unsubscribe and
+	// UnsubscribeID that are not over; the channel is closed then.
+	leaving map[uint32]chan struct{}
 }
 
 type subscription struct {
@@ -49,6 +52,9 @@ type subscription struct {
 	claimed bool
 	// queued while a retry waits for its turn.
 	queued bool
+	// sending is the target of the request under way for a path
+	// subscription, 0 otherwise and once that target has gone away.
+	sending uint32
 }
 
 // SubscriberOption configures a Subscriber.
@@ -312,7 +318,8 @@ func (s *Subscriber) withdrawTarget(sess *session, target uint32, sub *subscript
 // subscribeTarget makes sub hold target on sess, sending a request only if
 // no other subscription of s holds it. A request that fails without an
 // answer of ubusd may have taken effect: it is undone. So is one that
-// succeeds after sub was removed; s.changes held.
+// succeeds after sub was removed. A path subscription whose target goes
+// away before it is recorded stays pending; s.changes held.
 func (s *Subscriber) subscribeTarget(ctx context.Context, sess *session, target uint32, sub *subscription) error {
 	// commit records that ubusd holds sub, unless it was removed.
 	commit := func() bool {
@@ -322,27 +329,47 @@ func (s *Subscriber) subscribeTarget(ctx context.Context, sess *session, target 
 		sub.target, sub.on = target, sess
 		return true
 	}
-	s.mu.Lock()
-	if s.find(sub) != sub {
+	for {
+		s.mu.Lock()
+		if s.find(sub) != sub {
+			s.mu.Unlock()
+			return nil // unsubscribed or given up: nothing to send
+		}
+		if s.held(target, sess, sub) {
+			commit()
+			s.mu.Unlock()
+			return nil
+		}
+		left := s.leaving[target]
+		if left == nil {
+			break // with s.mu held
+		}
 		s.mu.Unlock()
-		return nil // unsubscribed or given up: nothing to send
+		// A removal of this target comes first.
+		select {
+		case <-left:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	if s.held(target, sess, sub) {
-		commit()
-		s.mu.Unlock()
-		return nil
+	if sub.path != "" {
+		sub.sending = target
 	}
 	s.mu.Unlock()
-	if err := s.watchMsg(ctx, sess, msgSubscribe, target); err != nil {
+	err := s.watchMsg(ctx, sess, msgSubscribe, target)
+	s.mu.Lock()
+	// ubusd drops every subscription to a target that goes away.
+	gone := sub.path != "" && sub.sending != target
+	sub.sending = 0
+	kept := err == nil && !gone && commit()
+	s.mu.Unlock()
+	if err != nil {
 		if leftBehind(err) {
 			s.withdrawTarget(sess, target, sub)
 		}
 		return err
 	}
-	s.mu.Lock()
-	kept := commit()
-	s.mu.Unlock()
-	if !kept {
+	if !kept && !gone {
 		s.withdrawTarget(sess, target, sub)
 	}
 	return nil
@@ -417,7 +444,8 @@ func (s *Subscriber) SubscribeID(ctx context.Context, id uint32) error {
 	return opError("subscribe", "", "", err)
 }
 
-// Unsubscribe ends a subscription made by path.
+// Unsubscribe ends a subscription made by path. ctx bounds only the wait:
+// the removal at ubusd goes on after it ends.
 func (s *Subscriber) Unsubscribe(ctx context.Context, path string) error {
 	s.mu.Lock()
 	sub, ok := s.byPath[path]
@@ -426,21 +454,17 @@ func (s *Subscriber) Unsubscribe(ctx context.Context, path string) error {
 		return opError("unsubscribe", path, "", StatusNotFound)
 	}
 	delete(s.byPath, path)
-	target := sub.target
 	// A subscription by id of the same target keeps what ubusd holds.
-	keep := target == 0 || s.held(target, sub.on, sub)
-	s.mu.Unlock()
-	if keep {
+	if sub.target == 0 || s.held(sub.target, sub.on, sub) {
+		s.mu.Unlock()
 		return nil
 	}
-	err := s.unsubscribeRaw(ctx, target)
-	if errors.Is(err, StatusNotFound) {
-		err = nil
-	}
-	return opError("unsubscribe", path, "", err)
+	wait := s.leave(ctx, sub.on, sub.target) // unlocks s.mu
+	return opError("unsubscribe", path, "", wait())
 }
 
-// UnsubscribeID ends a subscription made by id.
+// UnsubscribeID ends a subscription made by id. ctx bounds only the wait:
+// the removal at ubusd goes on after it ends.
 func (s *Subscriber) UnsubscribeID(ctx context.Context, id uint32) error {
 	s.mu.Lock()
 	sub, ok := s.byID[id]
@@ -451,16 +475,67 @@ func (s *Subscriber) UnsubscribeID(ctx context.Context, id uint32) error {
 	delete(s.byID, id)
 	// One that ubusd has not confirmed yet is removed by the call that
 	// is making it.
-	keep := sub.on == nil || s.held(id, sub.on, sub)
-	s.mu.Unlock()
-	if keep {
+	if sub.on == nil || s.held(id, sub.on, sub) {
+		s.mu.Unlock()
 		return nil
 	}
-	err := s.unsubscribeRaw(ctx, id)
-	if errors.Is(err, StatusNotFound) {
-		err = nil
+	wait := s.leave(ctx, sub.on, id) // unlocks s.mu
+	return opError("unsubscribe", "", "", wait())
+}
+
+// leave removes at ubusd the subscription to target held on session on.
+// Like other removals it is the library's (see ops.go): it is carried
+// through whatever happens to ctx, which, with the default request
+// timeout, bounds only the returned wait. No later subscription to target
+// is sent before it is over. s.mu is held on entry and released.
+func (s *Subscriber) leave(ctx context.Context, on *session, target uint32) (wait func() error) {
+	c := s.c
+	done := make(chan struct{})
+	if s.leaving == nil {
+		s.leaving = make(map[uint32]chan struct{})
 	}
-	return opError("unsubscribe", "", "", err)
+	s.leaving[target] = done
+	s.mu.Unlock()
+	finish := func() {
+		s.mu.Lock()
+		if s.leaving[target] == done {
+			delete(s.leaving, target)
+		}
+		s.mu.Unlock()
+		close(done)
+	}
+	var result error // valid once done is closed
+	opctx, cancel := c.opContext(ctx)
+	if !c.spawn(func() {
+		defer cancel()
+		defer finish()
+		err := s.watchMsg(opctx, on, msgUnsubscribe, target)
+		// A target, session or subscriber that is gone has no
+		// subscription left.
+		if !errors.Is(err, StatusNotFound) && !errors.Is(err, ErrConnectionLost) &&
+			!errors.Is(err, ErrClosed) && !on.isDead() && !s.closed.Load() {
+			result = err
+		}
+	}) {
+		// The connection is closed.
+		cancel()
+		finish()
+	}
+	return func() error {
+		ctx, cancel := c.withTimeout(ctx)
+		defer cancel()
+		select {
+		case <-done:
+			return result
+		case <-ctx.Done():
+		}
+		select {
+		case <-done:
+			return result
+		default:
+			return ctx.Err()
+		}
+	}
 }
 
 // CloseOnDone closes the subscriber when ctx is done.
@@ -513,18 +588,6 @@ func (s *Subscriber) close(ctx context.Context) error {
 	c := s.c
 	err := c.remove(ctx, &s.rm, s.op, func(ctx context.Context) error { return c.removeAnywhere(ctx, &s.bind) })
 	return opError("subscriber close", "", "", err)
-}
-
-// unsubscribeRaw ends a subscription on the daemon side; a target that is
-// already gone counts as unsubscribed.
-func (s *Subscriber) unsubscribeRaw(ctx context.Context, target uint32) error {
-	ctx, cancel := s.c.withTimeout(ctx)
-	defer cancel()
-	err := s.c.onCurrent(ctx, func(sess *session) error { return s.watchMsg(ctx, sess, msgUnsubscribe, target) })
-	if errors.Is(err, StatusNotFound) {
-		err = nil
-	}
-	return err
 }
 
 // prepare resets the subscriber's state for a new session: path
@@ -691,8 +754,9 @@ func (s *Subscriber) targetRemoved(target uint32) {
 	delete(s.byID, target)
 	path := ""
 	for p, sub := range s.byPath {
-		if sub.target == target {
-			sub.target, sub.on = 0, nil
+		// Recorded, or about to be.
+		if sub.target == target || sub.sending == target {
+			sub.target, sub.on, sub.sending = 0, nil, 0
 			path, ok = p, true
 		}
 	}

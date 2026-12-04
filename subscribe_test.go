@@ -10,12 +10,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ddffcczz/ubusio/internal/fakeubusd"
 )
 
 // subFixture is a published object and a subscriber on another
 // connection.
 type subFixture struct {
-	srv   interface{ Subscribers(string) int }
+	srv   *fakeubusd.Server
 	c     *Conn
 	obj   *Object
 	s     *Subscriber
