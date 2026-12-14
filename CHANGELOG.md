@@ -1,5 +1,61 @@
 # Changelog
 
+## v0.2.3 (2026-12-15)
+
+Correctness fixes found in an external code review, with regression tests,
+and the tests regrouped by subject ([#1](https://github.com/ddffcczz/ubusio/pull/1)).
+No change of the exported API against v0.2.2. The module still requires Go 1.23.
+
+### Changed (behaviour differs from v0.2.2)
+
+- A call whose session ends between the lookup and the invocation fails with
+  `ErrConnectionLost` instead of `StatusNotFound`.
+- A repeated `Subscribe` or `Watch` of a known path, made while the connection
+  is being re-established, waits for the session (bounded by the request
+  timeout) instead of returning nil at once. After `Conn.Close` it returns an
+  error.
+- `OnSubscribers(false)` also fires when the connection is lost, and
+  `OnSubscribers(true)` fires again once ubusd reports subscribers to the
+  restored object. `HasSubscribers` is false while the object is not
+  registered on a live connection.
+- With `WithLazyConnect`, a request that stops waiting no longer aborts the
+  connection attempt. The attempt goes on in the background, bounded like a
+  reconnect attempt (`DefaultRequestTimeout` under `WithRequestTimeout(0)`).
+- A watched path whose subscription fails when its object appears is retried
+  as set by `WithRestoreRetry` and listed in `RestoreStatus` (kind
+  `subscription`) until it succeeds or is given up.
+
+### Fixed
+
+- Lookup and invoke of one call could run on different sessions, and the id
+  cache was not tied to a session. After a reconnect to a restarted ubusd, a
+  call to an existing object could fail with `not found`.
+- A recursive field type (`type Tree []Tree`) made `checkFieldType` overflow
+  the stack.
+- `WithReconnect(nil)` shared by concurrent `Dial` calls was a data race.
+- With `WithLazyConnect`, the first request restored registrations on its own
+  goroutine and could return long after its deadline.
+- Removing an object left its calls in the shared worker queue, so calls to
+  other objects could get `StatusNoMemory`.
+- Requests rejected before sending (for example `ErrMessageTooLarge`) kept
+  their sequence numbers. After 65536 of them, every request failed.
+- An attribute too long to encode was dropped from the message instead of
+  failing with `ErrMessageTooLarge`. An overlong path made `Objects` list
+  every object.
+- With `LastWins`, nested structs of duplicate keys were merged, and a type
+  error in an earlier occurrence blocked a valid last one. Only the last
+  occurrence is decoded now.
+- `Encode(nil)` panicked. It now returns `ErrTypeMismatch`.
+- String-keyed maps and non-byte slices of any element type (`map[string]int32`,
+  `[]int16`, named types, arrays) were rejected by `Marshal` although the
+  documentation promised them.
+
+### Contributors
+
+Special thanks to [@ppiitt123](https://github.com/ppiitt123) for the first external contribution to ubusio, including a thorough code review, important correctness fixes, regression tests, and improvements to the test organization.
+
+Contribution: [#1](https://github.com/ddffcczz/ubusio/pull/1)
+
 ## v0.2.2 (2026-12-04)
 
 Fixes three defects of subscriptions and notifications. No change of the
