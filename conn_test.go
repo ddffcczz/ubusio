@@ -427,3 +427,28 @@ func TestProtocolFraming(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLocallyRejectedRequestsDoNotHoldSequenceNumbers(t *testing.T) {
+	srv := startServer(t)
+	c := dialT(t, srv, WithMaxMessageSize(4096))
+	ctx := ctxT(t)
+	tooLong := strings.Repeat("x", 5000)
+	for i := 0; i < 0x10000+10; i++ {
+		if _, err := c.Objects(ctx, tooLong); !errors.Is(err, ErrMessageTooLarge) {
+			t.Fatalf("call %d: got %v", i, err)
+		}
+	}
+	s, err := c.session(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	staleCount := len(s.stale)
+	s.mu.Unlock()
+	if staleCount != 0 {
+		t.Fatalf("%d sequence numbers quarantined", staleCount)
+	}
+	if _, err := c.Objects(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+}

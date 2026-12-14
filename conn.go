@@ -403,12 +403,14 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	var seq uint16
 	var req *request
 	clean := false
+	isWriteAttempted := false
 	if x.handle != nil {
 		var err error
 		if req, err = s.newRequest(x.match, x.onReader, until); err != nil {
 			return err
 		}
-		defer func() { s.removeRequest(req, clean) }()
+		// A failed write may have put part of the frame on the wire.
+		defer func() { s.removeRequest(req, clean || !isWriteAttempted) }()
 		req.wantFD.Store(x.wantFD)
 		req.single.Store(x.single)
 		seq = req.seq
@@ -424,6 +426,7 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	if err != nil {
 		return err
 	}
+	isWriteAttempted = true
 	if err := s.write(ctx, until, frame, x.fd); err != nil {
 		return err
 	}
