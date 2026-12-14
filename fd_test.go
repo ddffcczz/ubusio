@@ -454,3 +454,158 @@ func FuzzReadFrameConn(f *testing.F) {
 
 var _ = blob.HeaderLen
 var _ = blobmsg.TypeInt32
+
+// A descriptor handed to the caller's code is never closed by the
+// library afterwards: not on Close and not when the session is lost.
+func TestFDOwnershipTransferred(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	server, client := dialT(t, srv), dialT(t, srv)
+	replyR, replyW := pipeT(t)
+	taken := make(chan *os.File, 1)
+	if _, err := server.AddObject(ctx, "fd", []Method{{Name: "m", Handler: func(_ context.Context, r *Request) error {
+		taken <- r.TakeFD()
+		return r.SetReplyFD(replyW)
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	argR, argW := pipeT(t)
+	_, got, err := client.CallFD(ctx, "fd", "m", nil, argW)
+	if err != nil || got == nil {
+		t.Fatal(got, err)
+	}
+	defer got.Close()
+	held := <-taken
+	defer held.Close()
+	restart(t, srv) // both sessions are lost
+	client.Close()
+	server.Close()
+	for name, p := range map[string][2]*os.File{"CallFD": {replyR, got}, "TakeFD": {argR, held}} {
+		if _, err := p[1].WriteString("x"); err != nil {
+			t.Fatalf("%s: the library closed a descriptor it handed over: %v", name, err)
+		}
+		p[0].SetReadDeadline(time.Now().Add(quick))
+		if _, err := p[0].Read(make([]byte, 1)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+// A descriptor that arrived together with lost ancillary data is closed,
+// not returned.
+func TestFDLostClosesReceivedFile(t *testing.T) {
+	r, w := pipeT(t)
+	d, err := dupFile(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := &fdExchange{recv: d, lost: true}
+	if f, err := x.result(nil); f != nil || !errors.Is(err, ErrFDLost) {
+		t.Fatal(f, err)
+	}
+	closedProbe(t, r, w)
+}
+
+// A reply refused by the memory budget does not keep its descriptor.
+func TestRefusedReplyClosesDescriptor(t *testing.T) {
+	c := dialT(t, startServer(t))
+	r, err := c.sessionNow().newRequest(peerIs(0), nil, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := c.budget.limit - c.Stats().BufferedBytes
+	if !c.reserve(int(n)) {
+		t.Fatal("cannot fill the budget")
+	}
+	defer c.budget.give(int(n))
+	pr, pw := pipeT(t)
+	defer pw.Close()
+	r.push(&message{fd: pr})
+	if err := pr.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("descriptor left open (%v)", err)
+	}
+}
+
+// truncatingServer answers one call with a status carrying more
+// descriptors than the receive buffer takes, so that the kernel
+// truncates the ancillary data.
+func truncatingServer(t *testing.T) string {
+	t.Helper()
+	var fds []int
+	for i := 0; i < maxRecvFDs+4; i++ {
+		_, w := pipeT(t)
+		fds = append(fds, int(w.Fd()))
+	}
+	return evilServer(t, func(nc *net.UnixConn) {
+		var hb [frameHeaderLen]byte
+		h, _, err := readFrame(nc, hb[:], 1<<20)
+		if err != nil {
+			return
+		}
+		f := frameOf(msgStatus, h.seq, 5, func(m *msgBuilder) { m.u32(attrObjID, 5); m.u32(attrStatus, 0) })
+		nc.WriteMsgUnix(f, syscall.UnixRights(fds...), nil)
+		readFrame(nc, hb[:], 1<<20) // wait for the client to close
+	})
+}
+
+// Lost ancillary data: CallFD reports ErrFDLost without a file (nothing
+// the library received stays open) and Stats counts the message.
+func TestCallFDLostReturnsNoFile(t *testing.T) {
+	c, err := Dial(ctxT(t), WithSocketPath(truncatingServer(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, fd, err := c.CallIDFD(ctxT(t), 5, "m", nil, nil)
+	if err == nil {
+		t.Skip("this kernel does not flag the truncation")
+	}
+	if !errors.Is(err, ErrFDLost) || fd != nil {
+		t.Fatalf("fd %v, err %v", fd, err)
+	}
+	if got := c.Stats().FDsLost; got != 1 {
+		t.Fatalf("FDsLost = %d", got)
+	}
+	c.fds.mu.Lock()
+	n := len(c.fds.files)
+	c.fds.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d descriptors still tracked", n)
+	}
+}
+
+// A descriptor that a forced close has closed is not handed to anybody as
+// if it were usable.
+func TestForcedCloseDescriptorNotHandedOver(t *testing.T) {
+	t.Run("CallFD", func(t *testing.T) {
+		srv := startServer(t)
+		server, client := dialT(t, srv), dialT(t, srv)
+		_, w := pipeT(t)
+		serveFD(t, server, func(_ context.Context, r *Request) error { return r.SetReplyFD(w) })
+		client.fds.closeAll() // what a concurrent forced close does
+		_, fd, err := client.CallFD(ctxT(t), "fd.svc", "m", nil, nil)
+		if !errors.Is(err, ErrClosed) || fd != nil {
+			t.Fatalf("fd %v, err %v", fd, err)
+		}
+	})
+	t.Run("TakeFD", func(t *testing.T) {
+		srv := startServer(t)
+		server, client := dialT(t, srv), dialT(t, srv)
+		_, w := pipeT(t)
+		got := make(chan *os.File, 1)
+		serveFD(t, server, func(_ context.Context, r *Request) error {
+			server.fds.closeAll()
+			got <- r.TakeFD()
+			return nil
+		})
+		client.CallFD(ctxT(t), "fd.svc", "m", nil, w)
+		select {
+		case f := <-got:
+			if f != nil {
+				t.Fatal("handed out a closed descriptor")
+			}
+		case <-time.After(quick):
+			t.Fatal("no call")
+		}
+	})
+}

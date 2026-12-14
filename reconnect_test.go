@@ -286,3 +286,25 @@ func TestExponentialBackoff(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestReconnectLoopSurvivesRepeatedLoss(t *testing.T) {
+	srv := startServer(t)
+	path := srv.Path()
+	c := dialT(t, srv, fastBackoff())
+	ctx := ctxT(t)
+	if _, err := c.AddObject(ctx, "persist", nil); err != nil {
+		t.Fatal(err)
+	}
+	// A pure server makes no requests: only the background loop can
+	// bring it back, every time.
+	for i := 0; i < 5; i++ {
+		srv.Close()
+		var err error
+		if srv, err = fakeubusd.Listen(path); err != nil {
+			t.Fatal(err)
+		}
+		cur := srv
+		waitFor(t, func() bool { return cur.HasPath("persist") })
+	}
+	srv.Close()
+}

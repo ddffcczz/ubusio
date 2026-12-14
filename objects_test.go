@@ -475,3 +475,35 @@ func waitFor(t testing.TB, cond func() bool) {
 		time.Sleep(2 * time.Millisecond)
 	}
 }
+
+func TestReplyBeforeCompleteOrdering(t *testing.T) {
+	srv := startServer(t)
+	server := dialT(t, srv)
+	client := dialT(t, srv)
+	ctx := ctxT(t)
+	replied := make(chan error, 1)
+	_, err := server.AddObject(ctx, "race", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
+		r.Defer()
+		start := make(chan struct{})
+		go func() { <-start; replied <- r.Reply(map[string]any{"x": 1}) }()
+		go func() { <-start; r.Complete(nil) }()
+		close(start)
+		return nil
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		got, err := client.Call(ctx, "race", "m", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rerr := <-replied
+		if rerr == nil && got == nil {
+			t.Fatal("Reply succeeded but its data arrived after the status")
+		}
+		if rerr != nil && !errors.Is(rerr, ErrAlreadyCompleted) {
+			t.Fatal(rerr)
+		}
+	}
+}

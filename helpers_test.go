@@ -177,3 +177,5 @@ func cstrAttr(b []byte) string {
 	}
 	return string(b)
 }
+
+func settle() { time.Sleep(250 * time.Millisecond) }

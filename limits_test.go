@@ -203,3 +203,56 @@ func TestObjectsRespectReplyLimits(t *testing.T) {
 	}
 	waitFor(t, func() bool { return c.Stats().BufferedBytes == 0 })
 }
+
+func TestTooManyReplies(t *testing.T) {
+	srv := startServer(t)
+	peer := newRawPeer(t, srv)
+	objID := peer.addObject("flood")
+	// Tiny replies: the per-message overhead charged to the budget bounds
+	// their number too.
+	c := dialT(t, srv, WithMemoryBudget(1))
+	go func() {
+		inv := peer.recv()
+		for i := 0; i < 6000; i++ {
+			peer.replyData(inv, blobmsg.Table{{Name: "i", Value: int32(i)}})
+		}
+		peer.replyStatus(inv, StatusOK)
+	}()
+	// Release the consumer only once the reader has hit the limit, so the
+	// test does not depend on timing (it also runs under qemu).
+	release := make(chan struct{})
+	go func() {
+		defer close(release)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) && !func() bool {
+			s, _ := c.liveSession()
+			if s == nil {
+				return false
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			for _, r := range s.reqs {
+				r.mu.Lock()
+				failed := r.err != nil
+				r.mu.Unlock()
+				if failed {
+					return true
+				}
+			}
+			return false
+		}() {
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	n := 0
+	err := c.CallIDEach(ctxT(t), objID, "m", nil, func(blobmsg.Table) error {
+		if n == 0 {
+			<-release
+		}
+		n++
+		return nil
+	})
+	if !errors.Is(err, ErrMemoryBudget) {
+		t.Fatalf("got %v after %d replies", err, n)
+	}
+}
