@@ -94,7 +94,89 @@ func appendFields(dst []byte, v any, depth int) ([]byte, error) {
 		}
 		return appendFields(dst, t, depth)
 	}
+	if rv := reflect.ValueOf(v); isStringKeyedMap(rv) {
+		return appendReflectedMap(dst, rv, depth)
+	}
 	return nil, fmt.Errorf("%w %T for table", ErrUnsupportedType, v)
+}
+
+func isStringKeyedMap(rv reflect.Value) bool {
+	return rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String
+}
+
+// isNonByteSequence excludes byte sequences: they are binary data, which
+// has no array encoding here.
+func isNonByteSequence(rv reflect.Value) bool {
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return false
+	}
+	return rv.Type().Elem().Kind() != reflect.Uint8
+}
+
+func appendReflectedMap(dst []byte, rv reflect.Value, depth int) ([]byte, error) {
+	keys := rv.MapKeys()
+	names := make([]string, len(keys))
+	for i, k := range keys {
+		if k.String() == "" {
+			return nil, errors.New("blobmsg: table field without name")
+		}
+		names[i] = k.String()
+	}
+	sort.Strings(names)
+	var err error
+	for _, n := range names {
+		elem := rv.MapIndex(reflect.ValueOf(n).Convert(rv.Type().Key()))
+		if dst, err = appendValue(dst, n, elem.Interface(), depth); err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
+}
+
+func appendReflectedElems(dst []byte, rv reflect.Value, depth int) ([]byte, error) {
+	var err error
+	for i := 0; i < rv.Len(); i++ {
+		if dst, err = appendValue(dst, "", rv.Index(i).Interface(), depth); err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
+}
+
+// baseScalar maps a named scalar type to its predeclared type so that it
+// follows the same wire rules; ok is false for anything else.
+func baseScalar(rv reflect.Value) (base any, ok bool) {
+	switch rv.Kind() {
+	case reflect.Bool:
+		return rv.Bool(), true
+	case reflect.Int:
+		return int(rv.Int()), true
+	case reflect.Int8:
+		return int8(rv.Int()), true
+	case reflect.Int16:
+		return int16(rv.Int()), true
+	case reflect.Int32:
+		return int32(rv.Int()), true
+	case reflect.Int64:
+		return rv.Int(), true
+	case reflect.Uint:
+		return uint(rv.Uint()), true
+	case reflect.Uint8:
+		return uint8(rv.Uint()), true
+	case reflect.Uint16:
+		return uint16(rv.Uint()), true
+	case reflect.Uint32:
+		return uint32(rv.Uint()), true
+	case reflect.Uint64:
+		return rv.Uint(), true
+	case reflect.Float32:
+		return float32(rv.Float()), true
+	case reflect.Float64:
+		return rv.Float(), true
+	case reflect.String:
+		return rv.String(), true
+	}
+	return nil, false
 }
 
 func isStruct(v any) bool {
@@ -254,14 +336,25 @@ func appendValue(dst []byte, name string, v any, depth int) ([]byte, error) {
 	case []map[string]any:
 		nested(TypeArray, func(b []byte, d int) ([]byte, error) { return appendElems(b, x, d) })
 	default:
-		if !isStruct(v) {
-			return nil, fmt.Errorf("%w %T", ErrUnsupportedType, v)
+		rv := reflect.ValueOf(v)
+		switch {
+		case isStruct(v):
+			t, err := Encode(v)
+			if err != nil {
+				return nil, err
+			}
+			nested(TypeTable, func(b []byte, d int) ([]byte, error) { return appendFields(b, t, d) })
+		case isStringKeyedMap(rv):
+			nested(TypeTable, func(b []byte, d int) ([]byte, error) { return appendReflectedMap(b, rv, d) })
+		case isNonByteSequence(rv):
+			nested(TypeArray, func(b []byte, d int) ([]byte, error) { return appendReflectedElems(b, rv, d) })
+		default:
+			base, ok := baseScalar(rv)
+			if !ok {
+				return nil, fmt.Errorf("%w %T", ErrUnsupportedType, v)
+			}
+			return appendValue(dst, name, base, depth)
 		}
-		t, err := Encode(v)
-		if err != nil {
-			return nil, err
-		}
-		nested(TypeTable, func(b []byte, d int) ([]byte, error) { return appendFields(b, t, d) })
 	}
 
 	dst, off, err := beginAttr(dst, name)

@@ -201,3 +201,73 @@ func TestUnalignedInput(t *testing.T) {
 		}
 	}
 }
+
+type recursiveTree []recursiveTree
+
+type recursiveTreeHolder struct {
+	Tree recursiveTree `blobmsg:"tree"`
+}
+
+func TestRecursiveFieldTypeIsAccepted(t *testing.T) {
+	tab, err := Encode(recursiveTreeHolder{Tree: recursiveTree{{}, {{}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out recursiveTreeHolder
+	if err := Decode(tab, &out, MapOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Tree) != 2 || len(out.Tree[1]) != 1 {
+		t.Fatalf("got %#v", out.Tree)
+	}
+}
+
+func TestDecodeLastWinsIgnoresEarlierOccurrences(t *testing.T) {
+	type nested struct {
+		A int32 `blobmsg:"a"`
+		B int32 `blobmsg:"b"`
+	}
+	type dst struct {
+		N nested `blobmsg:"n"`
+		X int32  `blobmsg:"x"`
+	}
+	tab := Table{
+		{Name: "x", Value: "not a number"},
+		{Name: "n", Value: Table{{Name: "a", Value: int32(1)}}},
+		{Name: "x", Value: int32(7)},
+		{Name: "n", Value: Table{{Name: "b", Value: int32(2)}}},
+	}
+	var got dst
+	if err := Decode(tab, &got, MapOptions{LastWins: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got.X != 7 || got.N.A != 0 || got.N.B != 2 {
+		t.Fatalf("got %+v", got)
+	}
+	var gotMap map[string]int32
+	mt := Table{{Name: "k", Value: "bad"}, {Name: "k", Value: int32(3)}}
+	if err := Decode(mt, &gotMap, MapOptions{LastWins: true}); err != nil || gotMap["k"] != 3 {
+		t.Fatalf("map: %v %v", gotMap, err)
+	}
+}
+
+func TestEncodeInvalidValue(t *testing.T) {
+	if _, err := Encode(nil); !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("Encode(nil): %v", err)
+	}
+}
+
+func TestNilArgumentsDoNotPanic(t *testing.T) {
+	if err := Decode(nil, nil, MapOptions{}); !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("Decode(nil): %v", err)
+	}
+	if err := UnmarshalInto(nil, nil); !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("UnmarshalInto(nil): %v", err)
+	}
+	if _, err := Marshal(nil); err != nil {
+		t.Fatalf("Marshal(nil): %v", err)
+	}
+	if _, err := AppendValue(nil, "x", nil); err != nil {
+		t.Fatalf("AppendValue(nil): %v", err)
+	}
+}
