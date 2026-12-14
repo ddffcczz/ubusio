@@ -113,7 +113,8 @@ type msgAttrs struct {
 
 // msgBuilder assembles an outgoing message.
 type msgBuilder struct {
-	buf []byte
+	buf      []byte
+	firstErr error
 }
 
 func newMsg(typ uint8, seq uint16, peer uint32) *msgBuilder {
@@ -126,11 +127,11 @@ func newMsg(typ uint8, seq uint16, peer uint32) *msgBuilder {
 }
 
 func (m *msgBuilder) u32(id uint8, v uint32) {
-	m.buf, _ = blob.Append(m.buf, id, false, binary.BigEndian.AppendUint32(nil, v))
+	m.keepFirstErr(blob.Append(m.buf, id, false, binary.BigEndian.AppendUint32(nil, v)))
 }
 
 func (m *msgBuilder) u8(id uint8, v uint8) {
-	m.buf, _ = blob.Append(m.buf, id, false, []byte{v})
+	m.keepFirstErr(blob.Append(m.buf, id, false, []byte{v}))
 }
 
 func (m *msgBuilder) str(id uint8, s string) {
@@ -138,7 +139,14 @@ func (m *msgBuilder) str(id uint8, s string) {
 	m.buf, off = blob.Begin(m.buf)
 	m.buf = append(m.buf, s...)
 	m.buf = append(m.buf, 0)
-	m.buf, _ = blob.End(m.buf, off, id, false)
+	m.keepFirstErr(blob.End(m.buf, off, id, false))
+}
+
+func (m *msgBuilder) keepFirstErr(buf []byte, err error) {
+	m.buf = buf
+	if m.firstErr == nil {
+		m.firstErr = err
+	}
 }
 
 // nested appends an attribute whose payload is produced by fill.
@@ -157,6 +165,9 @@ func (m *msgBuilder) nested(id uint8, fill func([]byte) ([]byte, error)) error {
 // finish writes the container header and returns the frame. maxSize
 // limits the container (the part ubusd measures).
 func (m *msgBuilder) finish(maxSize int) ([]byte, error) {
+	if m.firstErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMessageTooLarge, m.firstErr)
+	}
 	n := len(m.buf) - msgHeaderLen
 	if n > maxSize || n > blob.MaxLen {
 		return nil, ErrMessageTooLarge
