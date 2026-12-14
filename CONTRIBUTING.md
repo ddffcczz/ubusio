@@ -47,7 +47,7 @@ Bug reports, protocol fixes and compatibility findings are welcome.
 
 ## Building and testing
 
-Requires Go 1.23 or newer (see `go.mod`).
+Requires Go 1.26 or newer (see `go.mod`).
 
 ```sh
 make build        # go build ./...

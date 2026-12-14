@@ -16,34 +16,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go: [stable, oldstable]
+        go: [go.mod, stable]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ matrix.go }}
+          go-version-file: ${{ matrix.go == 'go.mod' && 'go.mod' || '' }}
+          go-version: ${{ matrix.go != 'go.mod' && matrix.go || '' }}
       - name: gofmt, vet, race tests, cross-build
         run: scripts/ci.sh
-
-  # The go directive in go.mod is a floor for every consumer; this job keeps
-  # code that needs a newer Go from slipping in.
-  min-go:
-    name: test (go.mod minimum)
-    runs-on: ubuntu-latest
-    env:
-      GOTOOLCHAIN: local
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - run: go build ./...
-      - run: go vet ./...
-      - run: go test -count=1 ./...
 
   lint:
     name: golangci-lint

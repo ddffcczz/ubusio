@@ -6,7 +6,7 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/ddffcczz/ubusio.svg)](https://pkg.go.dev/github.com/ddffcczz/ubusio)
 [![Version](https://img.shields.io/github/v/tag/ddffcczz/ubusio?sort=semver&label=version)](https://github.com/ddffcczz/ubusio/tags)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Go Version](https://img.shields.io/badge/Go-1.23+-00ADD8.svg)](go.mod)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](go.mod)
 
 A pure-Go client and server library for [ubus](https://openwrt.org/docs/techref/ubus),
 the OpenWrt micro bus.
@@ -213,7 +213,7 @@ Details and test counts: [docs/compatibility.md](docs/compatibility.md).
 
 Details per feature: [docs/compatibility.md](docs/compatibility.md).
 
-Go: the module declares `go 1.23`. Binaries are meant to be cross-compiled
+Go: the module declares `go 1.26`. Binaries are meant to be cross-compiled
 on a build host with `CGO_ENABLED=0`; the Go version shipped in a router
 SDK does not matter.
 

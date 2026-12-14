@@ -68,7 +68,7 @@ measures the same scenarios against the target's ubusd and writes a report
 which describes the stand (`RUNS`, default 5).
 
 Requirements are those of the compatibility bench (Linux, cmake, a C
-compiler, json-c headers, Go >= 1.23); `compat/run.sh` and `compat/bench.sh`
+compiler, json-c headers, Go >= 1.26); `compat/run.sh` and `compat/bench.sh`
 share `compat/build.sh`. ubusd runs on a private socket; nothing touches
 other hosts.
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The module now requires Go 1.26 (was 1.23). No change of the exported API.
+
 ## v0.2.3 (2026-12-15)
 
 Correctness fixes found in an external code review, with regression tests,

@@ -39,8 +39,8 @@ the two versions are limited to C API helpers and signedness of getters.
 ## Go toolchain
 
 The 21.02 package feed ships Go 1.18 at most (`lang/golang`), the module
-requires Go 1.23. The library is pure Go: build on the host with any Go
->= 1.23 and `CGO_ENABLED=0`, e.g.
+requires Go 1.26. The library is pure Go: build on the host with Go
+1.26 or newer and `CGO_ENABLED=0`, e.g.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build ./cmd/yourtool
