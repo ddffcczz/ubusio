@@ -74,7 +74,7 @@ func OnDisconnect(fn func(c *Conn, err error)) Option {
 type reconnector struct {
 	mu      sync.Mutex
 	running bool
-	changed chan struct{} // closed on every change of the connection
+	changed changeSignal
 	wg      sync.WaitGroup
 }
 
@@ -85,22 +85,6 @@ func (r *reconnector) wait() {
 	r.mu.Lock()
 	r.mu.Unlock() //nolint:staticcheck // SA2001: the barrier is the point
 	r.wg.Wait()
-}
-
-// changedCh returns the channel closed at the next change; r.mu held.
-func (r *reconnector) changedCh() chan struct{} {
-	if r.changed == nil {
-		r.changed = make(chan struct{})
-	}
-	return r.changed
-}
-
-// broadcast wakes everybody waiting for a change; r.mu held.
-func (r *reconnector) broadcast() {
-	if r.changed != nil {
-		close(r.changed)
-		r.changed = nil
-	}
 }
 
 // take acquires the token if it is free and the connection is Open.
@@ -119,7 +103,7 @@ func (r *reconnector) take(c *Conn) error {
 func (r *reconnector) release() {
 	r.mu.Lock()
 	r.running = false
-	r.broadcast()
+	r.changed.broadcastLocked()
 	r.mu.Unlock()
 	r.wg.Done()
 }
@@ -135,7 +119,7 @@ func (r *reconnector) releaseDialed(c *Conn) {
 	if lost && c.opts.reconnect != nil {
 		r.startLocked(c, false)
 	}
-	r.broadcast()
+	r.changed.broadcastLocked()
 	r.mu.Unlock()
 	r.wg.Done()
 }
@@ -183,7 +167,7 @@ func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error)
 				continue
 			}
 		}
-		ch := r.changedCh()
+		ch := r.changed.nextLocked()
 		r.mu.Unlock()
 		select {
 		case <-ch:
@@ -225,7 +209,7 @@ func (r *reconnector) loop(c *Conn, immediate bool) {
 		if !immediate && !c.pause(c.opts.reconnect, attempt, nil) {
 			r.mu.Lock()
 			r.running = false
-			r.broadcast()
+			r.changed.broadcastLocked()
 			r.mu.Unlock()
 			return
 		}
@@ -234,7 +218,7 @@ func (r *reconnector) loop(c *Conn, immediate bool) {
 		err := c.attempt(ctx)
 		cancel()
 		r.mu.Lock()
-		r.broadcast()
+		r.changed.broadcastLocked()
 		r.mu.Unlock()
 		if err == nil {
 			attempt = 0
@@ -279,7 +263,7 @@ func (r *reconnector) done(c *Conn) bool {
 		return false
 	}
 	r.running = false
-	r.broadcast()
+	r.changed.broadcastLocked()
 	return true
 }
 
@@ -381,7 +365,7 @@ func (c *Conn) lost(s *session, err error) {
 	c.link = linkDown
 	life := c.life
 	c.mu.Unlock()
-	r.broadcast()
+	r.changed.broadcastLocked()
 	if life == lifeOpen && c.opts.reconnect != nil && !r.running {
 		r.startLocked(c, false)
 	}
