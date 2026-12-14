@@ -214,6 +214,20 @@ func (s *Subscriber) held(target uint32, sess *session, sub *subscription) bool 
 	return false
 }
 
+// isSettledOnLocked reports whether sub needs no change on the live
+// session (nil: none): ubusd holds it there or, unless active, it is
+// pending. One held on an ended session does not count, also before a
+// restore has reset it.
+func (sub *subscription) isSettledOnLocked(live *session, active bool) bool {
+	if live == nil {
+		return false
+	}
+	if sub.target == 0 {
+		return !active
+	}
+	return sub.on == live
+}
+
 // add makes the new subscription sub with subscribe, unless there is one
 // already; with active, one that is still pending does not count and is
 // tried first. The change is owned by the library like a registration (see
@@ -223,8 +237,12 @@ func (s *Subscriber) held(target uint32, sess *session, sub *subscription) bool 
 // next change starts.
 func (s *Subscriber) add(ctx context.Context, sub *subscription, active bool,
 	subscribe func(ctx context.Context, sess *session) error) error {
+	if err := s.c.registrable(); err != nil {
+		return err
+	}
+	live, _ := s.c.liveSession()
 	s.mu.Lock()
-	if old := s.find(sub); old != nil && !old.claimed && (!active || old.target != 0) {
+	if old := s.find(sub); old != nil && !old.claimed && old.isSettledOnLocked(live, active) {
 		s.mu.Unlock()
 		return nil
 	}

@@ -716,3 +716,53 @@ func TestNotifyWaitDuplicateSubscriber(t *testing.T) {
 		t.Fatalf("results: %+v", results)
 	}
 }
+
+// A path that is already subscribed does not make Subscribe or Watch
+// report success on a connection that is closed.
+func TestSubscribeKnownPathAfterConnClose(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	pub := dialT(t, srv)
+	if _, err := pub.AddObject(ctx, "svc", nil); err != nil {
+		t.Fatal(err)
+	}
+	c := dialT(t, srv)
+	sub, err := c.NewSubscriber(ctx, func(context.Context, *Request) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.Subscribe(ctx, "svc"); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if err := sub.Watch(ctx, "svc"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Watch after Conn.Close: %v", err)
+	}
+	if err := sub.Subscribe(ctx, "svc"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Subscribe after Conn.Close: %v", err)
+	}
+}
+
+// Subscribe of an already subscribed path fails once the session holding
+// the subscription is lost and the target is gone with it.
+func TestSubscribeKnownPathAfterLoss(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	pub := dialT(t, srv)
+	if _, err := pub.AddObject(ctx, "svc", nil); err != nil {
+		t.Fatal(err)
+	}
+	c := dialT(t, srv)
+	sub, err := c.NewSubscriber(ctx, func(context.Context, *Request) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.Subscribe(ctx, "svc"); err != nil {
+		t.Fatal(err)
+	}
+	srv.DropClients()
+	waitFor(t, func() bool { return c.ID() == 0 })
+	if err := sub.Subscribe(ctx, "svc"); !errors.Is(err, ErrConnectionLost) {
+		t.Fatalf("Subscribe after the connection was lost: %v", err)
+	}
+}
