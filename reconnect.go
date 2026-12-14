@@ -48,7 +48,10 @@ func WithReconnect(backoff Backoff) Option {
 
 // WithLazyConnect makes Dial return without connecting: the connection
 // is established by the first request and, after a loss, re-established
-// by the next request (restoring registrations like WithReconnect).
+// by the next request (restoring registrations like WithReconnect). A
+// request that stops waiting does not abort the connection attempt: it
+// goes on in the background, bounded by the request timeout, and the
+// following requests find its result.
 func WithLazyConnect() Option {
 	return func(o *options) { o.lazy = true }
 }
@@ -123,8 +126,8 @@ func (r *reconnector) releaseDialed(c *Conn) {
 }
 
 // connectNow returns a live session, waiting for the background loop in
-// reconnect mode (starting it if needed) or connecting itself in lazy
-// mode.
+// reconnect mode (starting it if needed) or for an attempt it started in
+// lazy mode.
 func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error) {
 	for {
 		r.mu.Lock()
@@ -150,19 +153,20 @@ func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error)
 		if link != linkUp && !r.running {
 			if c.opts.reconnect != nil {
 				r.startLocked(c, first)
-			} else {
-				r.running = true
-				r.wg.Add(1)
+			} else if result := r.startAttemptLocked(ctx, c); result != nil {
 				r.mu.Unlock()
-				err := c.dialFor(ctx)
-				r.release()
-				if err != nil {
+				select {
+				case err := <-result:
+					if err == nil {
+						continue
+					}
 					if serr := c.registrable(); serr != nil {
 						return nil, serr
 					}
 					return nil, err
+				case <-ctx.Done():
+					return nil, ctx.Err()
 				}
-				continue
 			}
 		}
 		ch := r.changed.nextLocked()
@@ -175,6 +179,35 @@ func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error)
 			// Draining or closed: the loop above reports which.
 		}
 	}
+}
+
+// startAttemptLocked takes the token and starts one connection attempt
+// for a caller of a lazy connection; nil if the connection is not Open.
+// The attempt does not run on the caller's goroutine because its restore
+// may wait for ubusd, and for removing what an unanswered request left
+// behind, longer than the caller's context allows: the caller stops
+// waiting, the attempt goes on as one of the reconnect loop would (bounded
+// by the caller's deadline if that is later) and installs the session for
+// the next request.
+func (r *reconnector) startAttemptLocked(caller context.Context, c *Conn) <-chan error {
+	if c.registrable() != nil {
+		return nil
+	}
+	r.running = true
+	r.wg.Add(1)
+	ctx, cancel := context.WithTimeout(c.reconnectCtx, c.attemptTimeout())
+	if d, ok := caller.Deadline(); ok && time.Until(d) > c.attemptTimeout() {
+		cancel()
+		ctx, cancel = context.WithDeadline(c.reconnectCtx, d)
+	}
+	result := make(chan error, 1)
+	go func() {
+		defer cancel()
+		err := c.attempt(ctx)
+		r.release()
+		result <- err
+	}()
+	return result
 }
 
 // dialFor is an attempt made for a caller: bounded by its context and
