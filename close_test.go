@@ -10,8 +10,6 @@ import (
 	"github.com/ddffcczz/ubusio/blobmsg"
 )
 
-func settle() { time.Sleep(250 * time.Millisecond) }
-
 // After Close, what queued handlers held is released at once and
 // nothing queued runs; the one running job returns its share when it
 // ends. Nothing stays in the budget.
@@ -154,5 +152,59 @@ func TestReceiverCloseContract(t *testing.T) {
 				t.Fatalf("handler started after Close: %d", n)
 			}
 		})
+	}
+}
+
+// Bug: after Close, events already queued behind a blocked handler still
+// ran once the handler returned.
+func TestNoQueuedEventsAfterClose(t *testing.T) {
+	srv := startServer(t)
+	a := dialT(t, srv, WithHandlerWorkers(1, 16))
+	b := dialT(t, srv)
+	ctx := ctxT(t)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	_, err := a.Listen(ctx, func(Event) {
+		if calls.Add(1) == 1 {
+			<-release
+		}
+	}, "e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Send(ctx, "e", nil)
+	waitFor(t, func() bool { return calls.Load() == 1 })
+	b.Send(ctx, "e", nil)
+	b.Send(ctx, "e", nil)
+	time.Sleep(50 * time.Millisecond) // the second and third are queued
+	a.Close()
+	close(release)
+	time.Sleep(100 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("%d handler calls after Close, want 1", got)
+	}
+}
+
+func TestCloseFromHandler(t *testing.T) {
+	srv := startServer(t)
+	server := dialT(t, srv)
+	client := dialT(t, srv)
+	ctx := ctxT(t)
+	closed := make(chan struct{})
+	_, err := server.AddObject(ctx, "quit", []Method{{Name: "now", Handler: func(ctx context.Context, r *Request) error {
+		server.Close()
+		close(closed)
+		return nil
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	client.Call(short, "quit", "now", nil) // the reply may or may not arrive
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close called from a handler did not return")
 	}
 }

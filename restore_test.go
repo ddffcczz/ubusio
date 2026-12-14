@@ -168,3 +168,49 @@ func TestClosedRegistrationLeavesRestoreStatus(t *testing.T) {
 		t.Fatal("closed registrations came back after a reconnect")
 	}
 }
+
+// Bug: NotifyWait issued while disconnected captured the object id of the
+// old session and sent it on the new one (NOT_FOUND).
+func TestNotifyAfterReconnectUsesNewID(t *testing.T) {
+	srv := startServer(t)
+	path := srv.Path()
+	pub := dialT(t, srv, fastBackoff())
+	ctx := ctxT(t)
+	obj, err := pub.AddObject(ctx, "notifier", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID := obj.ID()
+	srv.Close()
+	waitFor(t, func() bool { return pub.ID() == 0 })
+
+	type result struct {
+		res []NotifyResult
+		err error
+	}
+	done := make(chan result, 2)
+	go func() {
+		res, err := obj.NotifyWait(ctx, "ping", nil)
+		done <- result{res, err}
+	}()
+	go func() {
+		err := obj.Notify(ctx, "ping", nil)
+		done <- result{nil, err}
+	}()
+	time.Sleep(50 * time.Millisecond) // both are waiting for the connection
+
+	n, err := fakeubusd.Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	for i := 0; i < 2; i++ {
+		r := <-done
+		if r.err != nil {
+			t.Fatalf("notify after reconnect: %v", r.err)
+		}
+	}
+	if obj.ID() == oldID {
+		t.Fatal("id not renewed")
+	}
+}

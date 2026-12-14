@@ -15,6 +15,9 @@ type job struct {
 	counted *workerPool
 	// from is set for work that must not start once its session ended.
 	from *session
+	// owner is set for a method call, which must not hold a queue slot
+	// once its object is removed.
+	owner *Object
 }
 
 func (j job) discard() {
@@ -178,14 +181,14 @@ func (p *workerPool) trySubmit(run, drop func()) bool {
 
 // trySubmitWork is trySubmit for new user handler work: the job is
 // counted until it has run or been discarded.
-func (p *workerPool) trySubmitWork(from *session, run, drop func()) submitResult {
+func (p *workerPool) trySubmitWork(from *session, owner *Object, run, drop func()) submitResult {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped || !p.work.tryAdd() {
 		return submitRefused
 	}
 	select {
-	case p.jobs <- job{run: run, drop: drop, counted: p, from: from}:
+	case p.jobs <- job{run: run, drop: drop, counted: p, from: from, owner: owner}:
 		return submitted
 	default:
 		p.work.done()
@@ -197,12 +200,29 @@ func (p *workerPool) trySubmitWork(from *session, run, drop func()) submitResult
 // not hold queue slots, budget or descriptors until a worker is free. The
 // order of the other jobs in the shared queue may change.
 func (p *workerPool) prune(s *session) {
+	queues := p.discardQueued(func(j job) bool { return j.from == s })
+	for _, q := range queues {
+		q.prune(s)
+	}
+}
+
+// pruneOwner discards the method calls of the removed object o queued in
+// the shared queue, so that they do not hold its slots until a worker is
+// free.
+func (p *workerPool) pruneOwner(o *Object) {
+	p.discardQueued(func(j job) bool { return j.owner == o })
+}
+
+// discardQueued discards the jobs of the shared queue that isDiscarded
+// selects and returns the ordered queues that have a backlog. The order of
+// the other jobs may change.
+func (p *workerPool) discardQueued(isDiscarded func(job) bool) (backlogged []*orderedQueue) {
 	p.mu.Lock()
 	var keep, dead []job
 	for n := len(p.jobs); n > 0; n-- {
 		select {
 		case j := <-p.jobs:
-			if j.from == s {
+			if isDiscarded(j) {
 				dead = append(dead, j)
 			} else {
 				keep = append(keep, j)
@@ -214,15 +234,13 @@ func (p *workerPool) prune(s *session) {
 		// There is room: only holders of p.mu send.
 		p.jobs <- j
 	}
-	queues := make([]*orderedQueue, 0, len(p.queues))
+	backlogged = make([]*orderedQueue, 0, len(p.queues))
 	for q := range p.queues {
-		queues = append(queues, q)
+		backlogged = append(backlogged, q)
 	}
 	p.mu.Unlock()
 	discardJobs(dead)
-	for _, q := range queues {
-		q.prune(s)
-	}
+	return backlogged
 }
 
 // stop makes the workers exit once their current job returns. It does

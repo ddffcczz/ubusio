@@ -410,3 +410,69 @@ func BenchmarkUnmarshal(b *testing.B) {
 		}
 	}
 }
+
+type namedInt32Map map[string]int32
+type namedInt16Slice []int16
+type namedLevel int8
+
+func TestMarshalReflectedContainers(t *testing.T) {
+	ref := func(v any) []byte {
+		b, err := Marshal(map[string]any{"k": v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	cases := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"map int32", map[string]int32{"a": 1, "b": 2}, map[string]any{"a": int32(1), "b": int32(2)}},
+		{"slice int16", []int16{1, 2}, []any{int16(1), int16(2)}},
+		{"named map", namedInt32Map{"a": 1}, map[string]any{"a": int32(1)}},
+		{"named slice", namedInt16Slice{3}, []any{int16(3)}},
+		{"array", [2]int8{1, 2}, []any{true, true}},
+		{"named scalar elems", []namedLevel{4}, []any{true}},
+		{"map of slices", map[string][]int16{"a": {1}}, map[string]any{"a": []any{int16(1)}}},
+		{"slice of maps", []map[string]int32{{"a": 1}}, []any{map[string]any{"a": int32(1)}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tab, err := Unmarshal(ref(c.got))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := tab.Map()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(m["k"], c.want) {
+				t.Fatalf("got %#v want %#v", m["k"], c.want)
+			}
+		})
+	}
+	if _, err := Marshal(namedInt32Map{"a": 1}); err != nil {
+		t.Fatalf("top-level named map: %v", err)
+	}
+	if _, err := Marshal(map[string]int32{"a": 1}); err != nil {
+		t.Fatalf("top-level map: %v", err)
+	}
+	if _, err := Marshal(map[string]any{"k": []chan int{nil}}); !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("unsupported element: %v", err)
+	}
+}
+
+func TestDecodeIntoReflectedContainerTypes(t *testing.T) {
+	b, err := Marshal(map[string]any{"m": map[string]int32{"a": 1}, "s": []int16{2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		M namedInt32Map   `blobmsg:"m"`
+		S namedInt16Slice `blobmsg:"s"`
+	}
+	if err := UnmarshalInto(b, &out); err != nil || out.M["a"] != 1 || out.S[0] != 2 {
+		t.Fatalf("%+v %v", out, err)
+	}
+}

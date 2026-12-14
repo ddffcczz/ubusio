@@ -264,7 +264,11 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 		}
 		m := reflect.MakeMapWithSize(dst.Type(), len(t))
 		seen := make(map[string]bool, len(t))
-		for _, f := range t {
+		lastIndexByName := lastOccurrenceIndexes(t, opts.LastWins)
+		for i, f := range t {
+			if lastIndexByName != nil && lastIndexByName[f.Name] != i {
+				continue
+			}
 			p := join(path, f.Name)
 			if seen[f.Name] && !opts.LastWins {
 				return &FieldError{Path: p, Err: ErrDuplicateKey}
@@ -288,7 +292,11 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 			return &FieldError{Path: path, Err: err}
 		}
 		seen := make(map[string]bool, len(t))
-		for _, f := range t {
+		lastIndexByName := lastOccurrenceIndexes(t, opts.LastWins)
+		for i, f := range t {
+			if lastIndexByName != nil && lastIndexByName[f.Name] != i {
+				continue
+			}
 			p := join(path, f.Name)
 			if seen[f.Name] && !opts.LastWins {
 				return &FieldError{Path: p, Err: ErrDuplicateKey}
@@ -308,6 +316,19 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 		return nil
 	}
 	return &FieldError{Path: path, Err: fmt.Errorf("%w: unsupported destination type %s", ErrTypeMismatch, dst.Type())}
+}
+
+// lastOccurrenceIndexes returns nil unless isLastWins, so strict decoding
+// keeps its duplicate detection.
+func lastOccurrenceIndexes(t Table, isLastWins bool) map[string]int {
+	if !isLastWins {
+		return nil
+	}
+	last := make(map[string]int, len(t))
+	for i, f := range t {
+		last[f.Name] = i
+	}
+	return last
 }
 
 type fieldInfo struct {
@@ -349,7 +370,7 @@ func structInfo(t reflect.Type) (*structFields, error) {
 			err = fmt.Errorf("%w: struct %s maps %q twice", ErrDuplicateKey, t, name)
 			break
 		}
-		if e := checkFieldType(f.Type); e != nil {
+		if e := checkFieldType(f.Type, map[reflect.Type]bool{}); e != nil {
 			err = fmt.Errorf("struct %s field %s: %w", t, f.Name, e)
 			break
 		}
@@ -364,22 +385,27 @@ func structInfo(t reflect.Type) (*structFields, error) {
 	return sf, nil
 }
 
-// checkFieldType rejects types without an explicit wire mapping.
-func checkFieldType(t reflect.Type) error {
+// checkFieldType rejects types without an explicit wire mapping. A type
+// already on the walk is accepted: recursive types are valid on the wire.
+func checkFieldType(t reflect.Type, visited map[reflect.Type]bool) error {
 	switch t {
 	case tableType, arrayType:
 		return nil
 	}
+	if visited[t] {
+		return nil
+	}
+	visited[t] = true
 	switch t.Kind() {
 	case reflect.Int, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr, reflect.Float32:
 		return fmt.Errorf("%w: %s has no explicit wire type (use int8/16/32/64 or float64)", ErrTypeMismatch, t)
 	case reflect.Pointer, reflect.Slice:
-		return checkFieldType(t.Elem())
+		return checkFieldType(t.Elem(), visited)
 	case reflect.Map:
 		if t.Key().Kind() != reflect.String {
 			return fmt.Errorf("%w: map key %s", ErrTypeMismatch, t.Key())
 		}
-		return checkFieldType(t.Elem())
+		return checkFieldType(t.Elem(), visited)
 	case reflect.Chan, reflect.Func, reflect.Complex64, reflect.Complex128, reflect.UnsafePointer, reflect.Array:
 		return fmt.Errorf("%w: unsupported type %s", ErrTypeMismatch, t)
 	}
@@ -391,6 +417,9 @@ func checkFieldType(t reflect.Type) error {
 // they hold their zero value.
 func Encode(v any) (Table, error) {
 	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return nil, fmt.Errorf("%w: Encode needs a struct, got nil", ErrTypeMismatch)
+	}
 	for rv.Kind() == reflect.Pointer {
 		if rv.IsNil() {
 			return Table{}, nil

@@ -37,7 +37,7 @@ type Conn struct {
 	torn     chan struct{} // closed when teardown has finished
 
 	cacheMu sync.Mutex
-	idCache map[string]uint32
+	idCache map[string]binding
 
 	reg    registry
 	worker *workerPool
@@ -118,7 +118,7 @@ func newConn(opts []Option) *Conn {
 		torn:      make(chan struct{}),
 		monOp:     newCtxMutex(),
 		watcherMu: newCtxMutex(),
-		idCache:   make(map[string]uint32),
+		idCache:   make(map[string]binding),
 	}
 	c.reg.init()
 	c.worker = newWorkerPool(o.handlerWorkers, o.handlerQueue)
@@ -403,12 +403,14 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	var seq uint16
 	var req *request
 	clean := false
+	isWriteAttempted := false
 	if x.handle != nil {
 		var err error
 		if req, err = s.newRequest(x.match, x.onReader, until); err != nil {
 			return err
 		}
-		defer func() { s.removeRequest(req, clean) }()
+		// A failed write may have put part of the frame on the wire.
+		defer func() { s.removeRequest(req, clean || !isWriteAttempted) }()
 		req.wantFD.Store(x.wantFD)
 		req.single.Store(x.single)
 		seq = req.seq
@@ -424,6 +426,7 @@ func (c *Conn) do(ctx context.Context, x exchange) error {
 	if err != nil {
 		return err
 	}
+	isWriteAttempted = true
 	if err := s.write(ctx, until, frame, x.fd); err != nil {
 		return err
 	}
@@ -794,6 +797,9 @@ func (s *session) readLoop() {
 			// Nothing more is queued for this session: release what
 			// waits for a worker, before a successor exists.
 			s.c.worker.prune(s)
+			// Before lost starts a reconnect: a successor must not find
+			// the subscribers of this session.
+			s.c.endSubscribersOn(s)
 			s.c.lost(s, err)
 			return
 		}

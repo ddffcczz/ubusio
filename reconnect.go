@@ -40,17 +40,18 @@ func ExponentialBackoff(min, max time.Duration) Backoff {
 // requests made while disconnected wait for the new connection, bounded
 // by their context.
 func WithReconnect(backoff Backoff) Option {
-	return func(o *options) {
-		if backoff == nil {
-			backoff = ExponentialBackoff(100*time.Millisecond, 5*time.Second)
-		}
-		o.reconnect = backoff
+	if backoff == nil {
+		backoff = ExponentialBackoff(100*time.Millisecond, 5*time.Second)
 	}
+	return func(o *options) { o.reconnect = backoff }
 }
 
 // WithLazyConnect makes Dial return without connecting: the connection
 // is established by the first request and, after a loss, re-established
-// by the next request (restoring registrations like WithReconnect).
+// by the next request (restoring registrations like WithReconnect). A
+// request that stops waiting does not abort the connection attempt: it
+// goes on in the background, bounded by the request timeout, and the
+// following requests find its result.
 func WithLazyConnect() Option {
 	return func(o *options) { o.lazy = true }
 }
@@ -74,7 +75,7 @@ func OnDisconnect(fn func(c *Conn, err error)) Option {
 type reconnector struct {
 	mu      sync.Mutex
 	running bool
-	changed chan struct{} // closed on every change of the connection
+	changed changeSignal
 	wg      sync.WaitGroup
 }
 
@@ -85,22 +86,6 @@ func (r *reconnector) wait() {
 	r.mu.Lock()
 	r.mu.Unlock() //nolint:staticcheck // SA2001: the barrier is the point
 	r.wg.Wait()
-}
-
-// changedCh returns the channel closed at the next change; r.mu held.
-func (r *reconnector) changedCh() chan struct{} {
-	if r.changed == nil {
-		r.changed = make(chan struct{})
-	}
-	return r.changed
-}
-
-// broadcast wakes everybody waiting for a change; r.mu held.
-func (r *reconnector) broadcast() {
-	if r.changed != nil {
-		close(r.changed)
-		r.changed = nil
-	}
 }
 
 // take acquires the token if it is free and the connection is Open.
@@ -119,7 +104,7 @@ func (r *reconnector) take(c *Conn) error {
 func (r *reconnector) release() {
 	r.mu.Lock()
 	r.running = false
-	r.broadcast()
+	r.changed.broadcastLocked()
 	r.mu.Unlock()
 	r.wg.Done()
 }
@@ -135,14 +120,14 @@ func (r *reconnector) releaseDialed(c *Conn) {
 	if lost && c.opts.reconnect != nil {
 		r.startLocked(c, false)
 	}
-	r.broadcast()
+	r.changed.broadcastLocked()
 	r.mu.Unlock()
 	r.wg.Done()
 }
 
 // connectNow returns a live session, waiting for the background loop in
-// reconnect mode (starting it if needed) or connecting itself in lazy
-// mode.
+// reconnect mode (starting it if needed) or for an attempt it started in
+// lazy mode.
 func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error) {
 	for {
 		r.mu.Lock()
@@ -168,22 +153,23 @@ func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error)
 		if link != linkUp && !r.running {
 			if c.opts.reconnect != nil {
 				r.startLocked(c, first)
-			} else {
-				r.running = true
-				r.wg.Add(1)
+			} else if result := r.startAttemptLocked(ctx, c); result != nil {
 				r.mu.Unlock()
-				err := c.dialFor(ctx)
-				r.release()
-				if err != nil {
+				select {
+				case err := <-result:
+					if err == nil {
+						continue
+					}
 					if serr := c.registrable(); serr != nil {
 						return nil, serr
 					}
 					return nil, err
+				case <-ctx.Done():
+					return nil, ctx.Err()
 				}
-				continue
 			}
 		}
-		ch := r.changedCh()
+		ch := r.changed.nextLocked()
 		r.mu.Unlock()
 		select {
 		case <-ch:
@@ -193,6 +179,35 @@ func (r *reconnector) connectNow(ctx context.Context, c *Conn) (*session, error)
 			// Draining or closed: the loop above reports which.
 		}
 	}
+}
+
+// startAttemptLocked takes the token and starts one connection attempt
+// for a caller of a lazy connection; nil if the connection is not Open.
+// The attempt does not run on the caller's goroutine because its restore
+// may wait for ubusd, and for removing what an unanswered request left
+// behind, longer than the caller's context allows: the caller stops
+// waiting, the attempt goes on as one of the reconnect loop would (bounded
+// by the caller's deadline if that is later) and installs the session for
+// the next request.
+func (r *reconnector) startAttemptLocked(caller context.Context, c *Conn) <-chan error {
+	if c.registrable() != nil {
+		return nil
+	}
+	r.running = true
+	r.wg.Add(1)
+	ctx, cancel := context.WithTimeout(c.reconnectCtx, c.attemptTimeout())
+	if d, ok := caller.Deadline(); ok && time.Until(d) > c.attemptTimeout() {
+		cancel()
+		ctx, cancel = context.WithDeadline(c.reconnectCtx, d)
+	}
+	result := make(chan error, 1)
+	go func() {
+		defer cancel()
+		err := c.attempt(ctx)
+		r.release()
+		result <- err
+	}()
+	return result
 }
 
 // dialFor is an attempt made for a caller: bounded by its context and
@@ -225,7 +240,7 @@ func (r *reconnector) loop(c *Conn, immediate bool) {
 		if !immediate && !c.pause(c.opts.reconnect, attempt, nil) {
 			r.mu.Lock()
 			r.running = false
-			r.broadcast()
+			r.changed.broadcastLocked()
 			r.mu.Unlock()
 			return
 		}
@@ -234,7 +249,7 @@ func (r *reconnector) loop(c *Conn, immediate bool) {
 		err := c.attempt(ctx)
 		cancel()
 		r.mu.Lock()
-		r.broadcast()
+		r.changed.broadcastLocked()
 		r.mu.Unlock()
 		if err == nil {
 			attempt = 0
@@ -279,7 +294,7 @@ func (r *reconnector) done(c *Conn) bool {
 		return false
 	}
 	r.running = false
-	r.broadcast()
+	r.changed.broadcastLocked()
 	return true
 }
 
@@ -381,7 +396,7 @@ func (c *Conn) lost(s *session, err error) {
 	c.link = linkDown
 	life := c.life
 	c.mu.Unlock()
-	r.broadcast()
+	r.changed.broadcastLocked()
 	if life == lifeOpen && c.opts.reconnect != nil && !r.running {
 		r.startLocked(c, false)
 	}

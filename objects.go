@@ -239,15 +239,17 @@ func (o *Object) take(q *queuedCall) bool {
 // discardPending refuses every call that has not started. The replies are
 // queued on their sessions' outboxes when it returns, also if another
 // goroutine is discarding at the same time.
-func (o *Object) discardPending() {
+func (o *Object) discardPending() (hadPending bool) {
 	o.pmu.Lock()
 	defer o.pmu.Unlock()
+	hadPending = len(o.pending) > 0
 	for q := range o.pending {
 		o.c.budget.give(q.size)
 		q.req.closeCallerFD()
 		q.req.refuse(StatusNotFound)
 	}
 	o.pending = nil
+	return hadPending
 }
 
 // ObjectOption configures an Object.
@@ -256,6 +258,10 @@ type ObjectOption func(*Object)
 // OnSubscribers sets a callback invoked whenever the object gains its
 // first subscriber (true) or loses its last one (false). Calls are
 // delivered in order.
+//
+// Subscribers are those of the current connection to ubusd. When it is
+// lost the object has none: the callback gets false, and true again once
+// ubusd reports subscribers to the object restored after a reconnect.
 func OnSubscribers(fn func(active bool)) ObjectOption {
 	return func(o *Object) { o.onSubs = fn }
 }
@@ -363,7 +369,26 @@ func (c *Conn) removeAnywhere(ctx context.Context, b *bound) error {
 func (o *Object) Path() string { return o.path }
 
 // HasSubscribers reports whether the object currently has subscribers.
+// It is false while the object is not registered on a live connection
+// (see OnSubscribers).
 func (o *Object) HasSubscribers() bool { return o.active.Load() }
+
+// endSubscribersOn ends the subscriber state of the objects registered on
+// the ended session s. It runs on the reader of s after its last message,
+// so no later report from s can set it again.
+func (c *Conn) endSubscribersOn(s *session) {
+	c.reg.mu.Lock()
+	var ended []*Object
+	for o := range c.reg.objects {
+		if _, ok := o.bind.idOn(s); ok {
+			ended = append(ended, o)
+		}
+	}
+	c.reg.mu.Unlock()
+	for _, o := range ended {
+		o.setActive(false)
+	}
+}
 
 // AddObject publishes an object at path with the given methods.
 //
@@ -442,7 +467,11 @@ func (c *Conn) AddObject(ctx context.Context, path string, methods []Method, opt
 func (o *Object) withdraw() {
 	o.removed.Store(true)
 	o.queue.close()
-	o.discardPending()
+	// A queued call is pending until it is taken: without pending calls
+	// the shared queue holds none of this object.
+	if o.discardPending() {
+		o.c.worker.pruneOwner(o)
+	}
 	o.c.reg.mu.Lock()
 	delete(o.c.reg.objects, o)
 	o.c.reg.mu.Unlock()
@@ -954,7 +983,7 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 			}
 		}
 	}
-	if res := c.worker.trySubmitWork(s, run, drop); res != submitted {
+	if res := c.worker.trySubmitWork(s, o, run, drop); res != submitted {
 		if o.take(q) { // else Remove refused it already
 			c.budget.give(size)
 			if res == submitFull {
@@ -967,6 +996,11 @@ func (c *Conn) invokeObject(s *session, o *Object, m *message) {
 		return // m.fd is closed with the message
 	}
 	m.fd = nil // owned by the request now
+	if o.removed.Load() {
+		// Remove may have pruned the shared queue before this call was
+		// queued: it set removed first, so one of the two sees the other.
+		c.worker.pruneOwner(o)
+	}
 	if h := c.opts.hooks.accepted; h != nil {
 		h()
 	}

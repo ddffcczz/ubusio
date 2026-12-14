@@ -3,6 +3,7 @@ package ubusio
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -285,4 +286,71 @@ func TestExponentialBackoff(t *testing.T) {
 	if d := ExponentialBackoff(0, 0)(1); d <= 0 {
 		t.Fatal(d)
 	}
+}
+
+func TestReconnectLoopSurvivesRepeatedLoss(t *testing.T) {
+	srv := startServer(t)
+	path := srv.Path()
+	c := dialT(t, srv, fastBackoff())
+	ctx := ctxT(t)
+	if _, err := c.AddObject(ctx, "persist", nil); err != nil {
+		t.Fatal(err)
+	}
+	// A pure server makes no requests: only the background loop can
+	// bring it back, every time.
+	for i := 0; i < 5; i++ {
+		srv.Close()
+		var err error
+		if srv, err = fakeubusd.Listen(path); err != nil {
+			t.Fatal(err)
+		}
+		cur := srv
+		waitFor(t, func() bool { return cur.HasPath("persist") })
+	}
+	srv.Close()
+}
+
+func TestWithReconnectOptionSharedByConcurrentConns(t *testing.T) {
+	option := WithReconnect(nil)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := newConn([]Option{option, WithLazyConnect()})
+			defer c.Close()
+			if c.opts.reconnect == nil {
+				t.Error("default backoff not set")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// A request that makes a lazy connection returns when its context ends,
+// also while the restore of a monitor waits for ubusd; the attempt goes on
+// without it and installs the session.
+func TestLazyConnectCallerLeavesSlowRestore(t *testing.T) {
+	srv := startServer(t)
+	c, err := Dial(ctxT(t), WithSocketPath(srv.Path()), WithLazyConnect())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Monitor(ctxT(t), func(MonitorEvent) {}); err != nil {
+		t.Fatal(err)
+	}
+	srv = restart(t, srv)
+	waitFor(t, func() bool { return c.ID() == 0 })
+	srv.SetMonitorReplyDelay(time.Second)
+
+	const deadline = 150 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	start := time.Now()
+	_, err = c.Lookup(ctx, "x")
+	if d := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || d > 3*deadline {
+		t.Fatalf("got %v after %v", err, d)
+	}
+	waitFor(t, func() bool { return c.ID() != 0 && srv.MonitorCount() == 1 })
 }
