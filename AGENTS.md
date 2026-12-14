@@ -59,16 +59,18 @@ Rules:
 - Shared helpers go into `helpers_test.go`.
 - Tests that need unix go into `<subject>_unix_test.go` with `//go:build unix`
   (the `_unix` suffix alone is not a build constraint); portable tests of the
-  same subject stay in `<subject>_test.go`. Moving tests must not change the
-  set compiled for any GOOS that `scripts/ci.sh` checks.
+  same subject stay in `<subject>_test.go`.
 - Unit tests run against `internal/fakeubusd`. Behaviour that depends on the
   real `ubusd` goes into the compat tests (`compat_*_test.go`, build tag
   `compat`), run by `make compat` against private `ubusd` instances of each
   OpenWrt release (details in [compat/README.md](compat/README.md)).
 - Run tests with the race detector: `make race` (`go test -race -count=1 ./...`).
   `make ci` is the full gate.
-- When moving tests between files, the output of `go test -list '.*' .` must
-  stay identical before and after.
+- When moving tests between files, the sorted list of test names must stay
+  the same: compare `go test -list '.*' . | sort` before and after, and for
+  each GOOS that `scripts/ci.sh` checks compare the sorted
+  `func Test|Benchmark|Fuzz|Example` names from the files in
+  `GOOS=$os go list -f '{{.TestGoFiles}}' .`.
 
 ## Concurrency invariants
 
