@@ -40,12 +40,10 @@ func ExponentialBackoff(min, max time.Duration) Backoff {
 // requests made while disconnected wait for the new connection, bounded
 // by their context.
 func WithReconnect(backoff Backoff) Option {
-	return func(o *options) {
-		if backoff == nil {
-			backoff = ExponentialBackoff(100*time.Millisecond, 5*time.Second)
-		}
-		o.reconnect = backoff
+	if backoff == nil {
+		backoff = ExponentialBackoff(100*time.Millisecond, 5*time.Second)
 	}
+	return func(o *options) { o.reconnect = backoff }
 }
 
 // WithLazyConnect makes Dial return without connecting: the connection

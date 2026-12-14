@@ -3,6 +3,7 @@ package ubusio
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -307,4 +308,21 @@ func TestReconnectLoopSurvivesRepeatedLoss(t *testing.T) {
 		waitFor(t, func() bool { return cur.HasPath("persist") })
 	}
 	srv.Close()
+}
+
+func TestWithReconnectOptionSharedByConcurrentConns(t *testing.T) {
+	option := WithReconnect(nil)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := newConn([]Option{option, WithLazyConnect()})
+			defer c.Close()
+			if c.opts.reconnect == nil {
+				t.Error("default backoff not set")
+			}
+		}()
+	}
+	wg.Wait()
 }
