@@ -797,6 +797,9 @@ func (s *session) readLoop() {
 			// Nothing more is queued for this session: release what
 			// waits for a worker, before a successor exists.
 			s.c.worker.prune(s)
+			// Before lost starts a reconnect: a successor must not find
+			// the subscribers of this session.
+			s.c.endSubscribersOn(s)
 			s.c.lost(s, err)
 			return
 		}

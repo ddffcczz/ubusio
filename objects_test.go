@@ -507,3 +507,103 @@ func TestReplyBeforeCompleteOrdering(t *testing.T) {
 		}
 	}
 }
+
+// Removing an object frees the slots its queued calls held in the shared
+// handler queue, so that the calls of other objects are not refused for
+// overload.
+func TestObjectRemoveFreesSharedQueue(t *testing.T) {
+	srv := startServer(t)
+	server := dialT(t, srv, WithHandlerWorkers(1, 2))
+	client := dialT(t, srv)
+	ctx := ctxT(t)
+	release := make(chan struct{})
+	started := make(chan struct{}, 10)
+	blocking := []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	}}}
+	if _, err := server.AddObject(ctx, "busy", blocking); err != nil {
+		t.Fatal(err)
+	}
+	gone, err := server.AddObject(ctx, "gone", blocking)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 4)
+	call := func(path string) {
+		go func() { _, err := client.Call(ctx, path, "m", nil); errs <- err }()
+	}
+	call("busy")
+	<-started // the only worker is busy
+	call("gone")
+	call("gone")
+	waitFor(t, func() bool { return len(server.worker.jobs) == 2 })
+	if err := gone.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errs; !errors.Is(err, StatusNotFound) {
+			t.Fatalf("call of the removed object: %v", err)
+		}
+	}
+	if n := len(server.worker.jobs); n != 0 {
+		t.Fatalf("%d jobs of the removed object left in the shared queue", n)
+	}
+	call("busy")
+	waitFor(t, func() bool { return len(server.worker.jobs) == 1 })
+	close(release)
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// HasSubscribers and OnSubscribers follow the subscribers of the current
+// session: they end when the session is lost and come back when ubusd
+// reports subscribers to the restored object.
+func TestSubscribersEndWithSession(t *testing.T) {
+	srv := startServer(t)
+	ctx := ctxT(t)
+	active := make(chan bool, 10)
+	pub := dialT(t, srv, fastBackoff())
+	obj, err := pub.AddObject(ctx, "svc", nil, OnSubscribers(func(a bool) { active <- a }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subc := dialT(t, srv, fastBackoff())
+	sub, err := subc.NewSubscriber(ctx, func(context.Context, *Request) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.Subscribe(ctx, "svc"); err != nil {
+		t.Fatal(err)
+	}
+	next := func() bool {
+		t.Helper()
+		select {
+		case a := <-active:
+			return a
+		case <-time.After(5 * time.Second):
+			t.Fatal("no OnSubscribers callback")
+			return false
+		}
+	}
+	if !next() || !obj.HasSubscribers() {
+		t.Fatal("not active")
+	}
+	srv.Close()
+	if next() {
+		t.Fatal("OnSubscribers(true) after the session was lost")
+	}
+	if obj.ID() != 0 || obj.HasSubscribers() {
+		t.Fatalf("after the session was lost: id %d, HasSubscribers %v", obj.ID(), obj.HasSubscribers())
+	}
+	srv = restart(t, srv)
+	waitFor(t, func() bool { return srv.Subscribers("svc") == 1 })
+	if !next() {
+		t.Fatal("OnSubscribers(false) after the subscription was restored")
+	}
+	waitFor(t, obj.HasSubscribers)
+}
