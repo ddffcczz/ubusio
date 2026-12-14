@@ -3,6 +3,7 @@ package ubusio
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 )
 
@@ -16,7 +17,8 @@ const (
 // backoff(n) before try n (default 8 tries, exponential from 200ms to
 // 10s). Only registrations are retried (objects, event listeners,
 // the monitor, subscribers and path subscriptions), never calls. Permission errors
-// and invalid names are not retried.
+// and invalid names are not retried. The same applies to a watched path
+// whose subscription fails when its object appears.
 func WithRestoreRetry(attempts int, backoff Backoff) Option {
 	return func(o *options) {
 		if attempts >= 0 {
@@ -29,7 +31,8 @@ func WithRestoreRetry(attempts int, backoff Backoff) Option {
 }
 
 // RestoreFailure describes a registration that is not active on the
-// current connection because restoring it after a reconnect failed.
+// current connection because restoring it after a reconnect failed, or a
+// watched path whose subscription failed when its object appeared.
 type RestoreFailure struct {
 	// Kind is "object", "listener", "monitor", "subscriber" or
 	// "subscription".
@@ -100,6 +103,13 @@ func (it *restoreItem) run(ctx context.Context, s *session) bool {
 		}
 		err = it.retry(ctx, s)
 	}
+	it.record(err)
+	return err == nil
+}
+
+// record counts a try that ended with err; a permanent error ends the
+// retries.
+func (it *restoreItem) record(err error) (attempts int) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 	it.attempts++
@@ -107,7 +117,13 @@ func (it *restoreItem) run(ctx context.Context, s *session) bool {
 	if err != nil && permanent(err) {
 		it.gaveUp = true
 	}
-	return err == nil
+	return it.attempts
+}
+
+func (it *restoreItem) giveUp() {
+	it.mu.Lock()
+	it.gaveUp = true
+	it.mu.Unlock()
 }
 
 func permanent(err error) bool {
@@ -127,6 +143,36 @@ func (c *Conn) setRestoreStatus(items []*restoreItem) {
 	c.restoreMu.Lock()
 	c.restoreFailed = items
 	c.restoreMu.Unlock()
+}
+
+// addRestoreFailure lists it in RestoreStatus, unless it is listed.
+func (c *Conn) addRestoreFailure(it *restoreItem) {
+	c.restoreMu.Lock()
+	defer c.restoreMu.Unlock()
+	for _, listed := range c.restoreFailed {
+		if listed == it {
+			return
+		}
+	}
+	c.restoreFailed = append(c.restoreFailed, it)
+}
+
+// dropRestoreFailures removes resolved from RestoreStatus. Other entries
+// stay: the failures of a repair and of path subscriptions retried on the
+// same session are listed together.
+func (c *Conn) dropRestoreFailures(resolved ...*restoreItem) {
+	if len(resolved) == 0 {
+		return
+	}
+	c.restoreMu.Lock()
+	defer c.restoreMu.Unlock()
+	kept := make([]*restoreItem, 0, len(c.restoreFailed))
+	for _, it := range c.restoreFailed {
+		if !slices.Contains(resolved, it) {
+			kept = append(kept, it)
+		}
+	}
+	c.restoreFailed = kept
 }
 
 // restore re-creates every registration on session s and returns those
@@ -198,12 +244,18 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 			retry: sub.register,
 		})
 		for _, p := range paths {
-			items = append(items, &restoreItem{
+			it := &restoreItem{
 				kind: "subscription", name: p.path, op: sub.changes,
 				alive: func() bool { return !sub.closed.Load() && sub.pathPending(p) },
 				done:  func(*session) bool { return false },
 				retry: func(ctx context.Context, s *session) error { return sub.trySubscribeOn(ctx, s, p) },
-			})
+			}
+			// A retry triggered by the target appearing reports on the
+			// same entry, and its success removes it.
+			sub.mu.Lock()
+			p.failure = it
+			sub.mu.Unlock()
+			items = append(items, it)
 		}
 	}
 
@@ -279,16 +331,19 @@ func (c *Conn) repair(s *session, items []*restoreItem) {
 		}
 		c.regSem.RUnlock()
 		cancel()
+		var resolved []*restoreItem
+		for _, it := range pending {
+			if !slices.Contains(still, it) {
+				resolved = append(resolved, it)
+			}
+		}
+		c.dropRestoreFailures(resolved...)
 		pending = still
-		c.setRestoreStatus(pending)
 		if len(pending) == 0 {
 			return
 		}
 	}
 	for _, it := range pending {
-		it.mu.Lock()
-		it.gaveUp = true
-		it.mu.Unlock()
+		it.giveUp()
 	}
-	c.setRestoreStatus(pending)
 }

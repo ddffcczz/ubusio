@@ -766,3 +766,77 @@ func TestSubscribeKnownPathAfterLoss(t *testing.T) {
 		t.Fatalf("Subscribe after the connection was lost: %v", err)
 	}
 }
+
+// watchedRetryFixture watches a missing path, then publishes it while
+// ubusd keeps back the answer to every subscribe, so that subscribing it
+// times out.
+func watchedRetryFixture(t *testing.T, opts ...Option) (srv *fakeubusd.Server, c *Conn, sub *Subscriber, obj *Object, release func()) {
+	t.Helper()
+	srv = startServer(t)
+	ctx := ctxT(t)
+	c = dialT(t, srv, append([]Option{WithRequestTimeout(150 * time.Millisecond)}, opts...)...)
+	var err error
+	if sub, err = c.NewSubscriber(ctx, noopHandler); err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.Watch(ctx, "late"); err != nil {
+		t.Fatal(err)
+	}
+	seen, release := srv.Hold("subscribe")
+	t.Cleanup(release)
+	pub := dialT(t, srv)
+	if obj, err = pub.AddObject(ctx, "late", nil); err != nil {
+		t.Fatal(err)
+	}
+	await(t, seen, "subscribe")
+	return srv, c, sub, obj, release
+}
+
+func subscriptionFailure(c *Conn, path string) *RestoreFailure {
+	for _, f := range c.RestoreStatus() {
+		if f.Kind == "subscription" && f.Name == path {
+			return &f
+		}
+	}
+	return nil
+}
+
+// A watched path whose subscription fails when its object appears is
+// retried, reported in RestoreStatus meanwhile, and subscribed in the end.
+func TestWatchRetriesFailedSubscribe(t *testing.T) {
+	srv, c, _, _, release := watchedRetryFixture(t, WithRestoreRetry(100, func(int) time.Duration { return 20 * time.Millisecond }))
+	waitFor(t, func() bool { return subscriptionFailure(c, "late") != nil })
+	release()
+	waitFor(t, func() bool { return srv.Subscribers("late") == 1 })
+	waitFor(t, func() bool { return subscriptionFailure(c, "late") == nil })
+}
+
+// Retries are bounded by WithRestoreRetry, and Unsubscribe removes the
+// failure from RestoreStatus.
+func TestWatchRetryGivesUpAndUnsubscribe(t *testing.T) {
+	srv, c, sub, _, release := watchedRetryFixture(t, WithRestoreRetry(1, func(int) time.Duration { return 10 * time.Millisecond }))
+	waitFor(t, func() bool { f := subscriptionFailure(c, "late"); return f != nil && f.GaveUp })
+	if f := subscriptionFailure(c, "late"); f.Attempts != 2 {
+		t.Fatalf("attempts: %+v", f)
+	}
+	if err := sub.Unsubscribe(ctxT(t), "late"); err != nil {
+		t.Fatal(err)
+	}
+	if f := subscriptionFailure(c, "late"); f != nil {
+		t.Fatalf("after Unsubscribe: %+v", f)
+	}
+	release()
+	settle()
+	if n := srv.Subscribers("late"); n != 0 {
+		t.Fatalf("%d subscribers after Unsubscribe", n)
+	}
+}
+
+// Shutdown ends the retries without waiting for them.
+func TestWatchRetryEndsWithShutdown(t *testing.T) {
+	_, c, _, _, _ := watchedRetryFixture(t, WithRestoreRetry(1000, func(int) time.Duration { return time.Hour }))
+	waitFor(t, func() bool { return subscriptionFailure(c, "late") != nil })
+	if err := c.Shutdown(shortCtx(t, quick)); err != nil {
+		t.Fatal(err)
+	}
+}

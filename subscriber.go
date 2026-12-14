@@ -55,6 +55,9 @@ type subscription struct {
 	// sending is the target of the request under way for a path
 	// subscription, 0 otherwise and once that target has gone away.
 	sending uint32
+	// failure is listed in RestoreStatus while retries of a failed attempt
+	// to subscribe go on or have been given up, on the current session.
+	failure *restoreItem
 }
 
 // SubscriberOption configures a Subscriber.
@@ -139,7 +142,9 @@ func (s *Subscriber) Subscribe(ctx context.Context, path string) error {
 }
 
 // Watch subscribes to the object at path as soon as it exists; it does
-// not fail when the object is missing.
+// not fail when the object is missing. If subscribing fails when the
+// object appears, it is retried as set by WithRestoreRetry and listed in
+// Conn.RestoreStatus until it succeeds.
 func (s *Subscriber) Watch(ctx context.Context, path string) error {
 	return s.subscribePath(ctx, path, true)
 }
@@ -394,33 +399,95 @@ func (s *Subscriber) subscribeTarget(ctx context.Context, sess *session, target 
 }
 
 // retry subscribes the pending path subscription sub, after the changes of
-// the subscriber that are under way.
+// the subscriber that are under way. A transient failure is retried like a
+// restore (WithRestoreRetry) and listed in RestoreStatus meanwhile. Whoever
+// starts it sets sub.queued; it stays set while the retry waits, so that a
+// trigger meanwhile does not start a second one.
 func (s *Subscriber) retry(sub *subscription) {
-	dequeue := func() {
-		s.mu.Lock()
-		sub.queued = false
-		s.mu.Unlock()
+	for {
+		sess, err := s.subscribeQueued(sub)
+		attempt, isRetried := s.recordRetry(sub, sess, err)
+		if !isRetried {
+			return
+		}
+		// A session that ends takes the retries with it: the restore on
+		// the next one subscribes again.
+		if !s.c.pause(s.c.opts.restoreBackoff, attempt, sess.readerDone) {
+			s.dequeue(sub)
+			return
+		}
 	}
-	ran := false
+}
+
+func (s *Subscriber) dequeue(sub *subscription) {
+	s.mu.Lock()
+	sub.queued = false
+	s.mu.Unlock()
+}
+
+// subscribeQueued makes one attempt to subscribe sub. sess is the session
+// it was made on, nil if it could not start.
+func (s *Subscriber) subscribeQueued(sub *subscription) (sess *session, err error) {
 	// The wait for a connection is bounded like that of a caller: in lazy
 	// mode this attempt may be the one that dials.
 	wctx, wcancel := s.c.withTimeout(s.c.reconnectCtx)
 	defer wcancel()
-	_ = s.c.registration(wctx, func(sess *session) error {
+	err = s.c.registration(wctx, func(on *session) error {
 		if err := s.changes.Lock(s.c.reconnectCtx); err != nil {
 			return err
 		}
 		defer s.changes.Unlock()
 		// A trigger arriving from now on needs another attempt.
-		ran = true
-		dequeue()
+		sess = on
+		s.dequeue(sub)
 		ctx, cancel := s.c.withTimeout(s.c.reconnectCtx)
 		defer cancel()
-		return s.trySubscribeOn(ctx, sess, sub)
+		return s.trySubscribeOn(ctx, on, sub)
 	})
-	if !ran {
-		dequeue()
+	if sess == nil {
+		s.dequeue(sub)
 	}
+	return sess, err
+}
+
+// recordRetry records the outcome err of an attempt on sess to subscribe
+// sub and decides whether this retry goes on, as attempt.
+func (s *Subscriber) recordRetry(sub *subscription, sess *session, err error) (attempt int, isRetried bool) {
+	c := s.c
+	s.mu.Lock()
+	failure := sub.failure
+	if err == nil || sess == nil || sess.isDead() || s.closed.Load() ||
+		s.byPath[sub.path] != sub || sub.target != 0 ||
+		errors.Is(err, ErrConnectionLost) || errors.Is(err, ErrClosed) || errors.Is(err, ErrShuttingDown) {
+		sub.failure = nil
+		s.mu.Unlock()
+		if failure != nil {
+			c.dropRestoreFailures(failure)
+		}
+		return 0, false
+	}
+	if failure == nil {
+		failure = &restoreItem{kind: "subscription", name: sub.path, alive: func() bool {
+			return !s.closed.Load() && s.pathPending(sub)
+		}}
+		sub.failure = failure
+	}
+	// A trigger during the attempt has started another retry: that one
+	// goes on.
+	isTakenOver := sub.queued
+	sub.queued = true
+	s.mu.Unlock()
+	attempt = failure.record(err)
+	c.addRestoreFailure(failure)
+	if isTakenOver {
+		return 0, false
+	}
+	if attempt > c.opts.restoreAttempts || failure.status().GaveUp {
+		failure.giveUp()
+		s.dequeue(sub)
+		return 0, false
+	}
+	return attempt, true
 }
 
 // trySubscribeOn subscribes the path subscription sub on sess if it is
@@ -619,7 +686,7 @@ func (s *Subscriber) prepare() []*subscription {
 	s.byID = make(map[uint32]*subscription)
 	subs := make([]*subscription, 0, len(s.byPath))
 	for _, sub := range s.byPath {
-		sub.target, sub.on = 0, nil
+		sub.target, sub.on, sub.failure = 0, nil, nil
 		subs = append(subs, sub)
 	}
 	s.mu.Unlock()
@@ -794,13 +861,16 @@ func (s *Subscriber) targetRemoved(target uint32) {
 // goroutine, via the object watcher).
 func (s *Subscriber) objectAdded(path string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	sub, ok := s.byPath[path]
 	if !ok || sub.target != 0 || sub.queued {
+		s.mu.Unlock()
 		return
 	}
 	sub.queued = true
-	go s.retry(sub)
+	s.mu.Unlock()
+	if !s.c.spawn(func() { s.retry(sub) }) {
+		s.dequeue(sub)
+	}
 }
 
 // ensureWatcher registers the connection's internal listener for object
