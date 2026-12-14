@@ -123,26 +123,33 @@ func (c *Conn) callEach(ctx context.Context, path, method string, args any, sing
 	defer done()
 	// One default timeout covers the lookup and the invocation.
 	until := c.defaultUntil(ctx)
+	// An object id is valid only on the session it was looked up on: the
+	// lookup and the invocation use one session, and if it ends between
+	// them the call fails with the session's error.
+	s, err := c.sessionUntil(ctx, until)
+	if err != nil {
+		return opError("call", path, method, err)
+	}
 
-	id, cached := c.cacheGet(path)
+	id, cached := c.cacheGet(path, s)
 	if strings.HasSuffix(path, "*") {
 		cached = false
 	}
 	if !cached {
-		if id, err = c.lookupID(ctx, until, path); err != nil {
+		if id, err = c.lookupID(ctx, until, s, path); err != nil {
 			return err
 		}
 	}
 	if h := c.opts.hooks.afterLookup; h != nil {
 		h()
 	}
-	fromDaemon, err := c.invoke(ctx, until, id, method, data, single, fn, fdx)
+	fromDaemon, err := c.invoke(ctx, until, s, id, method, data, single, fn, fdx)
 	if cached && fromDaemon && errors.Is(err, StatusNotFound) {
-		c.cacheDrop(path, id)
-		if id, err = c.lookupID(ctx, until, path); err != nil {
+		c.cacheDrop(path, s, id)
+		if id, err = c.lookupID(ctx, until, s, path); err != nil {
 			return err
 		}
-		_, err = c.invoke(ctx, until, id, method, data, single, fn, fdx)
+		_, err = c.invoke(ctx, until, s, id, method, data, single, fn, fdx)
 	}
 	return opError("call", path, method, err)
 }
@@ -185,16 +192,16 @@ func (c *Conn) callIDEach(ctx context.Context, id uint32, method string, args an
 		return opError("call", "", method, err)
 	}
 	defer done()
-	_, err = c.invoke(ctx, time.Time{}, id, method, data, single, fn, fdx)
+	_, err = c.invoke(ctx, time.Time{}, nil, id, method, data, single, fn, fdx)
 	return opError("call", "", method, err)
 }
 
-// invoke sends one INVOKE. fromDaemon reports whether a failure status
-// came from ubusd itself (it carries no object id) rather than from the
-// object's owner.
-func (c *Conn) invoke(ctx context.Context, until time.Time, id uint32, method string, data []byte, single bool, fn func(blobmsg.Table, int) error, fdx *fdExchange) (fromDaemon bool, err error) {
+// invoke sends one INVOKE on session s (nil: the current one). fromDaemon
+// reports whether a failure status came from ubusd itself (it carries no
+// object id) rather than from the object's owner.
+func (c *Conn) invoke(ctx context.Context, until time.Time, s *session, id uint32, method string, data []byte, single bool, fn func(blobmsg.Table, int) error, fdx *fdExchange) (fromDaemon bool, err error) {
 	var fnErr error
-	err = c.do(ctx, exchange{typ: msgInvoke, single: single, until: until, peer: id, match: peerIs(id), fd: fdx.sendFile(), wantFD: fdx != nil, build: func(m *msgBuilder) error {
+	err = c.do(ctx, exchange{typ: msgInvoke, single: single, until: until, sess: s, peer: id, match: peerIs(id), fd: fdx.sendFile(), wantFD: fdx != nil, build: func(m *msgBuilder) error {
 		m.u32(attrObjID, id)
 		m.str(attrMethod, method)
 		return m.nested(attrData, func(b []byte) ([]byte, error) { return append(b, data...), nil })

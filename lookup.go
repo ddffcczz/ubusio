@@ -47,12 +47,18 @@ func (c *Conn) Lookup(ctx context.Context, path string) (uint32, error) {
 		return 0, opError("lookup", path, "", err)
 	}
 	defer done()
-	return c.lookupID(ctx, time.Time{}, path)
+	until := c.defaultUntil(ctx)
+	s, err := c.sessionUntil(ctx, until)
+	if err != nil {
+		return 0, opError("lookup", path, "", err)
+	}
+	return c.lookupID(ctx, until, s, path)
 }
 
-// lookupID is Lookup for an operation that is already admitted.
-func (c *Conn) lookupID(ctx context.Context, until time.Time, path string) (uint32, error) {
-	objs, err := c.lookup(ctx, until, nil, path, false)
+// lookupID is Lookup on session s for an operation that is already
+// admitted. Ids are valid only on the session they were looked up on.
+func (c *Conn) lookupID(ctx context.Context, until time.Time, s *session, path string) (uint32, error) {
+	objs, err := c.lookup(ctx, until, s, path, false)
 	if err != nil {
 		return 0, opError("lookup", path, "", err)
 	}
@@ -67,7 +73,7 @@ func (c *Conn) lookupID(ctx context.Context, until time.Time, path string) (uint
 	}
 	for _, o := range objs {
 		if o.Path == path {
-			c.cachePut(path, o.ID)
+			c.cachePut(path, s, o.ID)
 			return o.ID, nil
 		}
 	}
@@ -185,28 +191,34 @@ func (c *Conn) parseSignature(b []byte) ([]MethodSignature, error) {
 	return sig, nil
 }
 
-func (c *Conn) cacheGet(path string) (uint32, bool) {
+// cacheGet returns the id cached for path on session s. An entry from
+// another session is ignored: ubusd assigns new ids after a restart, and
+// a lookup still running on an old session may record its result after
+// the new session was installed.
+func (c *Conn) cacheGet(path string, s *session) (id uint32, isCached bool) {
 	if !c.opts.lookupCache {
 		return 0, false
 	}
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	id, ok := c.idCache[path]
-	return id, ok
+	if b, ok := c.idCache[path]; ok && b.s == s {
+		return b.id, true
+	}
+	return 0, false
 }
 
-func (c *Conn) cachePut(path string, id uint32) {
+func (c *Conn) cachePut(path string, s *session, id uint32) {
 	if !c.opts.lookupCache {
 		return
 	}
 	c.cacheMu.Lock()
-	c.idCache[path] = id
+	c.idCache[path] = binding{s: s, id: id}
 	c.cacheMu.Unlock()
 }
 
-func (c *Conn) cacheDrop(path string, id uint32) {
+func (c *Conn) cacheDrop(path string, s *session, id uint32) {
 	c.cacheMu.Lock()
-	if c.idCache[path] == id {
+	if c.idCache[path] == (binding{s: s, id: id}) {
 		delete(c.idCache, path)
 	}
 	c.cacheMu.Unlock()
@@ -214,6 +226,6 @@ func (c *Conn) cacheDrop(path string, id uint32) {
 
 func (c *Conn) cacheReset() {
 	c.cacheMu.Lock()
-	c.idCache = make(map[string]uint32)
+	c.idCache = make(map[string]binding)
 	c.cacheMu.Unlock()
 }

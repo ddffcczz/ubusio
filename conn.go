@@ -37,7 +37,7 @@ type Conn struct {
 	torn     chan struct{} // closed when teardown has finished
 
 	cacheMu sync.Mutex
-	idCache map[string]uint32
+	idCache map[string]binding
 
 	reg    registry
 	worker *workerPool
@@ -118,7 +118,7 @@ func newConn(opts []Option) *Conn {
 		torn:      make(chan struct{}),
 		monOp:     newCtxMutex(),
 		watcherMu: newCtxMutex(),
-		idCache:   make(map[string]uint32),
+		idCache:   make(map[string]binding),
 	}
 	c.reg.init()
 	c.worker = newWorkerPool(o.handlerWorkers, o.handlerQueue)
