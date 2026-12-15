@@ -323,8 +323,7 @@ func TestCompatOversizeDropsClient(t *testing.T) {
 	if err == nil {
 		t.Fatal("ubusd kept the connection")
 	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 		t.Fatal("ubusd neither replied nor closed")
 	}
 }
@@ -606,7 +605,7 @@ func TestCompatEventFlood(t *testing.T) {
 	}
 	const n = 2000
 	payload := map[string]any{"pad": strings.Repeat("x", 512)}
-	for i := 0; i < n; i++ {
+	for range n {
 		if err := tx.Send(cx, "flood", payload); err != nil {
 			t.Fatal(err)
 		}
@@ -810,7 +809,7 @@ func TestCompatCloseWithFullQueues(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := b.dial()
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if err := tx.Send(cx, "compat.q", map[string]any{"i": i}); err != nil {
 			t.Fatal(err)
 		}

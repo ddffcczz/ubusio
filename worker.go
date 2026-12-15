@@ -138,7 +138,7 @@ type workerPool struct {
 func newWorkerPool(workers, queue int) *workerPool {
 	p := &workerPool{jobs: make(chan job, queue), stopCh: make(chan struct{})}
 	p.wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go p.run()
 	}
 	return p

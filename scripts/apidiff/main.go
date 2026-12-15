@@ -13,7 +13,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 )
 
 func main() {
@@ -68,8 +68,8 @@ func run() error {
 			switch u := u.(type) {
 			case *types.Struct:
 				add("type %s struct", name)
-				for i := 0; i < u.NumFields(); i++ {
-					if f := u.Field(i); f.Exported() {
+				for f := range u.Fields() {
+					if f.Exported() {
 						add("field %s.%s %s", name, f.Name(), str(f.Type()))
 					}
 				}
@@ -77,14 +77,14 @@ func run() error {
 				add("type %s %s", name, str(u))
 			}
 			ms := types.NewMethodSet(types.NewPointer(o.Type()))
-			for i := 0; i < ms.Len(); i++ {
-				if m := ms.At(i).Obj(); m.Exported() {
+			for method := range ms.Methods() {
+				if m := method.Obj(); m.Exported() {
 					add("method %s.%s %s", name, m.Name(), str(m.Type()))
 				}
 			}
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	for _, l := range out {
 		fmt.Println(l)
 	}

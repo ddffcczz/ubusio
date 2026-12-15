@@ -5,7 +5,7 @@
 # report on stdout; raw results go to $WORK/bench/.
 #
 # Requirements: those of build.sh (Linux, cmake, C compiler, json-c) and
-# Go >= 1.23. Everything runs on this host: ubusd on a private socket,
+# Go >= 1.26. Everything runs on this host: ubusd on a private socket,
 # clients as processes. Numbers are only comparable within one run on one
 # machine; do not compare between hosts, and treat Docker or qemu numbers as
 # relative only.

@@ -134,9 +134,9 @@ func TestStructDecodeErrors(t *testing.T) {
 			}
 		})
 	}
-	var fe *FieldError
 	err := Decode(Table{{"in", Table{{"l", Array{int32(1), int32(70000)}}}}}, &snested{}, MapOptions{})
-	if !errors.As(err, &fe) || fe.Path != "in.l[1]" {
+	fe, isFieldError := errors.AsType[*FieldError](err)
+	if !isFieldError || fe.Path != "in.l[1]" {
 		t.Fatalf("path: %v", err)
 	}
 	if strings.Contains(err.Error(), "70000") {
@@ -192,7 +192,7 @@ func TestEncodeStructErrors(t *testing.T) {
 func TestUnalignedInput(t *testing.T) {
 	src, _ := Marshal(Table{{"a", int64(-2)}, {"b", 0.5}, {"c", int16(7)}, {"d", Table{{"e", int64(math.MinInt64)}}}})
 	want, _ := Unmarshal(src)
-	for off := 0; off < 8; off++ {
+	for off := range 8 {
 		buf := make([]byte, off+len(src))
 		copy(buf[off:], src)
 		got, err := Unmarshal(buf[off:])

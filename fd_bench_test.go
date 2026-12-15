@@ -17,7 +17,7 @@ func benchRead(b *testing.B, read func(nc *net.UnixConn, hb, oob []byte) error) 
 	m.nested(attrData, func(d []byte) ([]byte, error) { return append(d, make([]byte, 40)...), nil })
 	frame, _ := m.finish(DefaultMaxMessageSize)
 	burst := make([]byte, 0, len(frame)*256)
-	for i := 0; i < 256; i++ {
+	for range 256 {
 		burst = append(burst, frame...)
 	}
 	stop := make(chan struct{})
@@ -36,13 +36,11 @@ func benchRead(b *testing.B, read func(nc *net.UnixConn, hb, oob []byte) error) 
 	var hb [frameHeaderLen]byte
 	oob := newOOB()
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if err := read(c, hb[:], oob); err != nil {
 			b.Fatal(err)
 		}
 	}
-	b.StopTimer()
 	close(stop)
 	a.Close()
 	c.Close()

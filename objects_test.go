@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -21,7 +22,7 @@ func echoMethods() []Method {
 			return r.Reply(blobmsg.Table{{Name: "msg", Value: s}, {Name: "user", Value: r.User}, {Name: "caller", Value: int64(r.CallerID)}})
 		}},
 		{Name: "multi", Handler: func(ctx context.Context, r *Request) error {
-			for i := 0; i < 3; i++ {
+			for i := range 3 {
 				if err := r.Reply(map[string]any{"i": i}); err != nil {
 					return err
 				}
@@ -225,7 +226,7 @@ func TestHandlerOverload(t *testing.T) {
 		t.Fatalf("overloaded call: %v", err)
 	}
 	close(release)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
@@ -251,7 +252,7 @@ func TestEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	const n = 200
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if err := b.Send(ctx, "net.up", map[string]any{"n": i}); err != nil {
 			t.Fatal(err)
 		}
@@ -266,7 +267,7 @@ func TestEvents(t *testing.T) {
 	if len(got) != n+1 {
 		t.Fatalf("got %d events: %v", len(got), got[n-1:])
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if got[i] != fmt.Sprintf("net.up:%d", i) {
 			t.Fatalf("order broken at %d: %s", i, got[i])
 		}
@@ -323,7 +324,7 @@ func TestListenerDropsWhenSlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		b.Send(ctx, "e", nil)
 	}
 	waitFor(t, func() bool { return l.Dropped() > 0 })
@@ -367,12 +368,12 @@ func TestSubscriptions(t *testing.T) {
 		t.Fatal("not active")
 	}
 
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		if err := obj.Notify(ctx, "tick", map[string]any{"v": fmt.Sprint(i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		if n := <-notes; n != fmt.Sprintf("tick:%d", i) {
 			t.Fatalf("notification %d: %s", i, n)
 		}
@@ -445,24 +446,26 @@ func TestSubscriptions(t *testing.T) {
 }
 
 func TestNotifyWaitTimeout(t *testing.T) {
-	srv := startServer(t)
-	pub := dialT(t, srv)
-	subc := dialT(t, srv)
-	ctx := ctxT(t)
-	obj, _ := pub.AddObject(ctx, "svc", nil)
-	block := make(chan struct{})
-	defer close(block)
-	sub, _ := subc.NewSubscriber(ctx, func(ctx context.Context, r *Request) error { <-block; return nil })
-	if err := sub.Subscribe(ctx, "svc"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, obj.HasSubscribers)
-	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
-	res, err := obj.NotifyWait(short, "x", nil)
-	if !errors.Is(err, context.DeadlineExceeded) || len(res) != 1 || res[0].Done {
-		t.Fatalf("%+v %v", res, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		pub := dialPipeT(t, n)
+		subc := dialPipeT(t, n)
+		ctx := ctxT(t)
+		obj, _ := pub.AddObject(ctx, "svc", nil)
+		block := make(chan struct{})
+		defer close(block)
+		sub, _ := subc.NewSubscriber(ctx, func(ctx context.Context, r *Request) error { <-block; return nil })
+		if err := sub.Subscribe(ctx, "svc"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, obj.HasSubscribers)
+		short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		res, err := obj.NotifyWait(short, "x", nil)
+		if !errors.Is(err, context.DeadlineExceeded) || len(res) != 1 || res[0].Done {
+			t.Fatalf("%+v %v", res, err)
+		}
+	})
 }
 
 func waitFor(t testing.TB, cond func() bool) {
@@ -493,7 +496,7 @@ func TestReplyBeforeCompleteOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		got, err := client.Call(ctx, "race", "m", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -542,7 +545,7 @@ func TestObjectRemoveFreesSharedQueue(t *testing.T) {
 	if err := gone.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if err := <-errs; !errors.Is(err, StatusNotFound) {
 			t.Fatalf("call of the removed object: %v", err)
 		}
@@ -553,7 +556,7 @@ func TestObjectRemoveFreesSharedQueue(t *testing.T) {
 	call("busy")
 	waitFor(t, func() bool { return len(server.worker.jobs) == 1 })
 	close(release)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}

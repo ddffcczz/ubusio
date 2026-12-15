@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         qemu-user curl \
     && rm -rf /var/lib/apt/lists/*
 
-ARG GO_VERSION=1.23.12
+ARG GO_VERSION=1.26.12
 RUN arch=$(dpkg --print-architecture) \
     && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${arch}.tar.gz" | tar -C /usr/local -xz
 ENV PATH=/usr/local/go/bin:$PATH \

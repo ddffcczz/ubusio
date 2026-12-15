@@ -266,7 +266,10 @@ func (c *Conn) dial(ctx context.Context) (*session, error) {
 	return s, nil
 }
 
-func (c *Conn) connect(ctx context.Context) (*net.UnixConn, error) {
+func (c *Conn) connect(ctx context.Context) (net.Conn, error) {
+	if dial := c.opts.hooks.dial; dial != nil {
+		return dial(ctx)
+	}
 	var d net.Dialer
 	nc, err := d.DialContext(ctx, "unix", c.opts.socketPath)
 	if err != nil && !c.opts.explicitPath && c.opts.socketPath == DefaultSocketPath && isNotExist(err) {
@@ -275,7 +278,7 @@ func (c *Conn) connect(ctx context.Context) (*net.UnixConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ubusio: connect: %w", err)
 	}
-	return nc.(*net.UnixConn), nil
+	return nc, nil
 }
 
 func isNotExist(err error) bool {
@@ -475,7 +478,7 @@ func replyStatus(m *message) error {
 // session is one socket connection with its reader goroutine.
 type session struct {
 	c  *Conn
-	nc *net.UnixConn
+	nc net.Conn
 	id uint32
 
 	wlock chan struct{}
@@ -505,7 +508,7 @@ type session struct {
 	bigMonitor atomic.Bool
 }
 
-func newSession(c *Conn, nc *net.UnixConn) *session {
+func newSession(c *Conn, nc net.Conn) *session {
 	s := &session{
 		c:          c,
 		nc:         nc,
@@ -594,7 +597,7 @@ func (s *session) newRequest(match peerMatch, onReader func(*session, *message),
 	if s.dead {
 		return nil, s.lostErrLocked()
 	}
-	for i := 0; i <= 0xffff; i++ {
+	for range 0x10000 {
 		s.nextSeq++
 		if !s.busy(s.nextSeq) {
 			r := &request{seq: s.nextSeq, match: match, onReader: onReader, signal: make(chan struct{}, 1), until: until, c: s.c}
@@ -611,7 +614,7 @@ func (s *session) newRequest(match peerMatch, onReader func(*session, *message),
 func (s *session) allocSeq() uint16 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := 0; i <= 0xffff; i++ {
+	for range 0x10000 {
 		s.nextSeq++
 		if !s.busy(s.nextSeq) {
 			break
@@ -709,8 +712,7 @@ func (s *session) write(ctx context.Context, until time.Time, frame []byte, fd *
 	if cerr := expired(ctx, until); cerr != nil {
 		return cerr
 	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 		if cdl, ok := ctx.Deadline(); ok && !time.Now().Before(cdl) {
 			return context.DeadlineExceeded
 		}

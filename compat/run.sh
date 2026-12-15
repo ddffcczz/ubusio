@@ -4,7 +4,7 @@
 # every Go architecture in ARCHS. Non-native architectures run under
 # qemu-user; the C side always runs natively.
 #
-# Requirements: everything build.sh needs, Go >= 1.23, and for foreign
+# Requirements: everything build.sh needs, Go >= 1.26, and for foreign
 # architectures qemu-user (qemu-aarch64, qemu-arm, ... in PATH, or
 # binfmt_misc registrations).
 #

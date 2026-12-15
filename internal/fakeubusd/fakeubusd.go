@@ -14,7 +14,6 @@ import (
 	"net"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,7 +65,8 @@ const (
 	MaxMsgLen = 1 << 20
 )
 
-// Server is a fake ubusd listening on a unix socket.
+// Server is a fake ubusd listening on a unix socket or serving in-memory
+// connections.
 type Server struct {
 	// txQueueLimit is the per-client output queue limit in bytes;
 	// messages beyond it are dropped silently, like ubusd does.
@@ -167,9 +167,16 @@ func Listen(path string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	s := New()
+	s.ln = ln
+	s.path = path
+	s.wg.Go(s.accept)
+	return s, nil
+}
+
+// New creates a server without a listener; clients connect with Pipe.
+func New() *Server {
 	s := &Server{
-		ln:      ln,
-		path:    path,
 		clients: map[uint32]*client{},
 		objects: map[uint32]*object{},
 		paths:   map[string]*object{},
@@ -177,9 +184,15 @@ func Listen(path string) (*Server, error) {
 	}
 	s.txQueueLimit.Store(MaxMsgLen)
 	s.objects[eventObjectID] = &object{id: eventObjectID}
-	s.wg.Add(1)
-	go s.accept()
-	return s, nil
+	return s
+}
+
+// Pipe connects an in-memory client: the server end is served here, the
+// other end is returned. Descriptors cannot be passed over it.
+func (s *Server) Pipe() net.Conn {
+	serverEnd, clientEnd := net.Pipe()
+	s.serveConn(serverEnd)
+	return clientEnd
 }
 
 // SetTxQueueLimit sets the per-client output queue limit in bytes.
@@ -278,17 +291,14 @@ func (s *Server) PauseRead() (resume func()) {
 	ch := make(chan struct{})
 	s.paused = ch
 	s.pauseMu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			s.pauseMu.Lock()
-			if s.paused == ch {
-				s.paused = nil
-			}
-			s.pauseMu.Unlock()
-			close(ch)
-		})
-	}
+	return sync.OnceFunc(func() {
+		s.pauseMu.Lock()
+		if s.paused == ch {
+			s.paused = nil
+		}
+		s.pauseMu.Unlock()
+		close(ch)
+	})
 }
 
 func (s *Server) waitResume() {
@@ -331,7 +341,9 @@ func (s *Server) Close() {
 		cls = append(cls, c)
 	}
 	s.mu.Unlock()
-	s.ln.Close()
+	if s.ln != nil {
+		s.ln.Close()
+	}
 	for _, c := range cls {
 		c.kill()
 	}
@@ -370,33 +382,35 @@ func (s *Server) PatternCount() int {
 }
 
 func (s *Server) accept() {
-	defer s.wg.Done()
 	for {
 		nc, err := s.ln.Accept()
 		if err != nil {
 			return
 		}
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			nc.Close()
-			return
-		}
-		s.dials.Add(1)
-		if s.refuse.Load() {
-			s.mu.Unlock()
-			nc.Close()
-			continue
-		}
-		c := &client{srv: s, id: s.newID(), nc: nc}
-		c.cond = sync.NewCond(&c.mu)
-		s.clients[c.id] = c
-		s.mu.Unlock()
-		s.wg.Add(2)
-		go c.writer()
-		go c.reader()
-		c.send(frame(msgHello, 0, c.id, nil))
+		s.serveConn(nc)
 	}
+}
+
+func (s *Server) serveConn(nc net.Conn) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		nc.Close()
+		return
+	}
+	s.dials.Add(1)
+	if s.refuse.Load() {
+		s.mu.Unlock()
+		nc.Close()
+		return
+	}
+	c := &client{srv: s, id: s.newID(), nc: nc}
+	c.cond = sync.NewCond(&c.mu)
+	s.clients[c.id] = c
+	s.mu.Unlock()
+	s.wg.Go(c.writer)
+	s.wg.Go(c.reader)
+	c.send(frame(msgHello, 0, c.id, nil))
 }
 
 // newID returns an unused random id; s.mu must be held.
@@ -440,7 +454,6 @@ func (c *client) sendRawFD(f []byte, fd *os.File) {
 }
 
 func (c *client) writer() {
-	defer c.srv.wg.Done()
 	for {
 		c.mu.Lock()
 		for len(c.txq) == 0 && !c.dead {
@@ -480,7 +493,6 @@ func (c *client) kill() {
 }
 
 func (c *client) reader() {
-	defer c.srv.wg.Done()
 	defer c.srv.dropClient(c)
 	hdr := make([]byte, 12)
 	for {
@@ -675,7 +687,7 @@ func (s *Server) lookup(c *client, seq uint16, peer uint32, a map[uint8][]byte) 
 			list = append(list, o)
 		}
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].path < list[j].path })
+	slices.SortFunc(list, func(a, b *object) int { return strings.Compare(a.path, b.path) })
 	for _, o := range list {
 		if o.typeID == 0 {
 			continue
@@ -780,7 +792,11 @@ func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte, 
 			s.setMonitor(c, method == "add")
 			st = 0
 			if d := s.monitorDelay.Load(); d > 0 {
+				// Not under s.mu: a goroutine waiting for it is not durably
+				// blocked, so inside a synctest bubble the time would stop.
+				s.mu.Unlock()
 				time.Sleep(time.Duration(d))
+				s.mu.Lock()
 			}
 		}
 		s.answer(method, func() { status(c, seq, peer, uint32(st)) })

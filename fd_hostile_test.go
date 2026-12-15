@@ -87,7 +87,7 @@ func TestFDFloodNotHeld(t *testing.T) {
 				peer.replyData(inv, nil)
 				<-entered // the callback is now blocked
 			}
-			for i := 0; i < 200; i++ {
+			for range 200 {
 				peer.sendFD(msgStatus, inv.seq, inv.peer,
 					rawAttrs(nil).u32(attrObjID, objID).u32(attrStatus, 0), w)
 			}
@@ -263,7 +263,7 @@ func TestReceivedFileMalformed(t *testing.T) {
 func TestReadFrameConnTruncated(t *testing.T) {
 	a, b := unixPair(t)
 	var fds []int
-	for i := 0; i < maxRecvFDs+4; i++ {
+	for range maxRecvFDs + 4 {
 		_, w := pipeT(t)
 		fds = append(fds, int(w.Fd()))
 	}
@@ -296,7 +296,7 @@ func TestRequestKeepsOneFD(t *testing.T) {
 	}
 	req.wantFD.Store(true)
 	r, w := pipeT(t)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		d, err := dupFile(w)
 		if err != nil {
 			t.Fatal(err)
@@ -371,7 +371,7 @@ func TestShutdownForcedReleasesEverything(t *testing.T) {
 	r, w := pipeT(t)
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		go caller.CallFD(cctx, "svc", "m", nil, w)
 	}
 	<-started

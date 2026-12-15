@@ -111,10 +111,7 @@ func Next(b []byte) (Attr, []byte, error) {
 		return Attr{}, nil, ErrTruncated
 	}
 	a := Attr{ID: id, Extended: ext, Data: b[HeaderLen:n:n]}
-	p := Pad(n)
-	if p > len(b) {
-		p = len(b)
-	}
+	p := min(Pad(n), len(b))
 	return a, b[p:], nil
 }
 

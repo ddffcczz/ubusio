@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/ddffcczz/ubusio/internal/blob"
@@ -122,7 +122,7 @@ func appendReflectedMap(dst []byte, rv reflect.Value, depth int) ([]byte, error)
 		}
 		names[i] = k.String()
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	var err error
 	for _, n := range names {
 		elem := rv.MapIndex(reflect.ValueOf(n).Convert(rv.Type().Key()))
@@ -135,7 +135,7 @@ func appendReflectedMap(dst []byte, rv reflect.Value, depth int) ([]byte, error)
 
 func appendReflectedElems(dst []byte, rv reflect.Value, depth int) ([]byte, error) {
 	var err error
-	for i := 0; i < rv.Len(); i++ {
+	for i := range rv.Len() {
 		if dst, err = appendValue(dst, "", rv.Index(i).Interface(), depth); err != nil {
 			return nil, err
 		}
@@ -195,7 +195,7 @@ func appendMap[V any](dst []byte, m map[string]V, get func(string) any, depth in
 		}
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	var err error
 	for _, k := range keys {
 		if dst, err = appendValue(dst, k, get(k), depth); err != nil {

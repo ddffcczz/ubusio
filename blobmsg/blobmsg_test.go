@@ -162,7 +162,7 @@ func TestMarshalTopLevel(t *testing.T) {
 
 func TestEncodeErrors(t *testing.T) {
 	deep := any(1)
-	for i := 0; i <= DefaultMaxDepth; i++ {
+	for range DefaultMaxDepth + 1 {
 		deep = Table{{"n", deep}}
 	}
 	cases := []struct {
@@ -206,7 +206,7 @@ func TestEncodeErrorHasNoPayload(t *testing.T) {
 
 func TestMaxDepthBoundary(t *testing.T) {
 	v := any(int32(1))
-	for i := 0; i < DefaultMaxDepth; i++ {
+	for range DefaultMaxDepth {
 		v = Table{{"n", v}}
 	}
 	// DefaultMaxDepth tables in total, the top-level one included.
@@ -255,8 +255,7 @@ func TestDecodeErrors(t *testing.T) {
 			if !errors.Is(err, ErrMalformed) {
 				t.Fatalf("got %v, want ErrMalformed", err)
 			}
-			var de *DecodeError
-			if !errors.As(err, &de) {
+			if _, ok := errors.AsType[*DecodeError](err); !ok {
 				t.Fatalf("not a DecodeError: %T", err)
 			}
 		})
@@ -298,8 +297,8 @@ func TestDecodeLenient(t *testing.T) {
 func TestDecodeErrorOffsetAndNoPayload(t *testing.T) {
 	b := unhex(t, "8300000f 00017300 73656372 65740000 8500000b 00017800 000001")
 	_, err := Unmarshal(b)
-	var de *DecodeError
-	if !errors.As(err, &de) {
+	de, isDecodeError := errors.AsType[*DecodeError](err)
+	if !isDecodeError {
 		t.Fatalf("got %v", err)
 	}
 	if de.Offset != 16 {
@@ -395,7 +394,7 @@ func BenchmarkMarshal(b *testing.B) {
 	v := Table{{"name", "eth0"}, {"up", true}, {"mtu", 1500}, {"stats", Table{{"rx", int64(1 << 40)}, {"tx", int64(1 << 41)}}}, {"addrs", []string{"10.0.0.1", "fe80::1"}}}
 	b.ReportAllocs()
 	var buf []byte
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		buf, _ = AppendTable(buf[:0], v)
 	}
 }
@@ -404,7 +403,7 @@ func BenchmarkUnmarshal(b *testing.B) {
 	v := Table{{"name", "eth0"}, {"up", true}, {"mtu", 1500}, {"stats", Table{{"rx", int64(1 << 40)}, {"tx", int64(1 << 41)}}}, {"addrs", []string{"10.0.0.1", "fe80::1"}}}
 	buf, _ := Marshal(v)
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, err := Unmarshal(buf); err != nil {
 			b.Fatal(err)
 		}

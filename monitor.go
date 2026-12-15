@@ -274,9 +274,9 @@ func (m *Monitor) registerLocked(ctx context.Context, s *session) error {
 		return nil
 	}
 	m.bind.clear()
-	var st Status
+	_, isStatus := errors.AsType[Status](err)
 	switch {
-	case errors.As(err, &st):
+	case isStatus:
 		s.bigMonitor.Store(false) // refused: no reports will come
 	case !s.isDead():
 		// ubusd may have accepted the request: take the monitor away

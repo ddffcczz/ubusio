@@ -7,7 +7,7 @@ adds only what it does not cover. Lifecycle design: [docs/lifecycle.md](docs/lif
 
 - Standard library only, no cgo, no new dependencies. The module must build
   with `CGO_ENABLED=0` for every target in `scripts/ci.sh`.
-- Go version is the one in `go.mod` (`go 1.23`); do not use newer language or
+- Go version is the one in `go.mod` (`go 1.26`); do not use newer language or
   library features.
 - Public API is the packages `ubusio` and `blobmsg`. It is pre-1.0, but
   `make apidiff` (`scripts/apidiff.sh [ref]`) compares the exported API with

@@ -11,7 +11,7 @@ func TestExponentialBackoffRange(t *testing.T) {
 	seen := map[time.Duration]bool{}
 	for i, w := range want {
 		w *= time.Millisecond
-		for k := 0; k < 200; k++ {
+		for range 200 {
 			d := b(i + 1)
 			if d > w || d < w-w/5 {
 				t.Fatalf("attempt %d: %v outside [%v, %v]", i+1, d, w-w/5, w)

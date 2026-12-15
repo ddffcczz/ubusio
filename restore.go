@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -149,10 +150,8 @@ func (c *Conn) setRestoreStatus(items []*restoreItem) {
 func (c *Conn) addRestoreFailure(it *restoreItem) {
 	c.restoreMu.Lock()
 	defer c.restoreMu.Unlock()
-	for _, listed := range c.restoreFailed {
-		if listed == it {
-			return
-		}
+	if slices.Contains(c.restoreFailed, it) {
+		return
 	}
 	c.restoreFailed = append(c.restoreFailed, it)
 }
@@ -269,14 +268,7 @@ func (c *Conn) restore(ctx context.Context, s *session) []*restoreItem {
 }
 
 func joinPatterns(p []string) string {
-	out := ""
-	for i, s := range p {
-		if i > 0 {
-			out += ","
-		}
-		out += s
-	}
-	return out
+	return strings.Join(p, ",")
 }
 
 // startRepair retries failed registrations on session s in the
@@ -287,11 +279,9 @@ func (r *reconnector) startRepair(c *Conn, s *session, items []*restoreItem) {
 	if c.registrable() != nil {
 		return
 	}
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
+	r.wg.Go(func() {
 		c.repair(s, items)
-	}()
+	})
 }
 
 func (c *Conn) repair(s *session, items []*restoreItem) {

@@ -35,7 +35,7 @@ tests, and writes `report.md` with a description of the stand.
 ## Running
 
 On any Linux host with git, cmake, a C compiler, pkg-config, json-c
-headers, Go >= 1.23 and qemu-user:
+headers, Go >= 1.26 and qemu-user:
 
 ```sh
 compat/run.sh                      # build + test all versions, amd64 arm64 arm/7

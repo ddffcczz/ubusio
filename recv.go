@@ -22,6 +22,30 @@ type frameSource interface {
 	close()
 }
 
+// plainSource reads messages from a stream that cannot carry descriptors.
+type plainSource struct {
+	r   io.Reader
+	hdr [frameHeaderLen]byte
+}
+
+func (p *plainSource) next(maxSize int, bigMonitor *atomic.Bool) (header, []byte, *os.File, bool, error) {
+	h, body, err := readPlainFrame(p.r, p.hdr[:], maxSize, bigMonitor)
+	return h, body, nil, false, err
+}
+
+func (*plainSource) ready() bool { return false }
+
+func (*plainSource) close() {}
+
+// readPlainFrame reads one message from r, which never delivers a
+// descriptor.
+func readPlainFrame(r io.Reader, hdrBuf []byte, maxSize int, bigMonitor *atomic.Bool) (header, []byte, error) {
+	if _, err := io.ReadFull(r, hdrBuf[:frameHeaderLen]); err != nil {
+		return header{}, nil, err
+	}
+	return finishFrame(r, hdrBuf, maxSize, bigMonitor)
+}
+
 // recvBufferSize is how much one receive of a buffered source can take.
 const recvBufferSize = 4096
 

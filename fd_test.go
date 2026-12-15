@@ -228,11 +228,11 @@ func TestFDConnClose(t *testing.T) {
 		return nil
 	})
 	r, w := pipeT(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	go client.CallFD(ctx, "fd.svc", "m", nil, w) // occupies the only worker
 	<-started
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		go client.CallFD(ctx, "fd.svc", "m", nil, w) // queued behind it
 	}
 	// Wait until the daemon has delivered the calls (the stand-in does
@@ -252,7 +252,7 @@ func TestFDUncompletedReplyClosedOnClose(t *testing.T) {
 		held <- req
 		return req.SetReplyFD(w)
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	client.Call(ctx, "fd.svc", "m", nil)
 	<-held
@@ -376,7 +376,7 @@ func TestReadFrameConnSplitHeader(t *testing.T) {
 func TestReadFrameConnExtraFDs(t *testing.T) {
 	a, b := unixPair(t)
 	var rs, ws []*os.File
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		r, w := pipeT(t)
 		rs, ws = append(rs, r), append(ws, w)
 	}
@@ -425,10 +425,7 @@ func FuzzReadFrameConn(f *testing.F) {
 		defer r.Close()
 		defer w.Close()
 		go func() {
-			n := int(split)
-			if n > len(in) {
-				n = len(in)
-			}
+			n := min(int(split), len(in))
 			if withFD {
 				a.WriteMsgUnix(in[:n], syscall.UnixRights(int(w.Fd())), nil)
 			} else {
@@ -532,7 +529,7 @@ func TestRefusedReplyClosesDescriptor(t *testing.T) {
 func truncatingServer(t *testing.T) string {
 	t.Helper()
 	var fds []int
-	for i := 0; i < maxRecvFDs+4; i++ {
+	for range maxRecvFDs + 4 {
 		_, w := pipeT(t)
 		fds = append(fds, int(w.Fd()))
 	}

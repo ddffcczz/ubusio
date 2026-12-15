@@ -206,7 +206,7 @@ func TestCompatFDGo(t *testing.T) {
 func TestCompatShutdownUnderLoad(t *testing.T) {
 	b := newBench(t, "")
 	var answered int
-	for round := 0; round < 25; round++ {
+	for round := range 25 {
 		cx := ctx(t)
 		srv := b.dial(ubusio.WithHandlerWorkers(2, 1024))
 		var ran sync.Map
@@ -229,12 +229,10 @@ func TestCompatShutdownUnderLoad(t *testing.T) {
 		results := map[int64]error{}
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			caller := b.dial()
-			for j := 0; j < 4; j++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+			for range 4 {
+				wg.Go(func() {
 					for {
 						select {
 						case <-stop:
@@ -250,7 +248,7 @@ func TestCompatShutdownUnderLoad(t *testing.T) {
 							time.Sleep(time.Millisecond)
 						}
 					}
-				}()
+				})
 			}
 		}
 		time.Sleep(time.Duration(5+round%15) * time.Millisecond)
@@ -311,7 +309,7 @@ func TestCompatSubscribeStalledUbusd(t *testing.T) {
 	}
 	abandon := func(f func(context.Context) error) {
 		t.Helper()
-		short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 		defer cancel()
 		start := time.Now()
 		err := f(short)
