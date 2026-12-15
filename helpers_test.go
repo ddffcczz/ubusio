@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -354,6 +355,30 @@ func stall(t testing.TB, srv *fakeubusd.Server, c *Conn) (resume func()) {
 }
 
 func draining(c *Conn) bool { return c.draining() }
+
+func waitFor(t testing.TB, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func requireSettled(t testing.TB, cond func() bool, what string) {
+	t.Helper()
+	synctest.Wait()
+	if !cond() {
+		t.Fatal(what)
+	}
+}
+
+func requireDraining(t testing.TB, c *Conn) {
+	t.Helper()
+	requireSettled(t, func() bool { return draining(c) }, "Shutdown did not start draining")
+}
 
 func await(t testing.TB, ch <-chan struct{}, what string) {
 	t.Helper()

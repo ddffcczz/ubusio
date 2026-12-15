@@ -10,8 +10,10 @@ import (
 	"time"
 )
 
+const fastRestoreDelay = 20 * time.Millisecond
+
 func fastRestore(attempts int) Option {
-	return WithRestoreRetry(attempts, func(int) time.Duration { return 20 * time.Millisecond })
+	return WithRestoreRetry(attempts, func(int) time.Duration { return fastRestoreDelay })
 }
 
 func TestPartialRestoreRetried(t *testing.T) {
@@ -47,7 +49,8 @@ func TestPartialRestoreRetried(t *testing.T) {
 
 		// The path becomes free: the retry restores the object.
 		squatter.Close()
-		waitFor(t, func() bool { return len(c.RestoreStatus()) == 0 })
+		time.Sleep(fastRestoreDelay)
+		requireSettled(t, func() bool { return len(c.RestoreStatus()) == 0 }, "restore failure not cleared after the path became free")
 		if obj.ID() == 0 || !srv.HasPath("contested") {
 			t.Fatal("object not restored")
 		}
@@ -70,10 +73,11 @@ func TestPartialRestoreGivesUp(t *testing.T) {
 		}
 		n.restartWithSquatter(t, "contested")
 		<-reconnected
-		waitFor(t, func() bool {
+		time.Sleep(2 * fastRestoreDelay)
+		requireSettled(t, func() bool {
 			st := c.RestoreStatus()
 			return len(st) == 1 && st[0].GaveUp
-		})
+		}, "restore of the contested object did not give up")
 		if st := c.RestoreStatus(); st[0].Attempts != 3 {
 			t.Fatalf("attempts %d, want 1 + 2 retries", st[0].Attempts)
 		}
@@ -99,7 +103,7 @@ func TestClosedRegistrationNotRetried(t *testing.T) {
 		if srv.HasPath("contested") {
 			t.Fatal("closed object restored")
 		}
-		waitFor(t, func() bool { return len(c.RestoreStatus()) == 0 })
+		requireSettled(t, func() bool { return len(c.RestoreStatus()) == 0 }, "restore failure not cleared")
 	})
 }
 
@@ -133,7 +137,7 @@ func TestClosedRegistrationLeavesRestoreStatus(t *testing.T) {
 		srv, squatter := n.restartWithSquatter(t, "contested")
 		srv.SetNonRoot(true) // the monitor cannot be restored either
 		<-reconnected
-		waitFor(t, func() bool { return len(c.RestoreStatus()) == 2 })
+		requireSettled(t, func() bool { return len(c.RestoreStatus()) == 2 }, "restore failures not reported")
 
 		obj.Close()
 		if st := c.RestoreStatus(); len(st) != 1 || st[0].Kind != "monitor" {
@@ -154,7 +158,7 @@ func TestClosedRegistrationLeavesRestoreStatus(t *testing.T) {
 		}
 		srv = n.restart()
 		<-reconnected
-		waitFor(t, func() bool { return c.ID() != 0 })
+		requireSettled(t, func() bool { return c.ID() != 0 }, "connection did not come back")
 		time.Sleep(200 * time.Millisecond)
 		if srv.HasPath("contested") || srv.MonitorCount() != 0 || len(c.RestoreStatus()) != 0 {
 			t.Fatal("closed registrations came back after a reconnect")
@@ -175,7 +179,7 @@ func TestNotifyAfterReconnectUsesNewID(t *testing.T) {
 		}
 		oldID := obj.ID()
 		n.stopServer()
-		waitFor(t, func() bool { return pub.ID() == 0 })
+		requireSettled(t, func() bool { return pub.ID() == 0 }, "connection did not notice the loss of ubusd")
 
 		type result struct {
 			res []NotifyResult
@@ -248,7 +252,7 @@ func TestCloseRestoredBeforeInstall(t *testing.T) {
 			t.Fatalf("left behind: path %v, patterns %d, monitors %d", srv.HasPath("svc"), srv.PatternCount(), srv.MonitorCount())
 		}
 		close(proceed)
-		waitFor(t, func() bool { return c.ID() != 0 })
+		requireSettled(t, func() bool { return c.ID() != 0 }, "connection did not come back")
 		if _, err := c.AddObject(ctx, "svc", nil); err != nil {
 			t.Fatal(err)
 		}
@@ -289,7 +293,7 @@ func TestCloseWhileRegistrationRestores(t *testing.T) {
 				if err := recvErr(t, res, "Close"); err != nil {
 					t.Fatal(err)
 				}
-				waitFor(t, func() bool { return c.ID() != 0 })
+				requireSettled(t, func() bool { return c.ID() != 0 }, "connection did not come back")
 				if srv.PatternCount() != 0 || srv.MonitorCount() != 0 {
 					t.Fatalf("left behind: patterns %d, monitors %d", srv.PatternCount(), srv.MonitorCount())
 				}
@@ -320,7 +324,7 @@ func TestRemoveDuringRepair(t *testing.T) {
 		srv, squatter := n.restartWithSquatter(t, "svc")
 		await(t, asked, "repair")
 		squatter.Close()
-		waitFor(t, func() bool { return !srv.HasPath("svc") })
+		requireSettled(t, func() bool { return !srv.HasPath("svc") }, "object not removed at ubusd after the repair")
 		resume := stall(t, srv, c)
 		ops := len(srv.OpsLog())
 		close(retry)
@@ -393,7 +397,7 @@ func TestClosedBeforeItsRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 		release()
-		waitFor(t, func() bool { return c.ID() != 0 })
+		requireSettled(t, func() bool { return c.ID() != 0 }, "connection did not come back")
 		if n := srv.MonitorCount(); n != 0 {
 			t.Fatalf("%d monitors", n)
 		}

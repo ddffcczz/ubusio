@@ -71,10 +71,10 @@ func TestAbandonedRegistrationsUndone(t *testing.T) {
 				t.Fatal(err)
 			}
 			resume()
-			waitFor(t, func() bool {
-				_, err := c.AddObject(ctxT(t), "svc", nil)
-				return err == nil
-			})
+			synctest.Wait()
+			if _, err := c.AddObject(ctxT(t), "svc", nil); err != nil {
+				t.Fatalf("abandoned object registration was not undone: %v", err)
+			}
 		})
 	})
 	t.Run("listener", func(t *testing.T) {
@@ -90,11 +90,11 @@ func TestAbandonedRegistrationsUndone(t *testing.T) {
 			}
 			await(t, seen, "register")
 			release()
-			waitFor(t, func() bool {
+			requireSettled(t, func() bool {
 				c.reg.mu.Lock()
 				defer c.reg.mu.Unlock()
 				return len(c.reg.byID) == 0 && len(c.reg.listeners) == 0 && srv.PatternCount() == 0
-			})
+			}, "abandoned listener registration was not undone")
 		})
 	})
 }
@@ -199,7 +199,7 @@ func TestAddObjectWithoutStatus(t *testing.T) {
 		if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
-		waitFor(t, func() bool { return !srv.HasPath("svc") })
+		requireSettled(t, func() bool { return !srv.HasPath("svc") }, "object not removed at ubusd after the request timed out")
 	})
 }
 
@@ -220,7 +220,7 @@ func TestListenTimeoutCleansUp(t *testing.T) {
 				if _, err := c.Listen(ctx(), func(Event) {}, "a"); !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatal(err)
 				}
-				waitFor(t, func() bool { return srv.PatternCount() == 0 })
+				requireSettled(t, func() bool { return srv.PatternCount() == 0 }, "listener not removed at ubusd after the request timed out")
 			})
 		})
 	}
@@ -254,7 +254,7 @@ func TestRegistrationInFlightIsQuiesced(t *testing.T) {
 				}()
 				await(t, seen, "registration")
 				sres := shutdownAsync(c, ctx)
-				waitFor(t, func() bool { return draining(c) })
+				requireDraining(t, c)
 				time.Sleep(100 * time.Millisecond) // unregisterAll has run
 				answer()
 				if err := recvErr(t, res, "registration"); err != nil {
@@ -487,7 +487,7 @@ func TestCallerDeadlineDoesNotBoundRemoval(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 			obj.op.Unlock()
-			waitFor(t, func() bool { return !srv.HasPath("svc") })
+			requireSettled(t, func() bool { return !srv.HasPath("svc") }, "object not removed at ubusd after the restore released it")
 		})
 	}
 }

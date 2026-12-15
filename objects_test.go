@@ -458,7 +458,7 @@ func TestNotifyWaitTimeout(t *testing.T) {
 		if err := sub.Subscribe(ctx, "svc"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, obj.HasSubscribers)
+		requireSettled(t, obj.HasSubscribers, "subscriber did not attach to the object")
 		short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer cancel()
 		res, err := obj.NotifyWait(short, "x", nil)
@@ -466,17 +466,6 @@ func TestNotifyWaitTimeout(t *testing.T) {
 			t.Fatalf("%+v %v", res, err)
 		}
 	})
-}
-
-func waitFor(t testing.TB, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition not reached")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
 }
 
 func TestReplyBeforeCompleteOrdering(t *testing.T) {
