@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -93,52 +94,55 @@ func TestNotifyWaitLimits(t *testing.T) {
 
 // A connection-wide budget caps what is buffered across requests.
 func TestMemoryBudget(t *testing.T) {
-	srv := startServer(t)
-	peer := newRawPeer(t, srv)
-	objID := peer.addObject("big")
-	// The budget is raised to one maximum-size message plus headroom.
-	c := dialT(t, srv, WithMemoryBudget(1))
-	limit := int(c.budget.limit)
-	if limit < DefaultMaxMessageSize {
-		t.Fatalf("budget %d below one message", limit)
-	}
-	sent := make(chan struct{})
-	go func() {
-		inv := peer.recv()
-		chunk := strings.Repeat("x", 256<<10)
-		for range 8 { // ~2 MiB, more than the budget
-			peer.replyData(inv, blobmsg.Table{{Name: "s", Value: chunk}})
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		peer := newRawPeerPipe(t, srv)
+		objID := peer.addObject("big")
+		// The budget is raised to one maximum-size message plus headroom.
+		c := dialPipeT(t, n, WithMemoryBudget(1))
+		limit := int(c.budget.limit)
+		if limit < DefaultMaxMessageSize {
+			t.Fatalf("budget %d below one message", limit)
 		}
-		peer.replyStatus(inv, StatusOK)
-		close(sent)
-	}()
-	release := make(chan struct{})
-	go func() { <-sent; time.Sleep(200 * time.Millisecond); close(release) }()
-	n := 0
-	err := c.CallIDEach(ctxT(t), objID, "m", nil, func(blobmsg.Table) error {
-		if n == 0 {
-			<-release // let the rest pile up
+		sent := make(chan struct{})
+		go func() {
+			inv := peer.recv()
+			chunk := strings.Repeat("x", 256<<10)
+			for range 8 { // ~2 MiB, more than the budget
+				peer.replyData(inv, blobmsg.Table{{Name: "s", Value: chunk}})
+			}
+			peer.replyStatus(inv, StatusOK)
+			close(sent)
+		}()
+		release := make(chan struct{})
+		go func() { <-sent; time.Sleep(200 * time.Millisecond); close(release) }()
+		replies := 0
+		err := c.CallIDEach(ctxT(t), objID, "m", nil, func(blobmsg.Table) error {
+			if replies == 0 {
+				<-release // let the rest pile up
+			}
+			replies++
+			return nil
+		})
+		if !errors.Is(err, ErrMemoryBudget) {
+			t.Fatalf("got %v after %d replies", err, replies)
 		}
-		n++
-		return nil
-	})
-	if !errors.Is(err, ErrMemoryBudget) {
-		t.Fatalf("got %v after %d replies", err, n)
-	}
-	st := c.Stats()
-	if st.BudgetExceeded == 0 {
-		t.Fatal("budget refusal not counted")
-	}
-	waitFor(t, func() bool { return c.Stats().BufferedBytes == 0 })
+		st := c.Stats()
+		if st.BudgetExceeded == 0 {
+			t.Fatal("budget refusal not counted")
+		}
+		waitFor(t, func() bool { return c.Stats().BufferedBytes == 0 })
 
-	// The connection still works.
-	go func() {
-		inv := peer.recv()
-		peer.replyStatus(inv, StatusOK)
-	}()
-	if _, err := c.CallID(ctxT(t), objID, "m", nil); err != nil {
-		t.Fatal(err)
-	}
+		// The connection still works.
+		go func() {
+			inv := peer.recv()
+			peer.replyStatus(inv, StatusOK)
+		}()
+		if _, err := c.CallID(ctxT(t), objID, "m", nil); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // Events beyond the budget are dropped and counted.

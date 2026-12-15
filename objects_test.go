@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -445,24 +446,26 @@ func TestSubscriptions(t *testing.T) {
 }
 
 func TestNotifyWaitTimeout(t *testing.T) {
-	srv := startServer(t)
-	pub := dialT(t, srv)
-	subc := dialT(t, srv)
-	ctx := ctxT(t)
-	obj, _ := pub.AddObject(ctx, "svc", nil)
-	block := make(chan struct{})
-	defer close(block)
-	sub, _ := subc.NewSubscriber(ctx, func(ctx context.Context, r *Request) error { <-block; return nil })
-	if err := sub.Subscribe(ctx, "svc"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, obj.HasSubscribers)
-	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
-	res, err := obj.NotifyWait(short, "x", nil)
-	if !errors.Is(err, context.DeadlineExceeded) || len(res) != 1 || res[0].Done {
-		t.Fatalf("%+v %v", res, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		pub := dialPipeT(t, n)
+		subc := dialPipeT(t, n)
+		ctx := ctxT(t)
+		obj, _ := pub.AddObject(ctx, "svc", nil)
+		block := make(chan struct{})
+		defer close(block)
+		sub, _ := subc.NewSubscriber(ctx, func(ctx context.Context, r *Request) error { <-block; return nil })
+		if err := sub.Subscribe(ctx, "svc"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, obj.HasSubscribers)
+		short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		res, err := obj.NotifyWait(short, "x", nil)
+		if !errors.Is(err, context.DeadlineExceeded) || len(res) != 1 || res[0].Done {
+			t.Fatalf("%+v %v", res, err)
+		}
+	})
 }
 
 func waitFor(t testing.TB, cond func() bool) {

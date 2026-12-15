@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -244,41 +245,47 @@ func TestMessageTooLarge(t *testing.T) {
 }
 
 func TestCallTimeoutAndLateReply(t *testing.T) {
-	srv := startServer(t)
-	peer := newRawPeer(t, srv)
-	objID := peer.addObject("svc")
-	c := dialT(t, srv)
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		peer := newRawPeerPipe(t, srv)
+		objID := peer.addObject("svc")
+		c := dialPipeT(t, n)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	_, err := c.CallID(ctx, objID, "m", nil)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("got %v", err)
-	}
-	// The late reply is discarded; the next call works.
-	inv := peer.recv()
-	peer.replyStatus(inv, StatusOK)
-	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		_, err := c.CallID(ctx, objID, "m", nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v", err)
+		}
+		// The late reply is discarded; the next call works.
 		inv := peer.recv()
-		peer.replyData(inv, blobmsg.Table{{Name: "n", Value: 2}})
 		peer.replyStatus(inv, StatusOK)
-	}()
-	r, err := c.CallID(ctxT(t), objID, "m", nil)
-	if n, _ := r.Int("n"); err != nil || n != 2 {
-		t.Fatalf("%v %v", r, err)
-	}
+		go func() {
+			inv := peer.recv()
+			peer.replyData(inv, blobmsg.Table{{Name: "n", Value: 2}})
+			peer.replyStatus(inv, StatusOK)
+		}()
+		r, err := c.CallID(ctxT(t), objID, "m", nil)
+		if n, _ := r.Int("n"); err != nil || n != 2 {
+			t.Fatalf("%v %v", r, err)
+		}
+	})
 }
 
 func TestDefaultRequestTimeout(t *testing.T) {
-	srv := startServer(t)
-	peer := newRawPeer(t, srv)
-	objID := peer.addObject("svc")
-	c := dialT(t, srv, WithRequestTimeout(50*time.Millisecond))
-	start := time.Now()
-	_, err := c.CallID(context.Background(), objID, "m", nil)
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
-		t.Fatalf("got %v after %v", err, time.Since(start))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		peer := newRawPeerPipe(t, srv)
+		objID := peer.addObject("svc")
+		c := dialPipeT(t, n, WithRequestTimeout(50*time.Millisecond))
+		start := time.Now()
+		_, err := c.CallID(context.Background(), objID, "m", nil)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
+			t.Fatalf("got %v after %v", err, time.Since(start))
+		}
+	})
 }
 
 func TestConnectionLost(t *testing.T) {
@@ -429,26 +436,28 @@ func TestProtocolFraming(t *testing.T) {
 }
 
 func TestLocallyRejectedRequestsDoNotHoldSequenceNumbers(t *testing.T) {
-	srv := startServer(t)
-	c := dialT(t, srv, WithMaxMessageSize(4096))
-	ctx := ctxT(t)
-	tooLong := strings.Repeat("x", 5000)
-	for i := range 0x10000 + 10 {
-		if _, err := c.Objects(ctx, tooLong); !errors.Is(err, ErrMessageTooLarge) {
-			t.Fatalf("call %d: got %v", i, err)
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		c := dialPipeT(t, n, WithMaxMessageSize(4096))
+		ctx := ctxT(t)
+		tooLong := strings.Repeat("x", 5000)
+		for i := range 0x10000 + 10 {
+			if _, err := c.Objects(ctx, tooLong); !errors.Is(err, ErrMessageTooLarge) {
+				t.Fatalf("call %d: got %v", i, err)
+			}
 		}
-	}
-	s, err := c.session(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	staleCount := len(s.stale)
-	s.mu.Unlock()
-	if staleCount != 0 {
-		t.Fatalf("%d sequence numbers quarantined", staleCount)
-	}
-	if _, err := c.Objects(ctx, ""); err != nil {
-		t.Fatal(err)
-	}
+		s, err := c.session(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		staleCount := len(s.stale)
+		s.mu.Unlock()
+		if staleCount != 0 {
+			t.Fatalf("%d sequence numbers quarantined", staleCount)
+		}
+		if _, err := c.Objects(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

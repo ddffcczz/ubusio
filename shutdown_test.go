@@ -165,129 +165,137 @@ func TestCloseShutdownConcurrent(t *testing.T) {
 // A handler that never returns: Shutdown times out, closes the
 // connection and returns an error that wraps the context error.
 func TestShutdownTimeoutForcesClose(t *testing.T) {
-	srv := startServer(t)
-	ctx := ctxT(t)
-	server := dialT(t, srv)
-	other := dialT(t, srv)
-	hung := make(chan struct{})
-	release := make(chan struct{})
-	defer close(release)
-	server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
-		close(hung)
-		<-release // ignores ctx
-		return nil
-	}}})
-	go other.Call(ctx, "svc", "m", nil)
-	<-hung
-	sctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := server.Shutdown(sctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("got %v", err)
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatal("too slow")
-	}
-	if _, err := server.Lookup(ctx, "svc"); !errors.Is(err, ErrClosed) {
-		t.Fatalf("connection not closed: %v", err)
-	}
-	if err := server.Shutdown(ctx); err != nil {
-		t.Fatalf("Shutdown after Close: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		ctx := ctxT(t)
+		server := dialPipeT(t, n)
+		other := dialPipeT(t, n)
+		hung := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
+			close(hung)
+			<-release // ignores ctx
+			return nil
+		}}})
+		go other.Call(ctx, "svc", "m", nil)
+		<-hung
+		sctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := server.Shutdown(sctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatal("too slow")
+		}
+		if _, err := server.Lookup(ctx, "svc"); !errors.Is(err, ErrClosed) {
+			t.Fatalf("connection not closed: %v", err)
+		}
+		if err := server.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown after Close: %v", err)
+		}
+	})
 }
 
 // The handler context is cancelled by a forced Shutdown, so a handler
 // that honours it ends.
 func TestShutdownCancelsHandlerContext(t *testing.T) {
-	srv := startServer(t)
-	ctx := ctxT(t)
-	server := dialT(t, srv)
-	other := dialT(t, srv)
-	started := make(chan struct{})
-	ended := make(chan struct{})
-	server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
-		close(started)
-		<-ctx.Done()
-		close(ended)
-		return ctx.Err()
-	}}})
-	go other.Call(ctx, "svc", "m", nil)
-	<-started
-	sctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
-	server.Shutdown(sctx)
-	select {
-	case <-ended:
-	case <-time.After(3 * time.Second):
-		t.Fatal("handler context was not cancelled")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		ctx := ctxT(t)
+		server := dialPipeT(t, n)
+		other := dialPipeT(t, n)
+		started := make(chan struct{})
+		ended := make(chan struct{})
+		server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
+			close(started)
+			<-ctx.Done()
+			close(ended)
+			return ctx.Err()
+		}}})
+		go other.Call(ctx, "svc", "m", nil)
+		<-started
+		sctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		server.Shutdown(sctx)
+		select {
+		case <-ended:
+		case <-time.After(3 * time.Second):
+			t.Fatal("handler context was not cancelled")
+		}
+	})
 }
 
 // Graceful: a slow handler that finishes gets to reply before the
 // connection closes.
 func TestShutdownWaitsForSlowHandler(t *testing.T) {
-	srv := startServer(t)
-	ctx := ctxT(t)
-	server := dialT(t, srv)
-	caller := dialT(t, srv)
-	started := make(chan struct{})
-	server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
-		close(started)
-		time.Sleep(300 * time.Millisecond)
-		return r.Reply(map[string]any{"done": int32(1)})
-	}}})
-	result := make(chan error, 1)
-	go func() {
-		t, err := caller.Call(ctx, "svc", "m", nil)
-		if err == nil {
-			if v, _ := t.Int("done"); v != 1 {
-				err = errors.New("no reply data")
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		ctx := ctxT(t)
+		server := dialPipeT(t, n)
+		caller := dialPipeT(t, n)
+		started := make(chan struct{})
+		server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
+			close(started)
+			time.Sleep(300 * time.Millisecond)
+			return r.Reply(map[string]any{"done": int32(1)})
+		}}})
+		result := make(chan error, 1)
+		go func() {
+			t, err := caller.Call(ctx, "svc", "m", nil)
+			if err == nil {
+				if v, _ := t.Int("done"); v != 1 {
+					err = errors.New("no reply data")
+				}
 			}
+			result <- err
+		}()
+		<-started
+		start := time.Now()
+		if err := server.Shutdown(ctx); err != nil {
+			t.Fatal(err)
 		}
-		result <- err
-	}()
-	<-started
-	start := time.Now()
-	if err := server.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if time.Since(start) < 200*time.Millisecond {
-		t.Fatal("Shutdown did not wait for the handler")
-	}
-	if err := <-result; err != nil {
-		t.Fatalf("the caller of the slow handler: %v", err)
-	}
-	// Registrations are refused while shutting down and after.
-	if _, err := server.AddObject(ctx, "later", nil); err == nil {
-		t.Fatal("AddObject after Shutdown")
-	}
-	caller.Close()
-	expectNoLeakedGoroutines(t)
+		if time.Since(start) < 200*time.Millisecond {
+			t.Fatal("Shutdown did not wait for the handler")
+		}
+		if err := <-result; err != nil {
+			t.Fatalf("the caller of the slow handler: %v", err)
+		}
+		// Registrations are refused while shutting down and after.
+		if _, err := server.AddObject(ctx, "later", nil); err == nil {
+			t.Fatal("AddObject after Shutdown")
+		}
+		caller.Close()
+		expectNoLeakedGoroutines(t)
+	})
 }
 
 // A deferred request that is completed later is waited for.
 func TestShutdownWaitsForDeferredRequest(t *testing.T) {
-	srv := startServer(t)
-	ctx := ctxT(t)
-	server := dialT(t, srv)
-	caller := dialT(t, srv)
-	held := make(chan *Request, 1)
-	server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
-		r.Defer()
-		held <- r
-		return nil
-	}}})
-	result := make(chan error, 1)
-	go func() { _, err := caller.Call(ctx, "svc", "m", nil); result <- err }()
-	req := <-held
-	go func() { time.Sleep(200 * time.Millisecond); req.Complete(nil) }()
-	if err := server.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		ctx := ctxT(t)
+		server := dialPipeT(t, n)
+		caller := dialPipeT(t, n)
+		held := make(chan *Request, 1)
+		server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(ctx context.Context, r *Request) error {
+			r.Defer()
+			held <- r
+			return nil
+		}}})
+		result := make(chan error, 1)
+		go func() { _, err := caller.Call(ctx, "svc", "m", nil); result <- err }()
+		req := <-held
+		go func() { time.Sleep(200 * time.Millisecond); req.Complete(nil) }()
+		if err := server.Shutdown(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // Requests that still reach a draining connection are answered with an
@@ -384,38 +392,43 @@ func TestShutdownFromHandler(t *testing.T) {
 
 // Two Shutdown calls share one result.
 func TestShutdownConcurrentSameResult(t *testing.T) {
-	srv := startServer(t)
-	ctx := ctxT(t)
-	server := dialT(t, srv)
-	caller := dialT(t, srv)
-	started := make(chan struct{})
-	server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error {
-		close(started)
-		time.Sleep(200 * time.Millisecond)
-		return nil
-	}}})
-	go caller.Call(ctx, "svc", "m", nil)
-	<-started
-	errs := make(chan error, 2)
-	for range 2 {
-		go func() { errs <- server.Shutdown(ctx) }()
-	}
-	for range 2 {
-		if err := <-errs; err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		ctx := ctxT(t)
+		server := dialPipeT(t, n)
+		caller := dialPipeT(t, n)
+		started := make(chan struct{})
+		server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error {
+			close(started)
+			time.Sleep(200 * time.Millisecond)
+			return nil
+		}}})
+		go caller.Call(ctx, "svc", "m", nil)
+		<-started
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() { errs <- server.Shutdown(ctx) }()
 		}
-	}
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }
 
 // Close while the connection is being re-established stops it.
 func TestCloseDuringReconnect(t *testing.T) {
-	srv := startServer(t)
-	c := dialT(t, srv, WithReconnect(ExponentialBackoff(10*time.Millisecond, 50*time.Millisecond)))
-	c.AddObject(ctxT(t), "svc", nil)
-	srv.Close() // the daemon is gone: the connection keeps trying
-	time.Sleep(150 * time.Millisecond)
-	within(t, 2*time.Second, "Close during reconnect", func() { c.Close() })
-	expectNoLeakedGoroutines(t)
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		c := dialPipeT(t, n, WithReconnect(ExponentialBackoff(10*time.Millisecond, 50*time.Millisecond)))
+		c.AddObject(ctxT(t), "svc", nil)
+		srv.Close() // the daemon is gone: the connection keeps trying
+		time.Sleep(150 * time.Millisecond)
+		within(t, 2*time.Second, "Close during reconnect", func() { c.Close() })
+		expectNoLeakedGoroutines(t)
+	})
 }
 
 // Close while registrations are being restored aborts the restore.
