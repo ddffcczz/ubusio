@@ -1,10 +1,44 @@
 # Changelog
 
-## Unreleased
+## v0.3.0 (2026-12-15)
+
+Raises the minimum Go version to 1.26 and moves the timing-heavy tests to
+`testing/synctest` ([#3](https://github.com/ddffcczz/ubusio/pull/3),
+[#5](https://github.com/ddffcczz/ubusio/pull/5)). No change of the exported
+API against v0.2.3 and v0.2.2, and no intended change of behaviour.
 
 ### Changed
 
-- The module now requires Go 1.26 (was 1.23). No change of the exported API.
+- The module now requires Go 1.26 (was 1.23). Go 1.23 has had no security
+  fixes since August 2025; 1.26 is the oldest supported release. A module
+  that depends on ubusio v0.3.0 must declare `go 1.26` or later, and builds
+  pinned with `GOTOOLCHAIN=local` need a Go 1.26 or newer host toolchain.
+  Binaries are still cross-compiled with `CGO_ENABLED=0` for the same
+  targets.
+- The library uses Go 1.25 and 1.26 standard library idioms
+  (`sync.WaitGroup.Go`, `errors.AsType`, range over int, `slices`,
+  `reflect.TypeFor`, `sync.OnceFunc`, `strings.SplitSeq`).
+- Internally, a session runs over any `net.Conn`. Features specific to unix
+  sockets (descriptor passing, the non-blocking write attempt, batched
+  receive) are used when the connection is a unix socket. `Dial` is
+  unchanged.
+
+### Tests and CI
+
+- Reconnect, backoff, timeout, restore and shutdown tests run in
+  `testing/synctest` over an in-memory transport, in virtual time.
+  `go test -count=1 .` takes about 25 s instead of about 80 s. No test was
+  removed. Most tests that needed a unix socket now also run on other
+  platforms.
+- Inside synctest bubbles, tests wait for the bubble to settle instead of
+  polling.
+- CI runs the race tests on the `go.mod` version and on `stable`.
+
+### Contributors
+
+Many thanks again to [@ppiitt123](https://github.com/ppiitt123) for this release as well: the move to Go 1.26 together with code that uses it, the in-memory transport and the migration of the timing-heavy tests to `testing/synctest` ([#3](https://github.com/ddffcczz/ubusio/pull/3), [#5](https://github.com/ddffcczz/ubusio/pull/5)), following the review, fixes and test reorganisation of [#1](https://github.com/ddffcczz/ubusio/pull/1) in v0.2.3. These changes make the test suite faster and more deterministic.
+
+Contributions: [#1](https://github.com/ddffcczz/ubusio/pull/1), [#3](https://github.com/ddffcczz/ubusio/pull/3), [#5](https://github.com/ddffcczz/ubusio/pull/5)
 
 ## v0.2.3 (2026-12-15)
 
