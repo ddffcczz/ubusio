@@ -468,17 +468,6 @@ func TestNotifyWaitTimeout(t *testing.T) {
 	})
 }
 
-func waitFor(t testing.TB, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition not reached")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
 func TestReplyBeforeCompleteOrdering(t *testing.T) {
 	srv := startServer(t)
 	server := dialT(t, srv)
