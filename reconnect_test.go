@@ -352,3 +352,21 @@ func TestLazyConnectCallerLeavesSlowRestore(t *testing.T) {
 		}
 	})
 }
+
+// A session lost while Dial still holds the reconnector's token is
+// reconnected without waiting for a request.
+func TestLossDuringDialReconnects(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		hooks := withHooks(testHooks{dialed: func(c *Conn) {
+			s := c.sessionNow()
+			s.nc.Close()
+			<-s.readerDone
+		}})
+		c := dialPipeT(t, n, hooks, WithReconnect(ExponentialBackoff(time.Millisecond, time.Millisecond)))
+		waitFor(t, func() bool {
+			s, _ := c.liveSession()
+			return s != nil
+		})
+	})
+}
