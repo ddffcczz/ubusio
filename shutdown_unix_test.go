@@ -120,7 +120,7 @@ func TestShutdownOwnContextWinsOverForce(t *testing.T) {
 // A drain that completed wins over a context that ends afterwards.
 func TestShutdownGracefulWinsOverLateExpiry(t *testing.T) {
 	srv := startServer(t)
-	sctx, cancel := context.WithCancel(context.Background())
+	sctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var c *Conn
 	c = dialT(t, srv, withHooks(testHooks{beforeResult: func(context.Context) {
@@ -379,7 +379,7 @@ func TestLateInvokesAllAnswered(t *testing.T) {
 	wlock := c.sessionNow().wlock
 	wlock <- struct{}{}
 	const n = 100
-	for i := 0; i < n; i++ {
+	for i := range n {
 		peer.send(msgInvoke, uint16(100+i), obj.ID(), body)
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -516,7 +516,7 @@ func TestInvokeStreamDoesNotHoldShutdown(t *testing.T) {
 	next = func() {
 		send()
 		s := c.sessionNow()
-		for i := 0; i < 1000; i++ {
+		for range 1000 {
 			s.out.mu.Lock()
 			n := s.out.frames
 			s.out.mu.Unlock()

@@ -140,8 +140,8 @@ func TestCallRaw(t *testing.T) {
 	if !errors.Is(err, StatusPermissionDenied) {
 		t.Fatalf("status: %v", err)
 	}
-	var ue *Error
-	if !errors.As(err, &ue) || ue.Op != "call" || ue.Method != "m" {
+	ue, isError := errors.AsType[*Error](err)
+	if !isError || ue.Op != "call" || ue.Method != "m" {
 		t.Fatalf("error type: %#v", err)
 	}
 }
@@ -194,7 +194,7 @@ func TestCallHandlerNotFoundIsNotRetried(t *testing.T) {
 	var calls int
 	var mu sync.Mutex
 	go func() {
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			inv := peer.recv()
 			mu.Lock()
 			calls++
@@ -202,7 +202,7 @@ func TestCallHandlerNotFoundIsNotRetried(t *testing.T) {
 			peer.replyStatus(inv, StatusNotFound)
 		}
 	}()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if _, err := c.Call(ctx, "svc", "m", nil); !errors.Is(err, StatusNotFound) {
 			t.Fatal(err)
 		}
@@ -249,7 +249,7 @@ func TestCallTimeoutAndLateReply(t *testing.T) {
 	objID := peer.addObject("svc")
 	c := dialT(t, srv)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	_, err := c.CallID(ctx, objID, "m", nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -326,7 +326,7 @@ func TestInflightLimitAndConcurrency(t *testing.T) {
 	const n = 50
 	go func() {
 		pending := 0
-		for i := 0; i < n; i++ {
+		for range n {
 			inv := peer.recv()
 			pending++
 			args, _ := blobmsg.Unmarshal(inv.attrs[attrData])
@@ -337,7 +337,7 @@ func TestInflightLimitAndConcurrency(t *testing.T) {
 	}()
 	var wg sync.WaitGroup
 	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -433,7 +433,7 @@ func TestLocallyRejectedRequestsDoNotHoldSequenceNumbers(t *testing.T) {
 	c := dialT(t, srv, WithMaxMessageSize(4096))
 	ctx := ctxT(t)
 	tooLong := strings.Repeat("x", 5000)
-	for i := 0; i < 0x10000+10; i++ {
+	for i := range 0x10000 + 10 {
 		if _, err := c.Objects(ctx, tooLong); !errors.Is(err, ErrMessageTooLarge) {
 			t.Fatalf("call %d: got %v", i, err)
 		}

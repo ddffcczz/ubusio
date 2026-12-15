@@ -20,7 +20,7 @@ func TestCallStopsAtSecondReply(t *testing.T) {
 	go func() {
 		defer close(done)
 		inv := peer.recv()
-		for i := 0; i < 500; i++ {
+		for i := range 500 {
 			peer.replyData(inv, blobmsg.Table{{Name: "i", Value: int32(i)}})
 		}
 		peer.replyStatus(inv, StatusOK)
@@ -42,7 +42,7 @@ func TestCallManyLimits(t *testing.T) {
 	c := dialT(t, srv, WithReplyLimits(10, 0))
 	serve := func(n int, size int) {
 		inv := peer.recv()
-		for i := 0; i < n; i++ {
+		for range n {
 			peer.replyData(inv, blobmsg.Table{{Name: "s", Value: strings.Repeat("x", size)}})
 		}
 		peer.replyStatus(inv, StatusOK)
@@ -75,7 +75,7 @@ func TestNotifyWaitLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		s, err := subc.NewSubscriber(ctx, func(ctx context.Context, r *Request) error {
 			return r.Reply(map[string]any{"a": 1})
 		})
@@ -106,7 +106,7 @@ func TestMemoryBudget(t *testing.T) {
 	go func() {
 		inv := peer.recv()
 		chunk := strings.Repeat("x", 256<<10)
-		for i := 0; i < 8; i++ { // ~2 MiB, more than the budget
+		for range 8 { // ~2 MiB, more than the budget
 			peer.replyData(inv, blobmsg.Table{{Name: "s", Value: chunk}})
 		}
 		peer.replyStatus(inv, StatusOK)
@@ -153,7 +153,7 @@ func TestMemoryBudgetEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := map[string]any{"s": strings.Repeat("x", 200<<10)}
-	for i := 0; i < 12; i++ { // ~2.4 MiB queued behind a blocked handler
+	for range 12 { // ~2.4 MiB queued behind a blocked handler
 		if err := b.Send(ctx, "e", payload); err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +171,7 @@ func TestObjectsRespectReplyLimits(t *testing.T) {
 	srv := startServer(t)
 	ctx := ctxT(t)
 	reg := dialT(t, srv)
-	for i := 0; i < 30; i++ {
+	for i := range 30 {
 		if _, err := reg.AddObject(ctx, "list."+strings.Repeat("a", 5)+string(rune('a'+i%26))+string(rune('a'+i/26)), nil); err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +213,7 @@ func TestTooManyReplies(t *testing.T) {
 	c := dialT(t, srv, WithMemoryBudget(1))
 	go func() {
 		inv := peer.recv()
-		for i := 0; i < 6000; i++ {
+		for i := range 6000 {
 			peer.replyData(inv, blobmsg.Table{{Name: "i", Value: int32(i)}})
 		}
 		peer.replyStatus(inv, StatusOK)

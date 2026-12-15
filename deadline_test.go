@@ -42,11 +42,9 @@ func TestDefaultTimeoutSharedTimer(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			wantDefaultTimeout(t, hang)
-		}()
+		})
 		time.Sleep(testTimeout / 5)
 		peer.recv()
 	}
@@ -112,7 +110,7 @@ func TestDefaultTimeoutWaitingForSlot(t *testing.T) {
 	peer := newRawPeer(t, srv)
 	objID := peer.addObject("svc")
 	c := dialT(t, srv, WithRequestTimeout(testTimeout), WithMaxInflight(1))
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	first := make(chan error, 1)
 	go func() {
@@ -165,7 +163,7 @@ func TestWriteAfterBlockedWrite(t *testing.T) {
 	resume := srv.PauseRead()
 	big := blobmsg.Table{{Name: "s", Value: strings.Repeat("x", 900<<10)}}
 	res := make(chan error, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	go func() {
 		var err error

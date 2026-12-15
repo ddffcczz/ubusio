@@ -66,7 +66,7 @@ func TestStatsCounters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		b.Send(ctx, "e", nil)
 	}
 	waitFor(t, func() bool { return l.Dropped() > 0 })

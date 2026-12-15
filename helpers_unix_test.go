@@ -91,7 +91,7 @@ func blockWrites(t *testing.T, srv *fakeubusd.Server, c *Conn) (resume func(), d
 	errs := make(chan error, 4)
 	big := map[string]any{"s": strings.Repeat("x", 900<<10)}
 	ctx := ctxT(t)
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		go func() { errs <- c.Send(ctx, "big", big) }()
 	}
 	waitFor(t, func() bool { return len(c.sessionNow().wlock) == 1 })

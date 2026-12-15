@@ -106,10 +106,10 @@ func TestRemoveDuringRepair(t *testing.T) {
 	srv := startServer(t)
 	ctx := ctxT(t)
 	retry := make(chan struct{})
-	var once sync.Once
 	asked := make(chan struct{})
+	markAsked := sync.OnceFunc(func() { close(asked) })
 	c := dialT(t, srv, quickBackoff(), WithRestoreRetry(3, func(int) time.Duration {
-		once.Do(func() { close(asked) })
+		markAsked()
 		<-retry
 		return 0
 	}))

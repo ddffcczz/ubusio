@@ -152,7 +152,7 @@ func TestSingleReplyWakeups(t *testing.T) {
 	if _, err := call(ctxT(t)); !errors.Is(err, ErrMultipleReplies) || time.Since(start) > quick {
 		t.Fatal(err)
 	}
-	short, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	short, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 	if _, err := call(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
@@ -232,11 +232,11 @@ func TestBlockedWriteWithNothingSent(t *testing.T) {
 			t.Fatalf("%s: session lost", name)
 		}
 	}
-	canceled, cancel := context.WithCancel(context.Background())
+	canceled, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	time.AfterFunc(50*time.Millisecond, cancel)
 	check("cancel", context.Canceled, canceled, time.Time{})
-	short, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	short, cancelShort := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancelShort()
 	check("context deadline", context.DeadlineExceeded, short, time.Time{})
 	check("default timeout", context.DeadlineExceeded, context.Background(), time.Now().Add(50*time.Millisecond))

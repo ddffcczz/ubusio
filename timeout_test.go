@@ -19,7 +19,7 @@ func TestCancelStopsBufferedReplies(t *testing.T) {
 	sent := make(chan struct{})
 	go func() {
 		inv := peer.recv()
-		for i := 0; i < 200; i++ {
+		for i := range 200 {
 			peer.replyData(inv, blobmsg.Table{{Name: "i", Value: int32(i)}})
 		}
 		peer.replyStatus(inv, StatusOK)

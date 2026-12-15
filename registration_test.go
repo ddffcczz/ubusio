@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,7 +37,7 @@ func TestFailedRegistrationsLeaveNoQueues(t *testing.T) {
 	srv.SetNonRoot(true)
 	dead, cancel := context.WithCancel(ctx)
 	cancel()
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		if _, err := c.AddObject(ctx, "taken", nil, OnSubscribers(func(bool) {})); err == nil {
 			t.Fatal("AddObject")
 		}
@@ -49,7 +50,7 @@ func TestFailedRegistrationsLeaveNoQueues(t *testing.T) {
 	}
 	// Registrations without queued work are not known to the pool either.
 	srv.SetNonRoot(false)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if _, err := c.Listen(ctx, func(Event) {}, "y"); err != nil {
 			t.Fatal(err)
 		}
@@ -414,7 +415,7 @@ func TestIDClaim(t *testing.T) {
 	if _, ok := k.abandon(); ok {
 		t.Fatal("no id arrived")
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		c.objectIDArrived(s, k, 200)
 	}
 	waitFor(t, func() bool { return removals() > 0 })
@@ -477,7 +478,7 @@ func TestLateAddObjectFlood(t *testing.T) {
 	}
 	defer pw.Close()
 	before := runtime.NumGoroutine()
-	for i := 0; i < 10000; i++ {
+	for i := range 10000 {
 		m := &message{header: header{typ: msgData, seq: seq}}
 		m.attrs.has[attrObjID], m.attrs.objID = true, 999999
 		if i == 0 {
@@ -502,7 +503,7 @@ func TestAbandonedAddObjectRace(t *testing.T) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var paths []string
-	for g := 0; g < 4; g++ {
+	for g := range 4 {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
@@ -547,12 +548,7 @@ func TestAbandonedAddObjectRace(t *testing.T) {
 		panic("deadlock")
 	}
 	waitFor(t, func() bool {
-		for _, p := range paths {
-			if srv.HasPath(p) {
-				return false
-			}
-		}
-		return true
+		return !slices.ContainsFunc(paths, srv.HasPath)
 	})
 }
 

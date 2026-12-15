@@ -181,7 +181,7 @@ func TestMonitorMissedAndDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	big := strings.Repeat("x", 100)
-	for i := 0; i < 400; i++ {
+	for range 400 {
 		other.Send(ctx, "flood", blobmsg.Table{{Name: "s", Value: big}})
 	}
 	close(block)
@@ -224,7 +224,7 @@ func TestMonitorBudgetReturned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 300; i++ {
+	for range 300 {
 		other.Send(ctx, "x", nil)
 	}
 	waitFor(t, func() bool { return mon.Dropped() > 0 })
@@ -254,12 +254,12 @@ func TestMonitorFloodLeavesBudgetForCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	big := map[string]any{"s": strings.Repeat("x", 900<<10)}
-	for i := 0; i < 12; i++ {
+	for range 12 {
 		if err := other.Send(ctx, "big", big); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		if _, err := mc.Call(ctx, "svc", "m", nil); err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
@@ -295,7 +295,7 @@ func TestMonitorRemovedAfterFailedAdd(t *testing.T) {
 	srv := startServer(t)
 	mc := dialT(t, srv)
 	srv.SetMonitorReplyDelay(300 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	if _, err := mc.Monitor(ctx, func(MonitorEvent) {}); err == nil {
 		t.Fatal("expected a timeout")
@@ -473,7 +473,7 @@ func TestMonitorSequenceGaps(t *testing.T) {
 	if mon.Missed() != 3 {
 		t.Fatalf("missed %d", mon.Missed())
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		// The first report may be the daemon's reply to the registration.
 		if ev := collect(events, func(ev MonitorEvent) bool { return ev.Client == 9 }); ev.Type != MessagePing || !ev.ToClient {
 			t.Fatalf("%+v", ev)

@@ -36,10 +36,10 @@ func TestConnCloseReleasesQueuedWork(t *testing.T) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		go other.Call(cctx, "svc", "m", map[string]any{"s": big})
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		other.Send(ctx, "ev.x", map[string]any{"s": big})
 	}
 	settle()
@@ -124,7 +124,7 @@ func TestReceiverCloseContract(t *testing.T) {
 			block := make(chan struct{})
 			var runs atomic.Int32
 			closeFn, produce := tc.setup(t, c, other, started, block, &runs)
-			for i := 0; i < 8; i++ {
+			for range 8 {
 				produce()
 			}
 			<-started

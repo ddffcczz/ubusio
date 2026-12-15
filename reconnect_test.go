@@ -160,7 +160,7 @@ func TestRequestsWaitForReconnect(t *testing.T) {
 	// Without a server, requests end with their context.
 	n.Close()
 	waitFor(t, func() bool { return c.ID() == 0 })
-	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	if _, err := c.Objects(short, ""); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got %v", err)
@@ -298,7 +298,7 @@ func TestReconnectLoopSurvivesRepeatedLoss(t *testing.T) {
 	}
 	// A pure server makes no requests: only the background loop can
 	// bring it back, every time.
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		srv.Close()
 		var err error
 		if srv, err = fakeubusd.Listen(path); err != nil {
@@ -314,15 +314,13 @@ func TestWithReconnectOptionSharedByConcurrentConns(t *testing.T) {
 	option := WithReconnect(nil)
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			c := newConn([]Option{option, WithLazyConnect()})
 			defer c.Close()
 			if c.opts.reconnect == nil {
 				t.Error("default backoff not set")
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -345,7 +343,7 @@ func TestLazyConnectCallerLeavesSlowRestore(t *testing.T) {
 	srv.SetMonitorReplyDelay(time.Second)
 
 	const deadline = 150 * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
 	defer cancel()
 	start := time.Now()
 	_, err = c.Lookup(ctx, "x")

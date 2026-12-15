@@ -204,7 +204,7 @@ func TestNotifyAfterReconnectUsesNewID(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer n.Close()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		r := <-done
 		if r.err != nil {
 			t.Fatalf("notify after reconnect: %v", r.err)

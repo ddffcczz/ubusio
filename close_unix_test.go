@@ -37,7 +37,7 @@ func TestCloseInterruptsBlockedIO(t *testing.T) {
 		defer resume()
 		within(t, quick, "Close", func() { c.Close() })
 		succeeded := 0
-		for i := 0; i < 4; i++ {
+		for range 4 {
 			switch err := recvErr(t, errChan(errs), "writer"); {
 			case err == nil:
 				succeeded++
@@ -420,8 +420,8 @@ func TestForcedCloseDoesNotStopHandlers(t *testing.T) {
 			other := dialT(t, srv)
 			c := dialT(t, srv, WithHandlerWorkers(8, 64))
 			release := make(chan struct{})
-			var once sync.Once
-			defer once.Do(func() { close(release) })
+			releaseHandlers := sync.OnceFunc(func() { close(release) })
+			defer releaseHandlers()
 			started := make(chan string, 16)
 			var effects atomic.Int32
 			var methodCtx atomic.Value
@@ -458,7 +458,7 @@ func TestForcedCloseDoesNotStopHandlers(t *testing.T) {
 			if err := src.Notify(ctxT(t), "n", nil); err != nil {
 				t.Fatal(err)
 			}
-			for i := 0; i < 3; i++ {
+			for range 3 {
 				select {
 				case <-started:
 				case <-time.After(quick):
@@ -482,7 +482,7 @@ func TestForcedCloseDoesNotStopHandlers(t *testing.T) {
 			if methodCtx.Load().(context.Context).Err() == nil {
 				t.Error("method context not cancelled")
 			}
-			once.Do(func() { close(release) })
+			releaseHandlers()
 			waitFor(t, func() bool { return effects.Load() == 3 })
 			expectNoLeakedGoroutines(t)
 		})

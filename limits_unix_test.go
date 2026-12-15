@@ -25,7 +25,7 @@ func TestDroppedRepliesExact(t *testing.T) {
 				defer s.out.mu.Unlock()
 				return s.out.frames == 0 // taken by the writer
 			})
-			for i := 0; i < outboxLimit+44; i++ {
+			for range outboxLimit + 44 {
 				s.sendReply(f)
 			}
 			if got := c.Stats().DroppedReplies; got != 44 {

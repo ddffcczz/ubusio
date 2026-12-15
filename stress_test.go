@@ -62,7 +62,7 @@ func stressRound(t *testing.T, seed int64) {
 	srv := startServer(t)
 	path := srv.Path()
 	defer func() { srv.Close() }()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	opts := []Option{WithSocketPath(path), WithHandlerWorkers(1+rng.Intn(3), 1+rng.Intn(8)), WithRequestTimeout(2 * time.Second)}
 	switch rng.Intn(3) {
@@ -110,10 +110,9 @@ func stressRound(t *testing.T, seed int64) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	run := func(fn func()) {
-		wg.Add(1)
-		go func() { defer wg.Done(); fn() }()
+		wg.Go(fn)
 	}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		run(func() {
 			for {
 				select {
@@ -148,7 +147,7 @@ func stressRound(t *testing.T, seed int64) {
 		})
 	}
 	actions := 1 + rng.Intn(5)
-	for i := 0; i < actions; i++ {
+	for range actions {
 		kind, delay, deadline := rng.Intn(5), pause(30), time.Millisecond+pause(100)
 		run(func() {
 			time.Sleep(delay)
@@ -156,7 +155,7 @@ func stressRound(t *testing.T, seed int64) {
 			case 0:
 				c.Close()
 			case 1, 2:
-				sctx, cancel := context.WithTimeout(context.Background(), deadline)
+				sctx, cancel := context.WithTimeout(t.Context(), deadline)
 				defer cancel()
 				err := c.Shutdown(sctx)
 				if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrShutdownAborted) {
@@ -243,7 +242,7 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 	micro := func(max int) time.Duration { return time.Duration(rng.Intn(max)) * time.Microsecond }
 	srv := startServer(t)
 	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	workers := 1 + rng.Intn(4)
@@ -252,8 +251,8 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 		hangOneIn = 2 + rng.Intn(20)
 	}
 	release := make(chan struct{})
-	var released sync.Once
-	defer released.Do(func() { close(release) })
+	releaseHandlers := sync.OnceFunc(func() { close(release) })
+	defer releaseHandlers()
 
 	var returned atomic.Bool // some Close or forced Shutdown returned
 	var begins, lateBegins atomic.Int32
@@ -297,8 +296,7 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 		enter()
 		if id%5 == 0 {
 			r.Defer()
-			completers.Add(1)
-			go func() { defer completers.Done(); r.Complete(nil) }()
+			completers.Go(func() { r.Complete(nil) })
 		}
 		return nil
 	}}})
@@ -337,10 +335,8 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 	results := map[int64]error{}
 	var next atomic.Int32
 	id := obj.ID()
-	for i := 0; i < 6; i++ {
-		load.Add(1)
-		go func() {
-			defer load.Done()
+	for range 6 {
+		load.Go(func() {
 			for {
 				select {
 				case <-stop:
@@ -366,7 +362,7 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 					time.Sleep(100 * time.Microsecond)
 				}
 			}
-		}()
+		})
 	}
 
 	type shutdown struct {
@@ -382,9 +378,7 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 		if hangOneIn == 0 && rng.Intn(2) == 0 {
 			deadline = 10 * time.Second // lets the drain finish
 		}
-		forceWG.Add(1)
-		go func() {
-			defer forceWG.Done()
+		forceWG.Go(func() {
 			time.Sleep(delay)
 			sctx, cancel := context.WithTimeout(context.WithValue(context.Background(), lifeKey{}, &s.state), deadline)
 			defer cancel()
@@ -392,21 +386,19 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 			if s.err != nil {
 				returned.Store(true)
 			}
-		}()
+		})
 	}
 	closes := rng.Intn(3)
 	if hangOneIn == 0 && rng.Intn(2) == 0 {
 		closes = 0
 	}
-	for i := 0; i < closes; i++ {
+	for range closes {
 		delay := micro(20000)
-		forceWG.Add(1)
-		go func() {
-			defer forceWG.Done()
+		forceWG.Go(func() {
 			time.Sleep(delay)
 			c.Close()
 			returned.Store(true)
-		}()
+		})
 	}
 	// Neither Close nor a Shutdown past its deadline waits for handlers,
 	// which may all be hanging here.
@@ -493,7 +485,7 @@ func transitionRound(t *testing.T, seed int64, total *transitionTotals) {
 	}
 	total.lateBegins += int(lateBegins.Load())
 
-	released.Do(func() { close(release) })
+	releaseHandlers()
 	// Handlers start the completers: wait for the workers to be gone first,
 	// then no Add can race with the Wait.
 	expectNoLeakedGoroutines(t)

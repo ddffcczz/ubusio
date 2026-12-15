@@ -23,7 +23,7 @@ func libraryGoroutines() []string {
 	_, self, _, _ := runtime.Caller(0)
 	re := regexp.MustCompile(`(?m)^\s+` + regexp.QuoteMeta(path.Dir(self)) + `/([a-z_0-9]+)\.go:\d+`)
 	var out []string
-	for _, g := range strings.Split(string(buf), "\n\n") {
+	for g := range strings.SplitSeq(string(buf), "\n\n") {
 		if strings.Contains(g, "runtime.Stack") {
 			continue
 		}
@@ -135,7 +135,7 @@ func TestCloseShutdownConcurrent(t *testing.T) {
 	c.Listen(ctx, func(Event) {}, "ev.*")
 	var wg sync.WaitGroup
 	errs := make(chan error, 40)
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		wg.Add(2)
 		go func() { defer wg.Done(); c.Close() }()
 		go func() {
@@ -396,10 +396,10 @@ func TestShutdownConcurrentSameResult(t *testing.T) {
 	go caller.Call(ctx, "svc", "m", nil)
 	<-started
 	errs := make(chan error, 2)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() { errs <- server.Shutdown(ctx) }()
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
@@ -464,7 +464,7 @@ func TestObjectCloseDiscardsQueuedCalls(t *testing.T) {
 	args := map[string]any{"s": strings.Repeat("x", 10<<10)}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		go func() { _, err := caller.CallID(cctx, id, "m", args); results <- err }()
 	}
 	<-started
@@ -474,7 +474,7 @@ func TestObjectCloseDiscardsQueuedCalls(t *testing.T) {
 		t.Fatalf("%d bytes still buffered", got)
 	}
 	// The queued calls are refused while the first one still runs.
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		if err := <-results; !errors.Is(err, StatusNotFound) {
 			t.Fatalf("queued call: %v", err)
 		}

@@ -22,7 +22,7 @@ import (
 func TestAdmissionGateConcurrent(t *testing.T) {
 	rounds := 20
 	var totalRan, totalRefused, totalOut int
-	for round := 0; round < rounds; round++ {
+	for round := range rounds {
 		srv := startServer(t)
 		dep := dialT(t, srv)
 		var depSeen sync.Map
@@ -99,9 +99,9 @@ func TestAdmissionGateConcurrent(t *testing.T) {
 				}
 			}
 		}
-		for i := 0; i < 4; i++ {
+		for range 4 {
 			caller := dialT(t, srv)
-			for j := 0; j < 4; j++ {
+			for range 4 {
 				wg.Add(1)
 				go load(in, func(ctx context.Context, id int64) error {
 					_, err := caller.CallID(ctx, objID, "m", blobmsg.Table{{Name: "id", Value: int32(id)}})
@@ -208,7 +208,7 @@ func TestShutdownCompletesQueuedWork(t *testing.T) {
 	for _, m := range []string{"m", "m", "m", "m", "d"} {
 		go func() { _, err := other.Call(ctx, "svc", m, nil); results <- err }()
 	}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if err := other.Send(ctx, "e", nil); err != nil {
 			t.Fatal(err)
 		}
@@ -239,7 +239,7 @@ func TestShutdownCompletesQueuedWork(t *testing.T) {
 	if err := recvErr(t, res, "Shutdown"); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		if err := recvErr(t, results, "call"); err != nil {
 			t.Error(err)
 		}
@@ -379,22 +379,20 @@ func TestDrainRoundTripIsBounded(t *testing.T) {
 // Admission is one step: once the gate is closed and the work found done,
 // nothing more is admitted, however the two race.
 func TestTrackerGateAtomic(t *testing.T) {
-	for round := 0; round < 2000; round++ {
+	for round := range 2000 {
 		var tr tracker
 		var wg sync.WaitGroup
 		var admitted atomic.Int64
 		start := make(chan struct{})
-		for i := 0; i < 4; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range 4 {
+			wg.Go(func() {
 				<-start
 				for tr.tryAdd() {
 					admitted.Add(1)
 					tr.done()
 					runtime.Gosched()
 				}
-			}()
+			})
 		}
 		close(start)
 		runtime.Gosched()
@@ -403,7 +401,7 @@ func TestTrackerGateAtomic(t *testing.T) {
 			runtime.Gosched()
 		}
 		// Idle and closed: it must stay idle.
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			if !tr.idle() {
 				t.Fatalf("round %d: work admitted after the gate was closed and the tracker idle", round)
 			}

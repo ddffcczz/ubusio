@@ -93,7 +93,7 @@ func TestOwnDeadlineWaitingForReconnect(t *testing.T) {
 	_, ops, _ := lostLink(t, WithRequestTimeout(50*time.Millisecond))
 	for _, op := range ops {
 		t.Run(op.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 			defer cancel()
 			start := time.Now()
 			err := op.run(ctx)
@@ -229,7 +229,7 @@ func TestContextInterruptsWrite(t *testing.T) {
 	c := dialT(t, srv, WithWriteTimeout(0))
 	resume := srv.PauseRead()
 	defer resume()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	res := make(chan error, 1)
 	big := blobmsg.Table{{Name: "s", Value: strings.Repeat("x", 900<<10)}}

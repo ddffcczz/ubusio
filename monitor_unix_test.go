@@ -16,7 +16,7 @@ import (
 func TestMonitorRetryAfterAmbiguousAdd(t *testing.T) {
 	srv := startServer(t)
 	ctx := ctxT(t)
-	for i := 0; i < 30; i++ {
+	for i := range 30 {
 		c := dialT(t, srv)
 		_, release := srv.Hold("add")
 		short, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
@@ -68,7 +68,7 @@ func TestMonitorAfterCloseInProgress(t *testing.T) {
 	if n := srv.MonitorCount(); n != 1 {
 		t.Fatalf("%d monitors", n)
 	}
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		c2 := dialT(t, srv)
 		a, err := c2.Monitor(ctx, func(MonitorEvent) {})
 		if err != nil {

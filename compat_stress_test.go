@@ -141,9 +141,7 @@ func soakRound(t *testing.T, b *bench, rng *rand.Rand, restart bool, total *soak
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for w := range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				select {
 				case <-stop:
@@ -178,7 +176,7 @@ func soakRound(t *testing.T, b *bench, rng *rand.Rand, restart bool, total *soak
 					return
 				}
 			}
-		}()
+		})
 	}
 	pause := func() { time.Sleep(time.Duration(20+rng.Intn(80)) * time.Millisecond) }
 	pause()
@@ -201,7 +199,7 @@ func soakRound(t *testing.T, b *bench, rng *rand.Rand, restart bool, total *soak
 	if rng.Intn(3) == 0 {
 		srv.Close()
 	} else {
-		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		sctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(sctx); err != nil {
 			t.Errorf("Shutdown: %v", err)

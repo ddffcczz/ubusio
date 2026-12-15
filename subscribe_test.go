@@ -195,7 +195,7 @@ func TestConcurrentSubscribeSameTarget(t *testing.T) {
 			seen, release := hold("subscribe")
 			first := start(func() error { return k.subscribe(ctxT(t), f) })
 			await(t, seen, "subscribe")
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
 			if err := k.subscribe(ctx, f); !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("impatient call: %v", err)
@@ -503,7 +503,7 @@ func TestSubscribeWaitingForWatcher(t *testing.T) {
 	seen, release := srv.Hold("register")
 	first := start(func() error { return s.Watch(ctxT(t), "a") })
 	await(t, seen, "register")
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	second := start(func() error { return s.Watch(ctx, "b") })
 	if err := recvErr(t, second, "second Watch"); !errors.Is(err, context.DeadlineExceeded) {
