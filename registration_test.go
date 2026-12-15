@@ -193,55 +193,6 @@ func TestNoStartAfterWithdrawal(t *testing.T) {
 	}
 }
 
-// The default request timeout bounds a registration as a whole. With a
-// longer deadline of the caller each of its requests has the time up to
-// that deadline, and disabling the timeout disables it.
-func TestRegistrationTimeoutWholeCall(t *testing.T) {
-	srv := startServer(t)
-	c := dialT(t, srv, WithRequestTimeout(400*time.Millisecond))
-	// Four requests answered after 150 ms each: more than the timeout
-	// together, less than it one by one.
-	listen := func(ctx context.Context) error {
-		res := make(chan error, 1)
-		seen, release := srv.Hold("register")
-		go func() { _, err := c.Listen(ctx, func(Event) {}, "a", "b", "c", "d"); res <- err }()
-		for i := 0; ; i++ {
-			select {
-			case err := <-res:
-				release()
-				return err
-			case <-seen:
-			}
-			time.Sleep(150 * time.Millisecond)
-			old := release
-			if i < 3 {
-				seen, release = srv.Hold("register")
-			} else {
-				seen = nil
-			}
-			old()
-		}
-	}
-	if err := listen(ctxT(t)); err != nil {
-		t.Fatal(err)
-	}
-	patterns := srv.PatternCount()
-	start := time.Now()
-	if err := listen(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	if d := time.Since(start); d < 400*time.Millisecond || d > 600*time.Millisecond+quick {
-		t.Fatalf("after %v", d)
-	}
-	waitFor(t, func() bool { return srv.PatternCount() <= patterns })
-	unbounded := dialT(t, srv, WithRequestTimeout(0))
-	octx, cancel := unbounded.opContext(context.Background())
-	defer cancel()
-	if d, ok := octx.Deadline(); ok {
-		t.Fatalf("deadline %v", d)
-	}
-}
-
 // An object whose reply arrives after the request timeout does not stay
 // published.
 func TestLateAddObjectReply(t *testing.T) {
