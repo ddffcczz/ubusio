@@ -302,3 +302,13 @@ func dialPipeT(t testing.TB, n *pipeNet, opts ...Option) *Conn {
 	t.Cleanup(func() { c.Close() })
 	return c
 }
+
+// stall stops the daemon from reading c's next messages. The read already
+// waiting takes one more message, which a lookup provides.
+func stall(t testing.TB, srv *fakeubusd.Server, c *Conn) (resume func()) {
+	t.Helper()
+	resume = srv.PauseRead()
+	t.Cleanup(resume)
+	c.Lookup(ctxT(t), "none")
+	return resume
+}

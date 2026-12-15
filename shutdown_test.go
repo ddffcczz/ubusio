@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -419,22 +420,25 @@ func TestCloseDuringReconnect(t *testing.T) {
 
 // Close while registrations are being restored aborts the restore.
 func TestCloseDuringRestore(t *testing.T) {
-	srv := startServer(t)
-	reconnected := make(chan struct{}, 1)
-	c := dialT(t, srv, WithReconnect(ExponentialBackoff(10*time.Millisecond, 50*time.Millisecond)),
-		OnReconnect(func(*Conn, error) { reconnected <- struct{}{} }))
-	if _, err := c.Monitor(ctxT(t), func(MonitorEvent) {}); err != nil {
-		t.Fatal(err)
-	}
-	srv = restart(t, srv)
-	srv.SetMonitorReplyDelay(2 * time.Second) // restoring the monitor takes long
-	time.Sleep(300 * time.Millisecond)        // the restore is under way
-	start := time.Now()
-	within(t, 3*time.Second, "Close during restore", func() { c.Close() })
-	if time.Since(start) > time.Second {
-		t.Fatalf("Close waited %v for the restore", time.Since(start))
-	}
-	expectNoLeakedGoroutines(t)
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		reconnected := make(chan struct{}, 1)
+		c := dialPipeT(t, n, WithReconnect(ExponentialBackoff(10*time.Millisecond, 50*time.Millisecond)),
+			OnReconnect(func(*Conn, error) { reconnected <- struct{}{} }))
+		if _, err := c.Monitor(ctxT(t), func(MonitorEvent) {}); err != nil {
+			t.Fatal(err)
+		}
+		n.stopServer()
+		synctest.Wait()                                       // the connection waits for its next attempt
+		n.startServer().SetMonitorReplyDelay(2 * time.Second) // restoring the monitor takes long
+		time.Sleep(300 * time.Millisecond)                    // the restore is under way
+		start := time.Now()
+		within(t, 3*time.Second, "Close during restore", func() { c.Close() })
+		if time.Since(start) > time.Second {
+			t.Fatalf("Close waited %v for the restore", time.Since(start))
+		}
+		expectNoLeakedGoroutines(t)
+	})
 }
 
 // Object.Close discards calls that have not started and refuses them; no

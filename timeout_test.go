@@ -3,7 +3,9 @@ package ubusio
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -54,5 +56,207 @@ func TestCancelStopsBufferedReplies(t *testing.T) {
 	got, err := c.CallIDMany(short, objID, "m", nil)
 	if !errors.Is(err, context.DeadlineExceeded) || len(got) != 1 {
 		t.Fatalf("partial CallMany: %d replies, %v", len(got), err)
+	}
+}
+
+type publicOp struct {
+	name string
+	run  func(ctx context.Context) error
+}
+
+// registrationOps are the public operations that create something on c.
+func registrationOps(c *Conn) []publicOp {
+	return []publicOp{
+		{"AddObject", func(ctx context.Context) error { _, err := c.AddObject(ctx, "new", nil); return err }},
+		{"Listen", func(ctx context.Context) error { _, err := c.Listen(ctx, func(Event) {}, "x"); return err }},
+		{"Monitor", func(ctx context.Context) error { _, err := c.Monitor(ctx, func(MonitorEvent) {}); return err }},
+		{"NewSubscriber", func(ctx context.Context) error { _, err := c.NewSubscriber(ctx, noopHandler); return err }},
+		{"Conn.Subscribe", func(ctx context.Context) error { _, err := c.Subscribe(ctx, "src", noopHandler); return err }},
+	}
+}
+
+// usedOps adds the operations on an object and a subscriber that exist
+// already.
+func usedOps(t *testing.T, c *Conn) []publicOp {
+	t.Helper()
+	obj, err := c.AddObject(ctxT(t), "own", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.NewSubscriber(ctxT(t), noopHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Watch(ctxT(t), "absent"); err != nil {
+		t.Fatal(err)
+	}
+	return allOps(c, obj, s)
+}
+
+func allOps(c *Conn, obj *Object, s *Subscriber) []publicOp {
+	return append(registrationOps(c),
+		publicOp{"Notify", func(ctx context.Context) error { return obj.Notify(ctx, "n", nil) }},
+		publicOp{"NotifyWait", func(ctx context.Context) error { _, err := obj.NotifyWait(ctx, "n", nil); return err }},
+		publicOp{"Watch", func(ctx context.Context) error { return s.Watch(ctx, "other") }},
+		publicOp{"Subscriber.Subscribe", func(ctx context.Context) error { return s.Subscribe(ctx, "src") }},
+		publicOp{"SubscribeID", func(ctx context.Context) error { return s.SubscribeID(ctx, 12345) }},
+	)
+}
+
+func opNames(ops []publicOp) []string {
+	names := make([]string, len(ops))
+	for i, op := range ops {
+		names[i] = op.name
+	}
+	return names
+}
+
+// runEachOp runs f for every operation in a subtest of its own, in a
+// bubble of its own with the operations newOps makes there: a bubble
+// cannot hold subtests.
+func runEachOp(t *testing.T, names []string, newOps func(t *testing.T) []publicOp, f func(t *testing.T, op publicOp)) {
+	for i, name := range names {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { f(t, newOps(t)[i]) })
+		})
+	}
+}
+
+// lostLink returns a connection whose ubusd went away, with operations on
+// it, and the network to bring ubusd back on.
+func lostLink(t *testing.T, opts ...Option) (*Conn, []publicOp, *pipeNet) {
+	t.Helper()
+	n := newPipeNet(t)
+	c := dialPipeT(t, n, append(opts, quickBackoff())...)
+	ops := usedOps(t, c)
+	n.stopServer()
+	synctest.Wait()
+	if c.ID() != 0 {
+		t.Fatal("connection did not notice the loss of ubusd")
+	}
+	return c, ops, n
+}
+
+// silentDial connects to a peer that never greets.
+func silentDial(t *testing.T) func(context.Context) (net.Conn, error) {
+	return func(context.Context) (net.Conn, error) {
+		nc, peer := net.Pipe()
+		t.Cleanup(func() { peer.Close() })
+		return nc, nil
+	}
+}
+
+// The default request timeout bounds the wait for a new connection in
+// every operation.
+func TestDefaultTimeoutWaitingForReconnect(t *testing.T) {
+	newOps := func(t *testing.T) []publicOp {
+		_, ops, _ := lostLink(t, WithRequestTimeout(testTimeout))
+		return ops
+	}
+	runEachOp(t, opNames(allOps(nil, nil, nil)), newOps, func(t *testing.T, op publicOp) {
+		wantDefaultTimeout(t, func() error { return op.run(context.Background()) })
+	})
+}
+
+func TestDefaultTimeoutWaitingForLazyConnect(t *testing.T) {
+	newOps := func(t *testing.T) []publicOp {
+		c, err := Dial(ctxT(t), withDial(silentDial(t)), WithLazyConnect(), WithRequestTimeout(testTimeout))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return registrationOps(c)
+	}
+	runEachOp(t, opNames(registrationOps(nil)), newOps, func(t *testing.T, op publicOp) {
+		wantDefaultTimeout(t, func() error { return op.run(context.Background()) })
+	})
+}
+
+// A caller's own deadline replaces the default timeout also while there is
+// no connection.
+func TestOwnDeadlineWaitingForReconnect(t *testing.T) {
+	newOps := func(t *testing.T) []publicOp {
+		_, ops, _ := lostLink(t, WithRequestTimeout(50*time.Millisecond))
+		return ops
+	}
+	runEachOp(t, opNames(allOps(nil, nil, nil)), newOps, func(t *testing.T, op publicOp) {
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := op.run(ctx)
+		if d := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || d < 200*time.Millisecond {
+			t.Fatalf("got %v after %v", err, d)
+		}
+	})
+}
+
+// With the default timeout disabled the operations wait for the
+// connection.
+func TestNoTimeoutWaitingForReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, ops, n := lostLink(t, WithRequestTimeout(0))
+		res := make([]<-chan error, len(ops))
+		for i, op := range ops {
+			res[i] = start(func() error { return op.run(context.Background()) })
+		}
+		time.Sleep(testTimeout)
+		for i, op := range ops {
+			pending(t, res[i], op.name)
+		}
+		n.startServer()
+		for i, op := range ops {
+			// What they answer depends on the order they run in.
+			recvErr(t, res[i], op.name)
+		}
+	})
+}
+
+// The default request timeout bounds the wait for the registration lock,
+// which a restore holds.
+func TestDefaultTimeoutWaitingForRestore(t *testing.T) {
+	newOps := func(t *testing.T) []publicOp {
+		c := dialPipeT(t, newPipeNet(t), WithRequestTimeout(testTimeout))
+		ops := usedOps(t, c)
+		if err := c.regSem.Lock(ctxT(t)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.regSem.Unlock)
+		return ops
+	}
+	runEachOp(t, opNames(allOps(nil, nil, nil)), newOps, func(t *testing.T, op publicOp) {
+		wantDefaultTimeout(t, func() error { return op.run(context.Background()) })
+	})
+}
+
+// The stages of an operation share one default timeout.
+func TestDefaultTimeoutNotResetBetweenStages(t *testing.T) {
+	const total = time.Second
+	for _, name := range []string{"AddObject", "Listen", "NewSubscriber", "Conn.Subscribe", "NotifyWait", "Subscriber.Subscribe", "SubscribeID"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newPipeNet(t)
+				c := dialPipeT(t, n, WithRequestTimeout(total))
+				var run func(context.Context) error
+				for _, op := range usedOps(t, c) {
+					if op.name == name {
+						run = op.run
+					}
+				}
+				// ubusd answers nothing more, and the first stage takes
+				// most of the time.
+				stall(t, n.server(), c)
+				if err := c.regSem.Lock(ctxT(t)); err != nil {
+					t.Fatal(err)
+				}
+				begin := time.Now()
+				res := start(func() error { return run(context.Background()) })
+				time.Sleep(total * 7 / 10)
+				c.regSem.Unlock()
+				err := recvErr(t, res, name)
+				if d := time.Since(begin); !errors.Is(err, context.DeadlineExceeded) || d < total || d > total*3/2 {
+					t.Fatalf("got %v after %v", err, d)
+				}
+			})
+		})
 	}
 }

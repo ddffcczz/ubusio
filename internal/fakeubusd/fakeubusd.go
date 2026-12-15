@@ -792,7 +792,11 @@ func (s *Server) invoke(c *client, seq uint16, peer uint32, a map[uint8][]byte, 
 			s.setMonitor(c, method == "add")
 			st = 0
 			if d := s.monitorDelay.Load(); d > 0 {
+				// Not under s.mu: a goroutine waiting for it is not durably
+				// blocked, so inside a synctest bubble the time would stop.
+				s.mu.Unlock()
 				time.Sleep(time.Duration(d))
+				s.mu.Lock()
 			}
 		}
 		s.answer(method, func() { status(c, seq, peer, uint32(st)) })

@@ -137,16 +137,6 @@ func restartRefusing(t *testing.T, srv *fakeubusd.Server) (n *fakeubusd.Server, 
 	return n, func() { n.SetRefuse(false) }
 }
 
-// stall stops the daemon from reading c's next messages. The read already
-// waiting takes one more message, which a lookup provides.
-func stall(t testing.TB, srv *fakeubusd.Server, c *Conn) (resume func()) {
-	t.Helper()
-	resume = srv.PauseRead()
-	t.Cleanup(resume)
-	c.Lookup(ctxT(t), "none")
-	return resume
-}
-
 // transitionHang is where a user handler of these tests hangs, so that its
 // goroutine can be told from the library's own.
 //
