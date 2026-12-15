@@ -294,6 +294,18 @@ func (n *pipeNet) restartRefusing() (srv *fakeubusd.Server, admit func()) {
 	return srv, func() { srv.SetRefuse(false) }
 }
 
+// restartWithSquatter is restart with another client publishing path
+// before the clients of the old ubusd come back.
+func (n *pipeNet) restartWithSquatter(t testing.TB, path string) (srv *fakeubusd.Server, squatter *Conn) {
+	t.Helper()
+	srv = n.restart()
+	squatter = dialPipeT(t, n)
+	if _, err := squatter.AddObject(ctxT(t), path, nil); err != nil {
+		t.Fatal(err)
+	}
+	return srv, squatter
+}
+
 // stopServer takes ubusd down: its clients are disconnected and dialing
 // is refused until startServer.
 func (n *pipeNet) stopServer() {
