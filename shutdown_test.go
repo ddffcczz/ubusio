@@ -552,7 +552,6 @@ func TestDrainRoundTripIsBounded(t *testing.T) {
 func TestShutdownDeadlineWithHungRestore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
-		srv := n.server()
 		ctx := ctxT(t)
 		c := dialPipeT(t, n, WithReconnect(func(int) time.Duration { return 100 * time.Millisecond }))
 		other := dialPipeT(t, n)
@@ -562,7 +561,7 @@ func TestShutdownDeadlineWithHungRestore(t *testing.T) {
 		}
 		go other.Call(ctx, "svc", "m", nil)
 		await(t, started, "handler")
-		srv = n.restart()
+		srv := n.restart()
 		seen, release := srv.Hold("add")
 		defer release()
 		await(t, seen, "restore of the monitor")
@@ -712,10 +711,9 @@ func TestShutdownOtherConnFromHandler(t *testing.T) {
 func TestNoDialsAfterShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
-		srv := n.server()
 		ctx := ctxT(t)
 		c := dialPipeT(t, n, WithReconnect(func(int) time.Duration { return 20 * time.Millisecond }))
-		srv, _ = n.restartRefusing()
+		srv, _ := n.restartRefusing()
 		waitFor(t, func() bool { return c.ID() == 0 && srv.DialCount() >= 2 })
 		pending := make(chan error, 1)
 		go func() { _, err := c.Lookup(ctx, "x"); pending <- err }()
@@ -1162,7 +1160,6 @@ func TestShutdownFlushesOwedReplies(t *testing.T) {
 func TestShutdownDuringMonitorRestore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
-		srv := n.server()
 		c := dialPipeT(t, n, quickBackoff())
 		if _, err := c.Monitor(ctxT(t), func(MonitorEvent) {}); err != nil {
 			t.Fatal(err)

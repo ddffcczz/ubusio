@@ -13,15 +13,6 @@ import (
 	"github.com/ddffcczz/ubusio/internal/fakeubusd"
 )
 
-// refusingServer restarts srv as a daemon that accepts and drops every
-// connection.
-func refusingServer(t *testing.T, srv *fakeubusd.Server) *fakeubusd.Server {
-	t.Helper()
-	n := restart(t, srv)
-	n.SetRefuse(true)
-	return n
-}
-
 // blockWrites fills the socket of c to a daemon that stopped reading, so
 // that writes block.
 func blockWrites(t *testing.T, srv *fakeubusd.Server, c *Conn) (resume func(), done <-chan error) {
@@ -72,12 +63,4 @@ func silentServer(t *testing.T) string {
 		}
 	})
 	return path
-}
-
-// restartRefusing restarts ubusd without letting clients back in, so that
-// the test can prepare the new daemon first.
-func restartRefusing(t *testing.T, srv *fakeubusd.Server) (n *fakeubusd.Server, admit func()) {
-	t.Helper()
-	n = refusingServer(t, srv)
-	return n, func() { n.SetRefuse(false) }
 }

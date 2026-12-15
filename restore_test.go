@@ -8,36 +8,15 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/ddffcczz/ubusio/internal/fakeubusd"
 )
 
 func fastRestore(attempts int) Option {
 	return WithRestoreRetry(attempts, func(int) time.Duration { return 20 * time.Millisecond })
 }
 
-// restartWithSquatter restarts ubusd and lets another client publish
-// path before c reconnects.
-func restartWithSquatter(t *testing.T, srv *fakeubusd.Server, path string) (*fakeubusd.Server, *Conn) {
-	t.Helper()
-	p := srv.Path()
-	srv.Close()
-	n, err := fakeubusd.Listen(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(n.Close)
-	squatter := dialT(t, n)
-	if _, err := squatter.AddObject(ctxT(t), path, nil); err != nil {
-		t.Fatal(err)
-	}
-	return n, squatter
-}
-
 func TestPartialRestoreRetried(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
-		srv := n.server()
 		reconnected := make(chan error, 2)
 		c := dialPipeT(t, n,
 			WithReconnect(func(int) time.Duration { return 100 * time.Millisecond }),
@@ -104,7 +83,6 @@ func TestPartialRestoreGivesUp(t *testing.T) {
 func TestClosedRegistrationNotRetried(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
-		srv := n.server()
 		reconnected := make(chan error, 2)
 		c := dialPipeT(t, n, fastBackoff(), fastRestore(50),
 			OnReconnect(func(_ *Conn, err error) { reconnected <- err }))
@@ -138,7 +116,6 @@ func TestPermanentErrors(t *testing.T) {
 func TestClosedRegistrationLeavesRestoreStatus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
-		srv := n.server()
 		reconnected := make(chan error, 4)
 		c := dialPipeT(t, n,
 			WithReconnect(func(int) time.Duration { return 50 * time.Millisecond }),
@@ -233,7 +210,6 @@ func TestNotifyAfterReconnectUsesNewID(t *testing.T) {
 func TestCloseRestoredBeforeInstall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
-		srv := n.server()
 		ctx := ctxT(t)
 		var block atomic.Bool
 		reached := make(chan struct{}, 1)
@@ -257,7 +233,7 @@ func TestCloseRestoredBeforeInstall(t *testing.T) {
 			t.Fatal(err)
 		}
 		block.Store(true)
-		srv = n.restart()
+		srv := n.restart()
 		await(t, reached, "restore")
 		if err := obj.Remove(shortCtx(t, quick)); err != nil {
 			t.Fatal(err)
@@ -286,7 +262,6 @@ func TestCloseWhileRegistrationRestores(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n := newPipeNet(t)
-				srv := n.server()
 				ctx := ctxT(t)
 				c := dialPipeT(t, n, quickBackoff())
 				var closeIt func() error
@@ -400,7 +375,6 @@ func TestRemoveGivenUpCompletes(t *testing.T) {
 func TestClosedBeforeItsRestore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
-		srv := n.server()
 		ctx := ctxT(t)
 		c := dialPipeT(t, n, quickBackoff())
 		if _, err := c.Listen(ctx, func(Event) {}, "a"); err != nil {
