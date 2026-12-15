@@ -175,19 +175,16 @@ func TestNoStartAfterWithdrawal(t *testing.T) {
 // An object whose reply arrives after the request timeout does not stay
 // published.
 func TestLateAddObjectReply(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n := newPipeNet(t)
-		srv := n.server()
-		c := dialPipeT(t, n, WithRequestTimeout(200*time.Millisecond))
-		resume := stall(t, srv, c)
-		if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(err)
-		}
-		resume()
-		waitFor(t, func() bool {
-			_, err := c.AddObject(ctxT(t), "svc", nil)
-			return err == nil
-		})
+	srv := startServer(t)
+	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
+	resume := stall(t, srv, c)
+	if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	resume()
+	waitFor(t, func() bool {
+		_, err := c.AddObject(ctxT(t), "svc", nil)
+		return err == nil
 	})
 }
 
