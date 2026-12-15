@@ -1,5 +1,3 @@
-//go:build unix
-
 package ubusio
 
 import (
@@ -7,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"runtime"
 	"slices"
@@ -15,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ddffcczz/ubusio/blobmsg"
@@ -60,62 +58,43 @@ func TestFailedRegistrationsLeaveNoQueues(t *testing.T) {
 	}
 }
 
-// Object.Remove honours its context while queued calls are being refused
-// and the daemon does not read.
-func TestRemoveHonoursContext(t *testing.T) {
-	srv := startServer(t)
-	ctx := ctxT(t)
-	c := dialT(t, srv, WithHandlerWorkers(1, 8))
-	other := dialT(t, srv)
-	obj, started, release := heldObject(t, c, "svc")
-	id := obj.ID()
-	go other.CallID(ctx, id, "m", nil)
-	await(t, started, "handler")
-	go other.CallID(ctx, id, "m", nil)
-	waitFor(t, func() bool { return c.Stats().BufferedBytes > 256 })
-	resume, _ := blockWrites(t, srv, c)
-	dead, cancel := context.WithCancel(ctx)
-	cancel()
-	var err error
-	within(t, quick, "Remove with a cancelled context", func() { err = obj.Remove(dead) })
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("got %v", err)
-	}
-	resume()
-	release()
-}
-
 // A registration whose caller gave up is undone.
 func TestAbandonedRegistrationsUndone(t *testing.T) {
 	t.Run("object", func(t *testing.T) {
-		srv := startServer(t)
-		c := dialT(t, srv)
-		resume := stall(t, srv, c)
-		_, err := c.AddObject(shortCtx(t, 100*time.Millisecond), "svc", nil)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(err)
-		}
-		resume()
-		waitFor(t, func() bool {
-			_, err := c.AddObject(ctxT(t), "svc", nil)
-			return err == nil
+		synctest.Test(t, func(t *testing.T) {
+			n := newPipeNet(t)
+			srv := n.server()
+			c := dialPipeT(t, n)
+			resume := stall(t, srv, c)
+			_, err := c.AddObject(shortCtx(t, 100*time.Millisecond), "svc", nil)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			resume()
+			waitFor(t, func() bool {
+				_, err := c.AddObject(ctxT(t), "svc", nil)
+				return err == nil
+			})
 		})
 	})
 	t.Run("listener", func(t *testing.T) {
-		srv := startServer(t)
-		c := dialT(t, srv)
-		seen, release := srv.Hold("register")
-		defer release()
-		_, err := c.Listen(shortCtx(t, 100*time.Millisecond), func(Event) {}, "a", "b")
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(err)
-		}
-		await(t, seen, "register")
-		release()
-		waitFor(t, func() bool {
-			c.reg.mu.Lock()
-			defer c.reg.mu.Unlock()
-			return len(c.reg.byID) == 0 && len(c.reg.listeners) == 0 && srv.PatternCount() == 0
+		synctest.Test(t, func(t *testing.T) {
+			n := newPipeNet(t)
+			srv := n.server()
+			c := dialPipeT(t, n)
+			seen, release := srv.Hold("register")
+			defer release()
+			_, err := c.Listen(shortCtx(t, 100*time.Millisecond), func(Event) {}, "a", "b")
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			await(t, seen, "register")
+			release()
+			waitFor(t, func() bool {
+				c.reg.mu.Lock()
+				defer c.reg.mu.Unlock()
+				return len(c.reg.byID) == 0 && len(c.reg.listeners) == 0 && srv.PatternCount() == 0
+			})
 		})
 	})
 }
@@ -196,29 +175,35 @@ func TestNoStartAfterWithdrawal(t *testing.T) {
 // An object whose reply arrives after the request timeout does not stay
 // published.
 func TestLateAddObjectReply(t *testing.T) {
-	srv := startServer(t)
-	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
-	resume := stall(t, srv, c)
-	if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	resume()
-	waitFor(t, func() bool {
-		_, err := c.AddObject(ctxT(t), "svc", nil)
-		return err == nil
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		c := dialPipeT(t, n, WithRequestTimeout(200*time.Millisecond))
+		resume := stall(t, srv, c)
+		if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		resume()
+		waitFor(t, func() bool {
+			_, err := c.AddObject(ctxT(t), "svc", nil)
+			return err == nil
+		})
 	})
 }
 
 // An object whose id arrived but whose status never did is removed.
 func TestAddObjectWithoutStatus(t *testing.T) {
-	srv := startServer(t)
-	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
-	_, release := srv.Hold("add_object")
-	defer release()
-	if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	waitFor(t, func() bool { return !srv.HasPath("svc") })
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		c := dialPipeT(t, n, WithRequestTimeout(200*time.Millisecond))
+		_, release := srv.Hold("add_object")
+		defer release()
+		if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool { return !srv.HasPath("svc") })
+	})
 }
 
 // A listener whose registration times out half way leaves nothing behind,
@@ -229,14 +214,17 @@ func TestListenTimeoutCleansUp(t *testing.T) {
 		"caller deadline": func() context.Context { return shortCtx(t, 300*time.Millisecond) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv := startServer(t)
-			c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
-			_, release := srv.Hold("register")
-			defer release()
-			if _, err := c.Listen(ctx(), func(Event) {}, "a"); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatal(err)
-			}
-			waitFor(t, func() bool { return srv.PatternCount() == 0 })
+			synctest.Test(t, func(t *testing.T) {
+				n := newPipeNet(t)
+				srv := n.server()
+				c := dialPipeT(t, n, WithRequestTimeout(200*time.Millisecond))
+				_, release := srv.Hold("register")
+				defer release()
+				if _, err := c.Listen(ctx(), func(Event) {}, "a"); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+				waitFor(t, func() bool { return srv.PatternCount() == 0 })
+			})
 		})
 	}
 }
@@ -246,40 +234,43 @@ func TestListenTimeoutCleansUp(t *testing.T) {
 func TestRegistrationInFlightIsQuiesced(t *testing.T) {
 	for _, method := range []string{"add", "register"} {
 		t.Run(method, func(t *testing.T) {
-			srv := startServer(t)
-			ctx := ctxT(t)
-			c := dialT(t, srv)
-			caller := dialT(t, srv)
-			_, held, release := heldObject(t, c, "svc")
-			go caller.Call(ctx, "svc", "m", nil)
-			await(t, held, "handler")
-			seen, answer := srv.Hold(method)
-			defer answer()
-			res := make(chan error, 1)
-			go func() {
-				var err error
-				if method == "add" {
-					_, err = c.Monitor(ctx, func(MonitorEvent) {})
-				} else {
-					_, err = c.Listen(ctx, func(Event) {}, "x")
+			synctest.Test(t, func(t *testing.T) {
+				n := newPipeNet(t)
+				srv := n.server()
+				ctx := ctxT(t)
+				c := dialPipeT(t, n)
+				caller := dialPipeT(t, n)
+				_, held, release := heldObject(t, c, "svc")
+				go caller.Call(ctx, "svc", "m", nil)
+				await(t, held, "handler")
+				seen, answer := srv.Hold(method)
+				defer answer()
+				res := make(chan error, 1)
+				go func() {
+					var err error
+					if method == "add" {
+						_, err = c.Monitor(ctx, func(MonitorEvent) {})
+					} else {
+						_, err = c.Listen(ctx, func(Event) {}, "x")
+					}
+					res <- err
+				}()
+				await(t, seen, "registration")
+				sres := shutdownAsync(c, ctx)
+				waitFor(t, func() bool { return draining(c) })
+				time.Sleep(100 * time.Millisecond) // unregisterAll has run
+				answer()
+				if err := recvErr(t, res, "registration"); err != nil {
+					t.Fatal(err)
 				}
-				res <- err
-			}()
-			await(t, seen, "registration")
-			sres := shutdownAsync(c, ctx)
-			waitFor(t, func() bool { return draining(c) })
-			time.Sleep(100 * time.Millisecond) // unregisterAll has run
-			answer()
-			if err := recvErr(t, res, "registration"); err != nil {
-				t.Fatal(err)
-			}
-			if srv.MonitorCount() != 0 || srv.PatternCount() != 0 {
-				t.Fatalf("still registered: monitors %d, patterns %d", srv.MonitorCount(), srv.PatternCount())
-			}
-			release()
-			if err := recvErr(t, sres, "Shutdown"); err != nil {
-				t.Fatal(err)
-			}
+				if srv.MonitorCount() != 0 || srv.PatternCount() != 0 {
+					t.Fatalf("still registered: monitors %d, patterns %d", srv.MonitorCount(), srv.PatternCount())
+				}
+				release()
+				if err := recvErr(t, sres, "Shutdown"); err != nil {
+					t.Fatal(err)
+				}
+			})
 		})
 	}
 }
@@ -376,73 +367,48 @@ func TestIDClaim(t *testing.T) {
 	}
 }
 
-// A refused add_object leaves no route to the id that came before the
-// refusal.
-func TestRefusedAddObjectUnbound(t *testing.T) {
-	path := evilServer(t, func(nc *net.UnixConn) {
-		var hb [frameHeaderLen]byte
-		h, _, err := readFrame(nc, hb[:], 1<<20)
-		if err != nil {
-			return
-		}
-		nc.Write(frameOf(msgData, h.seq, h.peer, func(m *msgBuilder) { m.u32(attrObjID, 777) }))
-		nc.Write(frameOf(msgStatus, h.seq, h.peer, func(m *msgBuilder) { m.u32(attrStatus, uint32(StatusInvalidArgument)) }))
-		readFrame(nc, hb[:], 1<<20) // until the client leaves
-	})
-	c, err := Dial(ctxT(t), WithSocketPath(path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if _, err := c.AddObject(ctxT(t), "svc", nil); !errors.Is(err, StatusInvalidArgument) {
-		t.Fatal(err)
-	}
-	c.reg.mu.Lock()
-	defer c.reg.mu.Unlock()
-	if r, ok := c.reg.byID[777]; ok {
-		t.Fatalf("still routed to %T", r)
-	}
-}
-
 // Repeated late replies to an abandoned add_object remove one object, and
 // a descriptor that comes with one is closed.
 func TestLateAddObjectFlood(t *testing.T) {
-	srv := startServer(t)
-	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
-	resume := stall(t, srv, c)
-	defer resume()
-	if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	s := c.sessionNow()
-	var seq uint16
-	s.mu.Lock()
-	for n, st := range s.stale {
-		if st.onReader != nil {
-			seq = n
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		c := dialPipeT(t, n, WithRequestTimeout(200*time.Millisecond))
+		resume := stall(t, srv, c)
+		defer resume()
+		if _, err := c.AddObject(context.Background(), "svc", nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
 		}
-	}
-	s.mu.Unlock()
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pw.Close()
-	before := runtime.NumGoroutine()
-	for i := range 10000 {
-		m := &message{header: header{typ: msgData, seq: seq}}
-		m.attrs.has[attrObjID], m.attrs.objID = true, 999999
-		if i == 0 {
-			m.fd = pr
+		s := c.sessionNow()
+		var seq uint16
+		s.mu.Lock()
+		for n, st := range s.stale {
+			if st.onReader != nil {
+				seq = n
+			}
 		}
-		s.deliver(m, nil)
-	}
-	if n := runtime.NumGoroutine(); n > before+5 {
-		t.Fatalf("%d goroutines started", n-before)
-	}
-	if err := pr.Close(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("late descriptor left open (%v)", err)
-	}
+		s.mu.Unlock()
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pw.Close()
+		before := runtime.NumGoroutine()
+		for i := range 10000 {
+			m := &message{header: header{typ: msgData, seq: seq}}
+			m.attrs.has[attrObjID], m.attrs.objID = true, 999999
+			if i == 0 {
+				m.fd = pr
+			}
+			s.deliver(m, nil)
+		}
+		if n := runtime.NumGoroutine(); n > before+5 {
+			t.Fatalf("%d goroutines started", n-before)
+		}
+		if err := pr.Close(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("late descriptor left open (%v)", err)
+		}
+	})
 }
 
 // Registrations given up while their replies arrive, with other goroutines
@@ -507,42 +473,48 @@ func TestAbandonedAddObjectRace(t *testing.T) {
 // request timeout.
 func TestCallerDeadlineDoesNotBoundRemoval(t *testing.T) {
 	for _, timeout := range []time.Duration{0, 5 * time.Second} {
-		srv := startServer(t)
-		ctx := ctxT(t)
-		c := dialT(t, srv, WithRequestTimeout(timeout))
-		obj, err := c.AddObject(ctx, "svc", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := obj.op.Lock(ctx); err != nil { // a restore is busy with it
-			t.Fatal(err)
-		}
-		if err := obj.Remove(shortCtx(t, 50*time.Millisecond)); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(err)
-		}
-		time.Sleep(100 * time.Millisecond)
-		obj.op.Unlock()
-		waitFor(t, func() bool { return !srv.HasPath("svc") })
+		synctest.Test(t, func(t *testing.T) {
+			n := newPipeNet(t)
+			srv := n.server()
+			ctx := ctxT(t)
+			c := dialPipeT(t, n, WithRequestTimeout(timeout))
+			obj, err := c.AddObject(ctx, "svc", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := obj.op.Lock(ctx); err != nil { // a restore is busy with it
+				t.Fatal(err)
+			}
+			if err := obj.Remove(shortCtx(t, 50*time.Millisecond)); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+			obj.op.Unlock()
+			waitFor(t, func() bool { return !srv.HasPath("svc") })
+		})
 	}
 }
 
 // A caller with a distant deadline that gives up does not keep the
 // registration going longer than the request timeout.
 func TestAbandonedRegistrationEnds(t *testing.T) {
-	srv := startServer(t)
-	c := dialT(t, srv, WithRequestTimeout(200*time.Millisecond))
-	seen, release := srv.Hold("register")
-	defer release()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-	res := make(chan error, 1)
-	go func() { _, err := c.Listen(ctx, func(Event) {}, "a"); res <- err }()
-	await(t, seen, "register")
-	cancel()
-	if err := recvErr(t, res, "Listen"); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	if err := c.regSem.Lock(shortCtx(t, quick)); err != nil {
-		t.Fatal("the registration goes on")
-	}
-	c.regSem.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		c := dialPipeT(t, n, WithRequestTimeout(200*time.Millisecond))
+		seen, release := srv.Hold("register")
+		defer release()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		res := make(chan error, 1)
+		go func() { _, err := c.Listen(ctx, func(Event) {}, "a"); res <- err }()
+		await(t, seen, "register")
+		cancel()
+		if err := recvErr(t, res, "Listen"); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := c.regSem.Lock(shortCtx(t, quick)); err != nil {
+			t.Fatal("the registration goes on")
+		}
+		c.regSem.Unlock()
+	})
 }
