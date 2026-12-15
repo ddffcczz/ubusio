@@ -151,8 +151,7 @@ func statusOf(err error) Status {
 	if err == nil {
 		return StatusOK
 	}
-	var st Status
-	if errors.As(err, &st) {
+	if st, ok := errors.AsType[Status](err); ok {
 		return st
 	}
 	return StatusUnknownError
@@ -726,9 +725,8 @@ func (c *Conn) addObject(ctx context.Context, s *session, path string, sig []byt
 		}
 		err = fmt.Errorf("%w: no object id in reply", ErrProtocol)
 	}
-	var st Status
 	if id, ok := claim.abandon(); ok && s != nil {
-		if errors.As(err, &st) {
+		if _, ok := errors.AsType[Status](err); ok {
 			c.reg.unbind(s, id) // refused: there is no object to remove
 		} else {
 			c.discardObject(s, id) // read, but the final status never came

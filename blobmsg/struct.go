@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -140,8 +140,8 @@ func UnmarshalInto(b []byte, v any) error {
 	return Decode(t, v, MapOptions{})
 }
 
-var tableType = reflect.TypeOf(Table(nil))
-var arrayType = reflect.TypeOf(Array(nil))
+var tableType = reflect.TypeFor[Table]()
+var arrayType = reflect.TypeFor[Array]()
 
 func mismatch(path string, wire any, dst reflect.Type) error {
 	return &FieldError{Path: path, Err: fmt.Errorf("%w: cannot store %s in %s", ErrTypeMismatch, wireName(wire), dst)}
@@ -353,8 +353,7 @@ func structInfo(t reflect.Type) (*structFields, error) {
 	}
 	sf := &structFields{byName: map[string]int{}}
 	var err error
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
+	for f := range t.Fields() {
 		if !f.IsExported() {
 			continue
 		}
@@ -483,7 +482,7 @@ func encodeValue(v reflect.Value, path string) (any, error) {
 		for i, k := range keys {
 			names[i] = k.String()
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 		t := make(Table, 0, len(names))
 		for _, n := range names {
 			e, err := encodeValue(v.MapIndex(reflect.ValueOf(n).Convert(v.Type().Key())), join(path, n))

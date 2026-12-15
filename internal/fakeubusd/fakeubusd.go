@@ -14,7 +14,6 @@ import (
 	"net"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -177,8 +176,7 @@ func Listen(path string) (*Server, error) {
 	}
 	s.txQueueLimit.Store(MaxMsgLen)
 	s.objects[eventObjectID] = &object{id: eventObjectID}
-	s.wg.Add(1)
-	go s.accept()
+	s.wg.Go(s.accept)
 	return s, nil
 }
 
@@ -278,17 +276,14 @@ func (s *Server) PauseRead() (resume func()) {
 	ch := make(chan struct{})
 	s.paused = ch
 	s.pauseMu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			s.pauseMu.Lock()
-			if s.paused == ch {
-				s.paused = nil
-			}
-			s.pauseMu.Unlock()
-			close(ch)
-		})
-	}
+	return sync.OnceFunc(func() {
+		s.pauseMu.Lock()
+		if s.paused == ch {
+			s.paused = nil
+		}
+		s.pauseMu.Unlock()
+		close(ch)
+	})
 }
 
 func (s *Server) waitResume() {
@@ -370,7 +365,6 @@ func (s *Server) PatternCount() int {
 }
 
 func (s *Server) accept() {
-	defer s.wg.Done()
 	for {
 		nc, err := s.ln.Accept()
 		if err != nil {
@@ -392,9 +386,8 @@ func (s *Server) accept() {
 		c.cond = sync.NewCond(&c.mu)
 		s.clients[c.id] = c
 		s.mu.Unlock()
-		s.wg.Add(2)
-		go c.writer()
-		go c.reader()
+		s.wg.Go(c.writer)
+		s.wg.Go(c.reader)
 		c.send(frame(msgHello, 0, c.id, nil))
 	}
 }
@@ -440,7 +433,6 @@ func (c *client) sendRawFD(f []byte, fd *os.File) {
 }
 
 func (c *client) writer() {
-	defer c.srv.wg.Done()
 	for {
 		c.mu.Lock()
 		for len(c.txq) == 0 && !c.dead {
@@ -480,7 +472,6 @@ func (c *client) kill() {
 }
 
 func (c *client) reader() {
-	defer c.srv.wg.Done()
 	defer c.srv.dropClient(c)
 	hdr := make([]byte, 12)
 	for {
@@ -675,7 +666,7 @@ func (s *Server) lookup(c *client, seq uint16, peer uint32, a map[uint8][]byte) 
 			list = append(list, o)
 		}
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].path < list[j].path })
+	slices.SortFunc(list, func(a, b *object) int { return strings.Compare(a.path, b.path) })
 	for _, o := range list {
 		if o.typeID == 0 {
 			continue

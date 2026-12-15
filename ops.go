@@ -31,11 +31,7 @@ func (c *Conn) spawn(fn func()) bool {
 	if c.life == lifeClosed {
 		return false
 	}
-	c.bg.Add(1)
-	go func() {
-		defer c.bg.Done()
-		fn()
-	}()
+	c.bg.Go(fn)
 	return true
 }
 
@@ -271,7 +267,7 @@ func (c *Conn) remove(ctx context.Context, r *remover, op ctxMutex, fn func(ctx 
 // leftBehind reports whether a failure to remove something still leaves it
 // at ubusd: not if ubusd answered or the session is gone.
 func leftBehind(err error) bool {
-	var st Status
-	return err != nil && !errors.As(err, &st) &&
+	_, isStatus := errors.AsType[Status](err)
+	return err != nil && !isStatus &&
 		!errors.Is(err, ErrConnectionLost) && !errors.Is(err, ErrClosed)
 }

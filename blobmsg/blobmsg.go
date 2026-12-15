@@ -46,7 +46,10 @@
 // alignment of the input buffer does not matter on any architecture.
 package blobmsg
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // Type is a blobmsg value type as carried in the attribute id.
 type Type uint8
@@ -92,9 +95,9 @@ type Array []any
 // Get returns the value of the last field called name. The last
 // occurrence wins, as with the C blobmsg parser.
 func (t Table) Get(name string) (any, bool) {
-	for i := len(t) - 1; i >= 0; i-- {
-		if t[i].Name == name {
-			return t[i].Value, true
+	for _, v := range slices.Backward(t) {
+		if v.Name == name {
+			return v.Value, true
 		}
 	}
 	return nil, false

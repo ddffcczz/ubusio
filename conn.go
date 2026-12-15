@@ -594,7 +594,7 @@ func (s *session) newRequest(match peerMatch, onReader func(*session, *message),
 	if s.dead {
 		return nil, s.lostErrLocked()
 	}
-	for i := 0; i <= 0xffff; i++ {
+	for range 0x10000 {
 		s.nextSeq++
 		if !s.busy(s.nextSeq) {
 			r := &request{seq: s.nextSeq, match: match, onReader: onReader, signal: make(chan struct{}, 1), until: until, c: s.c}
@@ -611,7 +611,7 @@ func (s *session) newRequest(match peerMatch, onReader func(*session, *message),
 func (s *session) allocSeq() uint16 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := 0; i <= 0xffff; i++ {
+	for range 0x10000 {
 		s.nextSeq++
 		if !s.busy(s.nextSeq) {
 			break
@@ -709,8 +709,7 @@ func (s *session) write(ctx context.Context, until time.Time, frame []byte, fd *
 	if cerr := expired(ctx, until); cerr != nil {
 		return cerr
 	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 		if cdl, ok := ctx.Deadline(); ok && !time.Now().Before(cdl) {
 			return context.DeadlineExceeded
 		}

@@ -20,7 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,7 +59,7 @@ func us(d time.Duration) float64 { return float64(d) / float64(time.Microsecond)
 
 // latency emits mean, p50 and p99 of the samples in microseconds.
 func latency(scenario, variant string, s []time.Duration) {
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	slices.Sort(s)
 	var sum time.Duration
 	for _, d := range s {
 		sum += d
@@ -76,7 +76,7 @@ func resources(scenario string) {
 	emit(scenario, "-", "go_heap_inuse_kb", float64(ms.HeapInuse)/1024)
 	emit(scenario, "-", "goroutines", float64(runtime.NumGoroutine()))
 	if b, err := os.ReadFile("/proc/self/status"); err == nil {
-		for _, l := range strings.Split(string(b), "\n") {
+		for l := range strings.SplitSeq(string(b), "\n") {
 			if f := strings.Fields(l); len(f) >= 2 && (f[0] == "VmRSS:" || f[0] == "Threads:") {
 				v, _ := strconv.ParseFloat(f[1], 64)
 				name := "rss_kb"
@@ -119,7 +119,7 @@ func statusKB(name string) float64 {
 
 // field returns the number following name at the start of a line of b.
 func field(b []byte, name string) float64 {
-	for _, l := range strings.Split(string(b), "\n") {
+	for l := range strings.SplitSeq(string(b), "\n") {
 		if f := strings.Fields(l); len(f) >= 2 && f[0] == name {
 			v, err := strconv.ParseFloat(f[1], 64)
 			must(err)
@@ -176,7 +176,7 @@ func callSeq() {
 		n    int
 	}{{"small", 1, 3000}, {"1KiB", 1024, 3000}, {"64KiB", 64 << 10, 500}} {
 		args := payload(p.size)
-		for i := 0; i < 100; i++ { // warm-up
+		for range 100 { // warm-up
 			_, err := c.Call(ctx, "compat.c", "echo", args)
 			must(err)
 		}
@@ -205,15 +205,13 @@ func callConc() {
 		cpu := cpuTime()
 		start := time.Now()
 		for _, c := range conns {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for time.Since(start) < dur {
 					_, err := c.Call(context.Background(), "compat.c", "echo", args)
 					must(err)
 					total.Add(1)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		took := time.Since(start)
@@ -243,7 +241,7 @@ func events() {
 	// Send rate: the daemon fans out to the peer, which listens for
 	// compat.ev.*.
 	start := time.Now()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		must(c.Send(ctx, "compat.ev.bench", map[string]any{"i": int32(i)}))
 	}
 	emit("events", "send", "events_per_s", n/time.Since(start).Seconds())
@@ -282,7 +280,7 @@ func objects() {
 		}}})
 	must(err)
 	emit("object", "register", "us", us(time.Since(t)))
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		_, err := caller.Call(ctx, "bench.obj", "ping", nil)
 		must(err)
 	}
@@ -302,7 +300,7 @@ func lookupList() {
 	reg := dial()
 	defer reg.Close()
 	const n = 1000
-	for i := 0; i < n; i++ {
+	for i := range n {
 		_, err := reg.AddObject(ctx, fmt.Sprintf("bench.list.%04d", i), nil)
 		must(err)
 	}
@@ -310,7 +308,7 @@ func lookupList() {
 	must(err)
 	defer c.Close()
 	var s []time.Duration
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		t := time.Now()
 		objs, err := c.Objects(ctx, "bench.list.*")
 		must(err)
