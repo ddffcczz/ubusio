@@ -3,6 +3,7 @@ package ubusio
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -179,3 +180,125 @@ func cstrAttr(b []byte) string {
 }
 
 func settle() { time.Sleep(250 * time.Millisecond) }
+
+// withHooks installs test hooks.
+func withHooks(h testHooks) Option { return func(o *options) { o.hooks = h } }
+
+// quick is the upper bound for things that must not wait for anything.
+const quick = 3 * time.Second
+
+func recvErr(t testing.TB, ch <-chan error, what string) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return", what)
+		return nil
+	}
+}
+
+func pending(t testing.TB, ch <-chan error, what string) {
+	t.Helper()
+	select {
+	case err := <-ch:
+		t.Fatalf("%s returned early: %v", what, err)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func quickBackoff() Option {
+	return WithReconnect(func(int) time.Duration { return 10 * time.Millisecond })
+}
+
+func noopHandler(context.Context, *Request) error { return nil }
+
+func start(f func() error) <-chan error {
+	ch := make(chan error, 1)
+	go func() { ch <- f() }()
+	return ch
+}
+
+const testTimeout = 300 * time.Millisecond
+
+// wantDefaultTimeout runs f and expects it to fail with the default
+// request timeout: not before it, and not much later.
+func wantDefaultTimeout(t *testing.T, f func() error) {
+	t.Helper()
+	start := time.Now()
+	err := f()
+	d := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) || d < testTimeout || d > testTimeout+quick {
+		t.Errorf("got %v after %v", err, d)
+	}
+}
+
+var errPipeNetDown = errors.New("pipe network: connection refused")
+
+// pipeNet is an in-memory network with at most one ubusd on it.
+type pipeNet struct {
+	mu  sync.Mutex
+	srv *fakeubusd.Server
+}
+
+// newPipeNet creates a network with a running ubusd. The network and its
+// servers belong to the caller's synctest bubble, if there is one.
+func newPipeNet(t testing.TB) *pipeNet {
+	t.Helper()
+	n := &pipeNet{}
+	n.startServer()
+	t.Cleanup(n.stopServer)
+	return n
+}
+
+func (n *pipeNet) server() *fakeubusd.Server {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.srv
+}
+
+// startServer puts a new ubusd on the network, without the state of the
+// previous one.
+func (n *pipeNet) startServer() *fakeubusd.Server {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.srv = fakeubusd.New()
+	return n.srv
+}
+
+// stopServer takes ubusd down: its clients are disconnected and dialing
+// is refused until startServer.
+func (n *pipeNet) stopServer() {
+	n.mu.Lock()
+	srv := n.srv
+	n.srv = nil
+	n.mu.Unlock()
+	if srv != nil {
+		srv.Close()
+	}
+}
+
+func (n *pipeNet) dial(context.Context) (net.Conn, error) {
+	srv := n.server()
+	if srv == nil {
+		return nil, errPipeNetDown
+	}
+	return srv.Pipe(), nil
+}
+
+// withDial makes the connection use dial instead of the socket; it keeps
+// the other hooks, so it goes after withHooks.
+func withDial(dial func(context.Context) (net.Conn, error)) Option {
+	return func(o *options) { o.hooks.dial = dial }
+}
+
+// dialPipeT connects to the ubusd of n over memory.
+func dialPipeT(t testing.TB, n *pipeNet, opts ...Option) *Conn {
+	t.Helper()
+	c, err := Dial(ctxT(t), append(opts, withDial(n.dial))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}

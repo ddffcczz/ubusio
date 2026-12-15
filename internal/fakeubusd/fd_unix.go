@@ -16,7 +16,11 @@ func (c *client) write(it txItem) error {
 		return err
 	}
 	defer it.fd.Close()
-	uc := c.nc.(*net.UnixConn)
+	uc, isUnix := c.nc.(*net.UnixConn)
+	if !isUnix {
+		_, err := c.nc.Write(it.f)
+		return err
+	}
 	n, _, err := uc.WriteMsgUnix(it.f, syscall.UnixRights(int(it.fd.Fd())), nil)
 	if err == nil && n < len(it.f) {
 		_, err = uc.Write(it.f[n:])
@@ -27,7 +31,11 @@ func (c *client) write(it txItem) error {
 // readHeader reads the message header and the descriptor that came with
 // it, if any (SCM_RIGHTS, attached to the first bytes).
 func (c *client) readHeader(hdr []byte) (*os.File, error) {
-	uc := c.nc.(*net.UnixConn)
+	uc, isUnix := c.nc.(*net.UnixConn)
+	if !isUnix {
+		_, err := io.ReadFull(c.nc, hdr)
+		return nil, err
+	}
 	oob := make([]byte, syscall.CmsgSpace(4))
 	var fd *os.File
 	for n := 0; n < len(hdr); {

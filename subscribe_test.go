@@ -26,8 +26,6 @@ type subFixture struct {
 	notes atomic.Int32
 }
 
-func noopHandler(context.Context, *Request) error { return nil }
-
 // subscribeBoth are the two ways to subscribe.
 var subscribeBoth = []struct {
 	name        string
@@ -77,12 +75,6 @@ func (f *subFixture) delivered(t *testing.T) {
 func (f *subFixture) subscribers(t *testing.T, want int) {
 	t.Helper()
 	waitFor(t, func() bool { return f.srv.Subscribers("src") == want })
-}
-
-func start(f func() error) <-chan error {
-	ch := make(chan error, 1)
-	go func() { ch <- f() }()
-	return ch
 }
 
 // A subscription whose caller gave up after the request was sent is

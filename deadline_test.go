@@ -13,20 +13,6 @@ import (
 	"github.com/ddffcczz/ubusio/blobmsg"
 )
 
-const testTimeout = 300 * time.Millisecond
-
-// wantDefaultTimeout runs f and expects it to fail with the default
-// request timeout: not before it, and not much later.
-func wantDefaultTimeout(t *testing.T, f func() error) {
-	t.Helper()
-	start := time.Now()
-	err := f()
-	d := time.Since(start)
-	if !errors.Is(err, context.DeadlineExceeded) || d < testTimeout || d > testTimeout+quick {
-		t.Errorf("got %v after %v", err, d)
-	}
-}
-
 // One timer serves all requests of a session: it must fire for requests
 // started at different times, again after it was idle, and for a request
 // that follows answered ones.

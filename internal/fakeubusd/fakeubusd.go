@@ -65,7 +65,8 @@ const (
 	MaxMsgLen = 1 << 20
 )
 
-// Server is a fake ubusd listening on a unix socket.
+// Server is a fake ubusd listening on a unix socket or serving in-memory
+// connections.
 type Server struct {
 	// txQueueLimit is the per-client output queue limit in bytes;
 	// messages beyond it are dropped silently, like ubusd does.
@@ -166,9 +167,16 @@ func Listen(path string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	s := New()
+	s.ln = ln
+	s.path = path
+	s.wg.Go(s.accept)
+	return s, nil
+}
+
+// New creates a server without a listener; clients connect with Pipe.
+func New() *Server {
 	s := &Server{
-		ln:      ln,
-		path:    path,
 		clients: map[uint32]*client{},
 		objects: map[uint32]*object{},
 		paths:   map[string]*object{},
@@ -176,8 +184,15 @@ func Listen(path string) (*Server, error) {
 	}
 	s.txQueueLimit.Store(MaxMsgLen)
 	s.objects[eventObjectID] = &object{id: eventObjectID}
-	s.wg.Go(s.accept)
-	return s, nil
+	return s
+}
+
+// Pipe connects an in-memory client: the server end is served here, the
+// other end is returned. Descriptors cannot be passed over it.
+func (s *Server) Pipe() net.Conn {
+	serverEnd, clientEnd := net.Pipe()
+	s.serveConn(serverEnd)
+	return clientEnd
 }
 
 // SetTxQueueLimit sets the per-client output queue limit in bytes.
@@ -326,7 +341,9 @@ func (s *Server) Close() {
 		cls = append(cls, c)
 	}
 	s.mu.Unlock()
-	s.ln.Close()
+	if s.ln != nil {
+		s.ln.Close()
+	}
 	for _, c := range cls {
 		c.kill()
 	}
@@ -370,26 +387,30 @@ func (s *Server) accept() {
 		if err != nil {
 			return
 		}
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			nc.Close()
-			return
-		}
-		s.dials.Add(1)
-		if s.refuse.Load() {
-			s.mu.Unlock()
-			nc.Close()
-			continue
-		}
-		c := &client{srv: s, id: s.newID(), nc: nc}
-		c.cond = sync.NewCond(&c.mu)
-		s.clients[c.id] = c
-		s.mu.Unlock()
-		s.wg.Go(c.writer)
-		s.wg.Go(c.reader)
-		c.send(frame(msgHello, 0, c.id, nil))
+		s.serveConn(nc)
 	}
+}
+
+func (s *Server) serveConn(nc net.Conn) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		nc.Close()
+		return
+	}
+	s.dials.Add(1)
+	if s.refuse.Load() {
+		s.mu.Unlock()
+		nc.Close()
+		return
+	}
+	c := &client{srv: s, id: s.newID(), nc: nc}
+	c.cond = sync.NewCond(&c.mu)
+	s.clients[c.id] = c
+	s.mu.Unlock()
+	s.wg.Go(c.writer)
+	s.wg.Go(c.reader)
+	c.send(frame(msgHello, 0, c.id, nil))
 }
 
 // newID returns an unused random id; s.mu must be held.

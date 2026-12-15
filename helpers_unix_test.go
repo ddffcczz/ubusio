@@ -15,12 +15,6 @@ import (
 	"github.com/ddffcczz/ubusio/internal/fakeubusd"
 )
 
-// withHooks installs test hooks.
-func withHooks(h testHooks) Option { return func(o *options) { o.hooks = h } }
-
-// quick is the upper bound for things that must not wait for anything.
-const quick = 3 * time.Second
-
 func draining(c *Conn) bool { return c.draining() }
 
 func await(t testing.TB, ch <-chan struct{}, what string) {
@@ -29,17 +23,6 @@ func await(t testing.TB, ch <-chan struct{}, what string) {
 	case <-ch:
 	case <-time.After(10 * time.Second):
 		t.Fatalf("%s did not happen", what)
-	}
-}
-
-func recvErr(t testing.TB, ch <-chan error, what string) error {
-	t.Helper()
-	select {
-	case err := <-ch:
-		return err
-	case <-time.After(10 * time.Second):
-		t.Fatalf("%s did not return", what)
-		return nil
 	}
 }
 
@@ -146,15 +129,6 @@ func shortCtx(t testing.TB, d time.Duration) context.Context {
 	return ctx
 }
 
-func pending(t testing.TB, ch <-chan error, what string) {
-	t.Helper()
-	select {
-	case err := <-ch:
-		t.Fatalf("%s returned early: %v", what, err)
-	case <-time.After(150 * time.Millisecond):
-	}
-}
-
 // restartRefusing restarts ubusd without letting clients back in, so that
 // the test can prepare the new daemon first.
 func restartRefusing(t *testing.T, srv *fakeubusd.Server) (n *fakeubusd.Server, admit func()) {
@@ -171,10 +145,6 @@ func stall(t testing.TB, srv *fakeubusd.Server, c *Conn) (resume func()) {
 	t.Cleanup(resume)
 	c.Lookup(ctxT(t), "none")
 	return resume
-}
-
-func quickBackoff() Option {
-	return WithReconnect(func(int) time.Duration { return 10 * time.Millisecond })
 }
 
 // transitionHang is where a user handler of these tests hangs, so that its
