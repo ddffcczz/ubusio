@@ -279,6 +279,21 @@ func (n *pipeNet) startServer() *fakeubusd.Server {
 	return n.srv
 }
 
+// restart replaces ubusd with a new one without the state of the old one,
+// whose clients are disconnected.
+func (n *pipeNet) restart() *fakeubusd.Server {
+	n.stopServer()
+	return n.startServer()
+}
+
+// restartRefusing is restart with the new ubusd dropping every connection
+// until admit, so that the test can prepare it first.
+func (n *pipeNet) restartRefusing() (srv *fakeubusd.Server, admit func()) {
+	srv = n.restart()
+	srv.SetRefuse(true)
+	return srv, func() { srv.SetRefuse(false) }
+}
+
 // stopServer takes ubusd down: its clients are disconnected and dialing
 // is refused until startServer.
 func (n *pipeNet) stopServer() {
