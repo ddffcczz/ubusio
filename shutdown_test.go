@@ -444,50 +444,55 @@ func TestCloseDuringRestore(t *testing.T) {
 // Object.Close discards calls that have not started and refuses them; no
 // handler starts after it returns; it does not wait for the running one.
 func TestObjectCloseDiscardsQueuedCalls(t *testing.T) {
-	srv := startServer(t)
-	ctx := ctxT(t)
-	server := dialT(t, srv, WithHandlerWorkers(1, 16))
-	caller := dialT(t, srv)
-	var runs atomic.Int32
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	obj, err := server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error {
-		runs.Add(1)
-		select {
-		case started <- struct{}{}:
-		default:
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		ctx := ctxT(t)
+		server := dialPipeT(t, n, WithHandlerWorkers(1, 16))
+		caller := dialPipeT(t, n)
+		var runs atomic.Int32
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		obj, err := server.AddObject(ctx, "svc", []Method{{Name: "m", Handler: func(context.Context, *Request) error {
+			runs.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil
+		}}})
+		if err != nil {
+			t.Fatal(err)
 		}
-		<-release
-		return nil
-	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := obj.ID()
-	results := make(chan error, 5)
-	args := map[string]any{"s": strings.Repeat("x", 10<<10)}
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	for range 5 {
-		go func() { _, err := caller.CallID(cctx, id, "m", args); results <- err }()
-	}
-	<-started
-	settle()
-	within(t, 2*time.Second, "Object.Close", func() { obj.Close() })
-	if got := server.Stats().BufferedBytes; got > 15<<10 {
-		t.Fatalf("%d bytes still buffered", got)
-	}
-	// The queued calls are refused while the first one still runs.
-	for range 4 {
-		if err := <-results; !errors.Is(err, StatusNotFound) {
-			t.Fatalf("queued call: %v", err)
+		id := obj.ID()
+		results := make(chan error, 5)
+		args := map[string]any{"s": strings.Repeat("x", 10<<10)}
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		for range 5 {
+			go func() { _, err := caller.CallID(cctx, id, "m", args); results <- err }()
 		}
-	}
-	close(release)
-	<-results
-	time.Sleep(100 * time.Millisecond)
-	if n := runs.Load(); n != 1 {
-		t.Fatalf("%d invocations", n)
-	}
-	waitFor(t, func() bool { return server.budget.used.Load() == 0 })
+		<-started
+		settle()
+		within(t, 2*time.Second, "Object.Close", func() { obj.Close() })
+		if got := server.Stats().BufferedBytes; got > 15<<10 {
+			t.Fatalf("%d bytes still buffered", got)
+		}
+		// The queued calls are refused while the first one still runs.
+		for range 4 {
+			if err := <-results; !errors.Is(err, StatusNotFound) {
+				t.Fatalf("queued call: %v", err)
+			}
+		}
+		close(release)
+		<-results
+		time.Sleep(100 * time.Millisecond)
+		if n := runs.Load(); n != 1 {
+			t.Fatalf("%d invocations", n)
+		}
+		synctest.Wait()
+		if used := server.budget.used.Load(); used != 0 {
+			t.Fatalf("%d bytes of the budget still used", used)
+		}
+	})
 }
