@@ -8,7 +8,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -322,4 +324,76 @@ func stall(t testing.TB, srv *fakeubusd.Server, c *Conn) (resume func()) {
 	t.Cleanup(resume)
 	c.Lookup(ctxT(t), "none")
 	return resume
+}
+
+func draining(c *Conn) bool { return c.draining() }
+
+func await(t testing.TB, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not happen", what)
+	}
+}
+
+// heldObject publishes an object whose method "m" blocks until release
+// is closed; started receives once per invocation.
+func heldObject(t testing.TB, c *Conn, path string) (obj *Object, started chan struct{}, release func()) {
+	t.Helper()
+	started = make(chan struct{}, 64)
+	ch := make(chan struct{})
+	var released atomic.Bool
+	release = func() {
+		if !released.Swap(true) {
+			close(ch)
+		}
+	}
+	t.Cleanup(release)
+	obj, err := c.AddObject(ctxT(t), path, []Method{{Name: "m", Handler: func(context.Context, *Request) error {
+		started <- struct{}{}
+		<-ch
+		return nil
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return obj, started, release
+}
+
+func shutdownAsync(c *Conn, ctx context.Context) chan error {
+	ch := make(chan error, 1)
+	go func() { ch <- c.Shutdown(ctx) }()
+	return ch
+}
+
+func (c *Conn) sessionNow() *session {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sess
+}
+
+func shortCtx(t testing.TB, d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// transitionHang is where a user handler of these tests hangs, so that its
+// goroutine can be told from the library's own.
+//
+//go:noinline
+func transitionHang(release <-chan struct{}) { <-release }
+
+// goroutines splits the goroutines running library code into those inside
+// a hanging user handler and the library's own.
+func goroutines() (hung, own []string) {
+	for _, g := range libraryGoroutines() {
+		if strings.Contains(g, "ubusio.transitionHang") {
+			hung = append(hung, g)
+		} else {
+			own = append(own, g)
+		}
+	}
+	return hung, own
 }
