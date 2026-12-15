@@ -496,3 +496,41 @@ func TestObjectCloseDiscardsQueuedCalls(t *testing.T) {
 		}
 	})
 }
+
+// A daemon that never answers delays a drain by confirmTimeout at most,
+// also without any other deadline; the result is then nil although
+// nothing was confirmed. A shorter context of the caller ends the wait.
+func TestDrainRoundTripIsBounded(t *testing.T) {
+	t.Run("no deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n := newPipeNet(t)
+			srv := n.server()
+			c := dialPipeT(t, n, WithRequestTimeout(0))
+			_, release := srv.Hold("ping")
+			defer release()
+			begin := time.Now()
+			res := shutdownAsync(c, context.Background())
+			select {
+			case err := <-res:
+				if d := time.Since(begin); err != nil || d < confirmTimeout {
+					t.Fatalf("err %v after %v", err, d)
+				}
+			case <-time.After(confirmTimeout + quick):
+				t.Fatal("Shutdown hangs on a silent daemon")
+			}
+		})
+	})
+	t.Run("caller deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n := newPipeNet(t)
+			srv := n.server()
+			c := dialPipeT(t, n)
+			_, release := srv.Hold("ping")
+			defer release()
+			err := c.Shutdown(shortCtx(t, 100*time.Millisecond))
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+		})
+	})
+}

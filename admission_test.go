@@ -344,38 +344,6 @@ func TestDrainConfirmsAfterOwedReplies(t *testing.T) {
 	}
 }
 
-// A daemon that never answers delays a drain by confirmTimeout at most,
-// also without any other deadline; the result is then nil although
-// nothing was confirmed. A shorter context of the caller ends the wait.
-func TestDrainRoundTripIsBounded(t *testing.T) {
-	t.Run("no deadline", func(t *testing.T) {
-		srv := startServer(t)
-		c := dialT(t, srv, WithRequestTimeout(0))
-		_, release := srv.Hold("ping")
-		defer release()
-		begin := time.Now()
-		res := shutdownAsync(c, context.Background())
-		select {
-		case err := <-res:
-			if d := time.Since(begin); err != nil || d < confirmTimeout {
-				t.Fatalf("err %v after %v", err, d)
-			}
-		case <-time.After(confirmTimeout + quick):
-			t.Fatal("Shutdown hangs on a silent daemon")
-		}
-	})
-	t.Run("caller deadline", func(t *testing.T) {
-		srv := startServer(t)
-		c := dialT(t, srv)
-		_, release := srv.Hold("ping")
-		defer release()
-		err := c.Shutdown(shortCtx(t, 100*time.Millisecond))
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(err)
-		}
-	})
-}
-
 // Admission is one step: once the gate is closed and the work found done,
 // nothing more is admitted, however the two race.
 func TestTrackerGateAtomic(t *testing.T) {
