@@ -24,8 +24,10 @@ func restart(t *testing.T, srv *fakeubusd.Server) *fakeubusd.Server {
 	return n
 }
 
+const fastBackoffMax = 50 * time.Millisecond
+
 func fastBackoff() Option {
-	return WithReconnect(ExponentialBackoff(5*time.Millisecond, 50*time.Millisecond))
+	return WithReconnect(ExponentialBackoff(5*time.Millisecond, fastBackoffMax))
 }
 
 func TestReconnectRestoresEverything(t *testing.T) {
@@ -75,7 +77,7 @@ func TestReconnectRestoresEverything(t *testing.T) {
 		if err := sub.Subscribe(ctx, "svc.b"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, bobj.HasSubscribers)
+		requireSettled(t, bobj.HasSubscribers, "subscriber did not attach to svc.b")
 		if _, err := b.Call(ctx, "svc.a", "ping", nil); err != nil {
 			t.Fatal(err)
 		}
@@ -83,7 +85,7 @@ func TestReconnectRestoresEverything(t *testing.T) {
 		// A call in flight when ubusd dies fails and is not retried.
 		inflight := make(chan error, 1)
 		go func() { _, err := b.Call(ctx, "svc.a", "slow", nil); inflight <- err }()
-		waitFor(t, func() bool { return calls.Load() == 1 })
+		requireSettled(t, func() bool { return calls.Load() == 1 }, "in-flight call did not reach its handler")
 
 		srv = n.restart()
 		if err := <-inflight; !errors.Is(err, ErrConnectionLost) {
@@ -97,7 +99,8 @@ func TestReconnectRestoresEverything(t *testing.T) {
 
 		// Object re-registered under a new id and reachable by path (the
 		// stale cached id in b was dropped).
-		waitFor(t, func() bool { return srv.HasPath("svc.a") && srv.HasPath("svc.b") })
+		time.Sleep(fastBackoffMax)
+		requireSettled(t, func() bool { return srv.HasPath("svc.a") && srv.HasPath("svc.b") }, "objects not registered again at the new ubusd")
 		if obj.ID() == oldID || obj.ID() == 0 {
 			t.Fatalf("object id not renewed: %d", obj.ID())
 		}
@@ -124,7 +127,7 @@ func TestReconnectRestoresEverything(t *testing.T) {
 
 		// Path subscription re-established (b's object was re-registered
 		// by b's own reconnect).
-		waitFor(t, bobj.HasSubscribers)
+		requireSettled(t, bobj.HasSubscribers, "subscription to svc.b not restored")
 		if err := bobj.Notify(ctx, "hello", nil); err != nil {
 			t.Fatal(err)
 		}
@@ -144,7 +147,7 @@ func TestRequestsWaitForReconnect(t *testing.T) {
 		n := newPipeNet(t)
 		c := dialPipeT(t, n, fastBackoff())
 		n.stopServer()
-		waitFor(t, func() bool { return c.ID() == 0 })
+		requireSettled(t, func() bool { return c.ID() == 0 }, "connection did not notice the loss of ubusd")
 
 		done := make(chan error, 1)
 		go func() {
@@ -159,7 +162,7 @@ func TestRequestsWaitForReconnect(t *testing.T) {
 
 		// Without a server, requests end with their context.
 		n.stopServer()
-		waitFor(t, func() bool { return c.ID() == 0 })
+		requireSettled(t, func() bool { return c.ID() == 0 }, "connection did not notice the loss of ubusd")
 		short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		if _, err := c.Objects(short, ""); !errors.Is(err, context.DeadlineExceeded) {
@@ -205,7 +208,7 @@ func TestLazyConnect(t *testing.T) {
 
 		// After a loss the next request reconnects and restores the object.
 		srv2 := n.restart()
-		waitFor(t, func() bool { return c.ID() == 0 })
+		requireSettled(t, func() bool { return c.ID() == 0 }, "connection did not notice the loss of ubusd")
 		if srv2.HasPath("lazy") {
 			t.Fatal("restored without a request")
 		}
@@ -233,7 +236,7 @@ func TestRemoveWhileDisconnected(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.stopServer()
-		waitFor(t, func() bool { return c.ID() == 0 })
+		requireSettled(t, func() bool { return c.ID() == 0 }, "connection did not notice the loss of ubusd")
 		if err := obj.Remove(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -241,7 +244,8 @@ func TestRemoveWhileDisconnected(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := n.startServer()
-		waitFor(t, func() bool { return c.ID() != 0 })
+		time.Sleep(fastBackoffMax)
+		requireSettled(t, func() bool { return c.ID() != 0 }, "connection did not come back")
 		if srv.HasPath("gone") || srv.PatternCount() != 0 {
 			t.Fatal("removed registrations were restored")
 		}
@@ -299,7 +303,8 @@ func TestReconnectLoopSurvivesRepeatedLoss(t *testing.T) {
 		for range 5 {
 			n.stopServer()
 			srv := n.startServer()
-			waitFor(t, func() bool { return srv.HasPath("persist") })
+			time.Sleep(fastBackoffMax)
+			requireSettled(t, func() bool { return srv.HasPath("persist") }, "object not registered again at the new ubusd")
 		}
 	})
 }
@@ -364,9 +369,10 @@ func TestLossDuringDialReconnects(t *testing.T) {
 			<-s.readerDone
 		}})
 		c := dialPipeT(t, n, hooks, WithReconnect(ExponentialBackoff(time.Millisecond, time.Millisecond)))
-		waitFor(t, func() bool {
+		time.Sleep(time.Millisecond)
+		requireSettled(t, func() bool {
 			s, _ := c.liveSession()
 			return s != nil
-		})
+		}, "connection lost during Dial was not reconnected")
 	})
 }

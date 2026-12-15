@@ -75,7 +75,7 @@ func (f *subFixture) delivered(t *testing.T) {
 
 func (f *subFixture) subscribers(t *testing.T, want int) {
 	t.Helper()
-	waitFor(t, func() bool { return f.srv.Subscribers("src") == want })
+	requireSettled(t, func() bool { return f.srv.Subscribers("src") == want }, "ubusd has an unexpected number of subscribers of src")
 }
 
 // A subscription whose caller gave up after the request was sent is
@@ -274,21 +274,21 @@ func TestSubscribeWhileTargetAppears(t *testing.T) {
 		if _, err := pub.AddObject(ctxT(t), "late", nil); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, func() bool {
+		requireSettled(t, func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			sub := s.byPath["late"]
 			return sub != nil && sub.queued
-		})
+		}, "appearance of the object did not queue a retry")
 		unblock()
 		if err := recvErr(t, res, "Subscribe"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, func() bool {
+		requireSettled(t, func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			return !s.byPath["late"].queued
-		})
+		}, "retry stayed queued after the subscription was answered")
 		if n := srv.Subscribers("late"); n != 1 {
 			t.Fatalf("%d subscriptions", n)
 		}
@@ -400,7 +400,7 @@ func TestSubscribeAfterWatchOfMissing(t *testing.T) {
 			if _, err := pub.AddObject(ctxT(t), "late", nil); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, func() bool { return srv.Subscribers("late") == 1 })
+			requireSettled(t, func() bool { return srv.Subscribers("late") == 1 }, "late object not subscribed")
 			if err := s.Subscribe(ctxT(t), "late"); err != nil {
 				t.Fatal(err)
 			}
@@ -428,7 +428,7 @@ func TestAbandonedWaitersDoNotPileUp(t *testing.T) {
 			}
 			cancel()
 		}
-		waitFor(t, func() bool { return runtime.NumGoroutine() <= before+5 })
+		requireSettled(t, func() bool { return runtime.NumGoroutine() <= before+5 }, "abandoned waiters left goroutines behind")
 		release()
 		if err := recvErr(t, first, "first"); err != nil {
 			t.Fatal(err)
@@ -468,11 +468,12 @@ func TestRetryDialIsBounded(t *testing.T) {
 			op: newCtxMutex(), changes: newCtxMutex()}
 		s.byPath["late"] = &subscription{path: "late"}
 		s.objectAdded("late")
-		waitFor(t, func() bool {
+		time.Sleep(testTimeout)
+		requireSettled(t, func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			return !s.byPath["late"].queued
-		})
+		}, "retry did not give up on the dial after the request timeout")
 	})
 }
 
@@ -504,14 +505,15 @@ func TestAbandonedSubscribeLostSession(t *testing.T) {
 		old := c.ID()
 		srv.DropClients()
 		release()
-		waitFor(t, func() bool { id := c.ID(); return id != 0 && id != old && srv.HasPath("src") })
+		time.Sleep(50 * time.Millisecond)
+		requireSettled(t, func() bool { id := c.ID(); return id != 0 && id != old && srv.HasPath("src") }, "connection did not come back and re-register src")
 		if n := srv.Subscribers("src"); n != 0 {
 			t.Fatalf("%d subscriptions restored", n)
 		}
 		if err := s.Subscribe(ctxT(t), "src"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, func() bool { return srv.Subscribers("src") == 1 })
+		requireSettled(t, func() bool { return srv.Subscribers("src") == 1 }, "src not subscribed")
 	})
 }
 
@@ -584,13 +586,13 @@ func TestSubscriberCloseAfterTake(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, obj.HasSubscribers)
+		requireSettled(t, obj.HasSubscribers, "subscriber did not attach to the object")
 		sub.Store(s)
 		if err := obj.Notify(ctx, "n", nil); err != nil {
 			t.Fatal(err)
 		}
 		await(t, closed, "close after take")
-		waitFor(t, func() bool { return c.Stats().BufferedBytes == 0 })
+		requireSettled(t, func() bool { return c.Stats().BufferedBytes == 0 }, "buffered bytes not released after Close")
 		if runs.Load() != 0 {
 			t.Fatal("handler ran after Close returned")
 		}
@@ -805,7 +807,7 @@ func TestSubscribeKnownPathAfterLoss(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv.DropClients()
-		waitFor(t, func() bool { return c.ID() == 0 })
+		requireSettled(t, func() bool { return c.ID() == 0 }, "connection did not notice the loss of ubusd")
 		if err := sub.Subscribe(ctx, "svc"); !errors.Is(err, ErrConnectionLost) {
 			t.Fatalf("Subscribe after the connection was lost: %v", err)
 		}
@@ -815,12 +817,14 @@ func TestSubscribeKnownPathAfterLoss(t *testing.T) {
 // watchedRetryFixture watches a missing path, then publishes it while
 // ubusd keeps back the answer to every subscribe, so that subscribing it
 // times out.
+const watchedRetryRequestTimeout = 150 * time.Millisecond
+
 func watchedRetryFixture(t *testing.T, opts ...Option) (srv *fakeubusd.Server, c *Conn, sub *Subscriber, obj *Object, release func()) {
 	t.Helper()
 	n := newPipeNet(t)
 	srv = n.server()
 	ctx := ctxT(t)
-	c = dialPipeT(t, n, append([]Option{WithRequestTimeout(150 * time.Millisecond)}, opts...)...)
+	c = dialPipeT(t, n, append([]Option{WithRequestTimeout(watchedRetryRequestTimeout)}, opts...)...)
 	var err error
 	if sub, err = c.NewSubscriber(ctx, noopHandler); err != nil {
 		t.Fatal(err)
@@ -851,11 +855,14 @@ func subscriptionFailure(c *Conn, path string) *RestoreFailure {
 // retried, reported in RestoreStatus meanwhile, and subscribed in the end.
 func TestWatchRetriesFailedSubscribe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srv, c, _, _, release := watchedRetryFixture(t, WithRestoreRetry(100, func(int) time.Duration { return 20 * time.Millisecond }))
-		waitFor(t, func() bool { return subscriptionFailure(c, "late") != nil })
+		const retryDelay = 20 * time.Millisecond
+		srv, c, _, _, release := watchedRetryFixture(t, WithRestoreRetry(100, func(int) time.Duration { return retryDelay }))
+		time.Sleep(watchedRetryRequestTimeout)
+		requireSettled(t, func() bool { return subscriptionFailure(c, "late") != nil }, "failed subscription not reported")
 		release()
-		waitFor(t, func() bool { return srv.Subscribers("late") == 1 })
-		waitFor(t, func() bool { return subscriptionFailure(c, "late") == nil })
+		time.Sleep(retryDelay)
+		requireSettled(t, func() bool { return srv.Subscribers("late") == 1 }, "late object not subscribed after the retry")
+		requireSettled(t, func() bool { return subscriptionFailure(c, "late") == nil }, "subscription failure not cleared")
 	})
 }
 
@@ -863,8 +870,10 @@ func TestWatchRetriesFailedSubscribe(t *testing.T) {
 // failure from RestoreStatus.
 func TestWatchRetryGivesUpAndUnsubscribe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srv, c, sub, _, release := watchedRetryFixture(t, WithRestoreRetry(1, func(int) time.Duration { return 10 * time.Millisecond }))
-		waitFor(t, func() bool { f := subscriptionFailure(c, "late"); return f != nil && f.GaveUp })
+		const retryDelay = 10 * time.Millisecond
+		srv, c, sub, _, release := watchedRetryFixture(t, WithRestoreRetry(1, func(int) time.Duration { return retryDelay }))
+		time.Sleep(2*watchedRetryRequestTimeout + retryDelay + time.Millisecond)
+		requireSettled(t, func() bool { f := subscriptionFailure(c, "late"); return f != nil && f.GaveUp }, "subscription failure did not reach GaveUp")
 		if f := subscriptionFailure(c, "late"); f.Attempts != 2 {
 			t.Fatalf("attempts: %+v", f)
 		}
@@ -886,7 +895,8 @@ func TestWatchRetryGivesUpAndUnsubscribe(t *testing.T) {
 func TestWatchRetryEndsWithShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, c, _, _, _ := watchedRetryFixture(t, WithRestoreRetry(1000, func(int) time.Duration { return time.Hour }))
-		waitFor(t, func() bool { return subscriptionFailure(c, "late") != nil })
+		time.Sleep(watchedRetryRequestTimeout)
+		requireSettled(t, func() bool { return subscriptionFailure(c, "late") != nil }, "failed subscription not reported")
 		if err := c.Shutdown(shortCtx(t, quick)); err != nil {
 			t.Fatal(err)
 		}

@@ -348,7 +348,7 @@ func TestHandlerContextExpires(t *testing.T) {
 		go func() { _, err := caller.Call(ctx, "held", "m", nil); heldRes <- err }()
 		await(t, held, "handler")
 		sres := shutdownAsync(c, ctx)
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		if _, err := c.Lookup(stale, "svc"); !errors.Is(err, ErrShuttingDown) {
 			t.Fatalf("call with the context of a returned handler: %v", err)
 		}

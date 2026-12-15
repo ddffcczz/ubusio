@@ -595,11 +595,11 @@ func TestShutdownResultsPerCaller(t *testing.T) {
 			var shortCh, longCh chan error
 			if longFirst {
 				longCh = shutdownAsync(c, long)
-				waitFor(t, func() bool { return draining(c) })
+				requireDraining(t, c)
 				shortCh = shutdownAsync(c, short)
 			} else {
 				shortCh = shutdownAsync(c, short)
-				waitFor(t, func() bool { return draining(c) })
+				requireDraining(t, c)
 				longCh = shutdownAsync(c, long)
 			}
 			if err := recvErr(t, shortCh, "short Shutdown"); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrShutdownAborted) {
@@ -627,7 +627,7 @@ func TestCloseDuringShutdown(t *testing.T) {
 		go other.Call(ctx, "svc", "m", nil)
 		await(t, started, "handler")
 		res := shutdownAsync(c, ctx)
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		within(t, quick, "Close", func() { c.Close() })
 		if err := recvErr(t, res, "Shutdown"); !errors.Is(err, ErrShutdownAborted) {
 			t.Fatalf("got %v", err)
@@ -655,7 +655,7 @@ func TestShutdownOwnContextWinsOverForce(t *testing.T) {
 		go other.Call(ctx, "svc", "m", nil)
 		await(t, started, "handler")
 		res := shutdownAsync(c, loser)
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		c.Close()
 		if err := recvErr(t, res, "Shutdown"); !errors.Is(err, context.Canceled) || errors.Is(err, ErrShutdownAborted) {
 			t.Fatalf("got %v", err)
@@ -712,9 +712,11 @@ func TestNoDialsAfterShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newPipeNet(t)
 		ctx := ctxT(t)
-		c := dialPipeT(t, n, WithReconnect(func(int) time.Duration { return 20 * time.Millisecond }))
+		const redialDelay = 20 * time.Millisecond
+		c := dialPipeT(t, n, WithReconnect(func(int) time.Duration { return redialDelay }))
 		srv, _ := n.restartRefusing()
-		waitFor(t, func() bool { return c.ID() == 0 && srv.DialCount() >= 2 })
+		time.Sleep(2 * redialDelay)
+		requireSettled(t, func() bool { return c.ID() == 0 && srv.DialCount() >= 2 }, "connection did not make two dial attempts against the refusing ubusd")
 		pending := make(chan error, 1)
 		go func() { _, err := c.Lookup(ctx, "x"); pending <- err }()
 		before, start := srv.DialCount(), time.Now()
@@ -766,10 +768,10 @@ func TestNoReconnectWhileDraining(t *testing.T) {
 		go other.Call(ctx, "svc", "m", nil)
 		await(t, started, "handler")
 		res := shutdownAsync(c, ctx)
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		before := srv.DialCount()
 		srv.DropClients() // the daemon stays reachable
-		waitFor(t, func() bool { return c.ID() == 0 })
+		requireSettled(t, func() bool { return c.ID() == 0 }, "connection did not notice the loss of the link")
 		close(lost)
 		if err := recvErr(t, callErr, "handler call"); !errors.Is(err, ErrShuttingDown) {
 			t.Fatalf("call of the handler with the link down: %v", err)
@@ -838,7 +840,7 @@ func TestDrainingKeepsTransport(t *testing.T) {
 		}()
 		await(t, seen, "request in flight")
 		res := shutdownAsync(c, ctx)
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		if _, err := c.Call(ctx, "dep", "get", nil); !errors.Is(err, ErrShuttingDown) {
 			t.Fatalf("external call: %v", err)
 		}
@@ -911,7 +913,7 @@ func TestShutdownBeforeInstall(t *testing.T) {
 		if installed.Load() != 0 {
 			t.Fatal("the restored session was installed after Shutdown started")
 		}
-		waitFor(t, func() bool { return srv.ClientCount() == 0 })
+		requireSettled(t, func() bool { return srv.ClientCount() == 0 }, "client not disconnected from ubusd after Shutdown")
 		if srv.PatternCount() != 0 || srv.MonitorCount() != 0 {
 			t.Fatalf("patterns %d, monitors %d", srv.PatternCount(), srv.MonitorCount())
 		}
@@ -937,7 +939,7 @@ func TestLateInvokesAllAnswered(t *testing.T) {
 		peer.send(msgInvoke, 1, obj.ID(), body)
 		await(t, started, "handler")
 		res := shutdownAsync(c, ctx)
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		// Let the refusals pile up behind a write in progress.
 		wlock := c.sessionNow().wlock
 		wlock <- struct{}{}
@@ -1012,7 +1014,7 @@ func TestShutdownWaitsForRegistrationInFlight(t *testing.T) {
 		go func() { _, err := c.Listen(ctx, func(Event) {}, "x"); listen <- err }()
 		await(t, seen, "registration")
 		res := shutdownAsync(c, ctx)
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		select {
 		case err := <-res:
 			t.Fatalf("Shutdown returned with a request in flight: %v", err)
@@ -1047,7 +1049,7 @@ func TestShutdownWaitsForCallBetweenRequests(t *testing.T) {
 		go func() { _, err := c.Call(ctx, "svc", "m", nil); call <- err }()
 		await(t, at, "lookup")
 		res := shutdownAsync(c, ctx)
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		select {
 		case err := <-res:
 			t.Fatalf("Shutdown returned between the requests of a call: %v", err)
@@ -1102,7 +1104,7 @@ func TestInvokeStreamDoesNotHoldShutdown(t *testing.T) {
 		send()
 		await(t, started, "handler")
 		res := shutdownAsync(c, shortCtx(t, 5*time.Second))
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		stream.Store(true)
 		defer stream.Store(false)
 		send() // refused: starts the stream
@@ -1134,7 +1136,7 @@ func TestShutdownFlushesOwedReplies(t *testing.T) {
 		p.send(msgInvoke, 1, obj.ID(), body)
 		await(t, started, "handler")
 		res := shutdownAsync(c, ctxT(t))
-		waitFor(t, func() bool { return draining(c) })
+		requireDraining(t, c)
 		block.Store(true)
 		p.send(msgInvoke, 2, obj.ID(), body)
 		await(t, writing, "refusal")
@@ -1230,7 +1232,7 @@ func TestDrainRechecksAfterFlush(t *testing.T) {
 		await(t, held, "handler")
 		res := make(chan error, 1)
 		go func() { res <- c.Shutdown(ctx) }()
-		waitFor(t, c.draining)
+		requireDraining(t, c)
 		armed.Store(true)
 		go caller.Call(ctx, "svc", "m", nil) // refused: queues a reply
 		await(t, atReply, "reply writer")
@@ -1329,14 +1331,14 @@ func TestShutdownCompletesQueuedWork(t *testing.T) {
 			defer q.mu.Unlock()
 			return len(q.pending)
 		}
-		waitFor(t, func() bool {
+		requireSettled(t, func() bool {
 			o.pmu.Lock()
 			n := len(o.pending)
 			o.pmu.Unlock()
 			return n == 5 && queued(l.queue) == 3 && queued(s.queue) == 1
-		})
+		}, "notifications were not queued behind the blocked handlers")
 		res := shutdownAsync(c, ctx)
-		waitFor(t, c.draining)
+		requireDraining(t, c)
 		pending(t, res, "Shutdown")
 		release()
 		if err := recvErr(t, res, "Shutdown"); err != nil {
@@ -1388,7 +1390,7 @@ func TestDrainConfirmsAfterOwedReplies(t *testing.T) {
 		go caller.CallID(ctxT(t), o.ID(), "m", nil)
 		r := <-reqs
 		res := shutdownAsync(c, ctxT(t))
-		waitFor(t, c.draining)
+		requireDraining(t, c)
 		pinged, release := srv.Hold("ping")
 		defer release()
 		armed.Store(true)
@@ -1486,7 +1488,7 @@ func TestShutdownWaitsForSubscription(t *testing.T) {
 				go func() { done <- do(ctxT(t), s, o.ID()) }()
 				await(t, at, "subscription")
 				res := shutdownAsync(c, ctxT(t))
-				waitFor(t, c.draining)
+				requireDraining(t, c)
 				pending(t, res, "Shutdown")
 				unblock()
 				if err := recvErr(t, done, name); err != nil {

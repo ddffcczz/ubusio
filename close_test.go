@@ -56,7 +56,7 @@ func TestConnCloseReleasesQueuedWork(t *testing.T) {
 			t.Fatalf("%d bytes still buffered after Close", got)
 		}
 		close(block)
-		waitFor(t, func() bool { return server.Stats().BufferedBytes == 0 })
+		requireSettled(t, func() bool { return server.Stats().BufferedBytes == 0 }, "buffered bytes not released after the running handler returned")
 		time.Sleep(100 * time.Millisecond)
 		if runs.Load() != ran {
 			t.Fatalf("queued handlers ran after Close: %d -> %d", ran, runs.Load())
@@ -115,7 +115,7 @@ func TestReceiverCloseContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, obj.HasSubscribers)
+			requireSettled(t, obj.HasSubscribers, "subscriber did not attach to the object")
 			return func() { s.Close() }, func() { obj.Notify(ctxT(t), "n", blobmsg.Table{{Name: "s", Value: big}}) }
 		}},
 	}
@@ -145,7 +145,7 @@ func TestReceiverCloseContract(t *testing.T) {
 					t.Fatalf("%d bytes still buffered after Close (queued items not discarded)", got)
 				}
 				close(block)
-				waitFor(t, func() bool { return c.Stats().BufferedBytes == 0 })
+				requireSettled(t, func() bool { return c.Stats().BufferedBytes == 0 }, "buffered bytes not released after the running handler returned")
 				time.Sleep(100 * time.Millisecond)
 				if n := runs.Load(); n != 1 {
 					t.Fatalf("%d handler invocations, want only the one that was running", n)
@@ -180,7 +180,7 @@ func TestNoQueuedEventsAfterClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		b.Send(ctx, "e", nil)
-		waitFor(t, func() bool { return calls.Load() == 1 })
+		requireSettled(t, func() bool { return calls.Load() == 1 }, "first handler call did not start")
 		b.Send(ctx, "e", nil)
 		b.Send(ctx, "e", nil)
 		time.Sleep(50 * time.Millisecond) // the second and third are queued

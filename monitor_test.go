@@ -199,18 +199,7 @@ func TestMonitorMissedAndDropped(t *testing.T) {
 			other.Send(ctx, "flood", blobmsg.Table{{Name: "s", Value: big}})
 		}
 		close(block)
-		// Wait until the counters stop moving, then compare them.
-		var last [2]uint64
-		stable := 0
-		waitFor(t, func() bool {
-			cur := [2]uint64{mon.Dropped(), mon.Missed()}
-			if cur == last {
-				stable++
-			} else {
-				stable, last = 0, cur
-			}
-			return stable > 30
-		})
+		synctest.Wait()
 		if mon.Dropped() == 0 || mon.Missed() == 0 {
 			t.Logf("dropped %d missed %d", mon.Dropped(), mon.Missed())
 		}
@@ -243,9 +232,9 @@ func TestMonitorBudgetReturned(t *testing.T) {
 		for range 300 {
 			other.Send(ctx, "x", nil)
 		}
-		waitFor(t, func() bool { return mon.Dropped() > 0 })
+		requireSettled(t, func() bool { return mon.Dropped() > 0 }, "monitor did not drop events")
 		close(block)
-		waitFor(t, func() bool { return mc.Stats().BufferedBytes == 0 && mon.queued.Load() == 0 })
+		requireSettled(t, func() bool { return mc.Stats().BufferedBytes == 0 && mon.queued.Load() == 0 }, "monitor queue did not drain")
 	})
 }
 
@@ -317,14 +306,16 @@ func TestMonitorRemovedAfterFailedAdd(t *testing.T) {
 		n := newPipeNet(t)
 		srv := n.server()
 		mc := dialPipeT(t, n)
-		srv.SetMonitorReplyDelay(300 * time.Millisecond)
+		const replyDelay = 300 * time.Millisecond
+		srv.SetMonitorReplyDelay(replyDelay)
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		if _, err := mc.Monitor(ctx, func(MonitorEvent) {}); err == nil {
 			t.Fatal("expected a timeout")
 		}
 		srv.SetMonitorReplyDelay(0)
-		waitFor(t, func() bool { return srv.MonitorCount() == 0 })
+		time.Sleep(replyDelay)
+		requireSettled(t, func() bool { return srv.MonitorCount() == 0 }, "monitor registration not undone after the timeout")
 		// And the slot is free.
 		if _, err := mc.Monitor(ctxT(t), func(MonitorEvent) {}); err != nil {
 			t.Fatal(err)
@@ -426,7 +417,7 @@ func TestMonitorIgnoresOtherSession(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, func() bool { return reports.Load() >= 1 }) // the reply to the registration
+		requireSettled(t, func() bool { return reports.Load() >= 1 }, "reply to the monitor registration was not reported")
 		other.mu.Lock()
 		foreign := other.sess
 		other.mu.Unlock()
@@ -543,7 +534,7 @@ func TestMonitorRetryAfterAmbiguousAdd(t *testing.T) {
 				t.Fatalf("run %d: %d monitors after the retry", i, n)
 			}
 			c.Close()
-			waitFor(t, func() bool { return srv.MonitorCount() == 0 })
+			requireSettled(t, func() bool { return srv.MonitorCount() == 0 }, "monitor not removed at ubusd after Close")
 		}
 	})
 }
@@ -600,7 +591,7 @@ func TestMonitorAfterCloseInProgress(t *testing.T) {
 				t.Fatalf("round %d: %d monitors", i, n)
 			}
 			c2.Close()
-			waitFor(t, func() bool { return srv.MonitorCount() == 1 })
+			requireSettled(t, func() bool { return srv.MonitorCount() == 1 }, "second monitor not removed at ubusd after Close")
 		}
 	})
 }

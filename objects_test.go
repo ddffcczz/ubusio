@@ -458,7 +458,7 @@ func TestNotifyWaitTimeout(t *testing.T) {
 		if err := sub.Subscribe(ctx, "svc"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, obj.HasSubscribers)
+		requireSettled(t, obj.HasSubscribers, "subscriber did not attach to the object")
 		short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer cancel()
 		res, err := obj.NotifyWait(short, "x", nil)

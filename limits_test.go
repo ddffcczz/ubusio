@@ -132,7 +132,7 @@ func TestMemoryBudget(t *testing.T) {
 		if st.BudgetExceeded == 0 {
 			t.Fatal("budget refusal not counted")
 		}
-		waitFor(t, func() bool { return c.Stats().BufferedBytes == 0 })
+		requireSettled(t, func() bool { return c.Stats().BufferedBytes == 0 }, "buffered bytes not released after the budget refusal")
 
 		// The connection still works.
 		go func() {
