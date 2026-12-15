@@ -29,250 +29,247 @@ func fastBackoff() Option {
 }
 
 func TestReconnectRestoresEverything(t *testing.T) {
-	srv := startServer(t)
-	ctx := ctxT(t)
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		srv := n.server()
+		ctx := ctxT(t)
 
-	reconnected := make(chan error, 4)
-	disconnected := make(chan error, 4)
-	var calls atomic.Int32
-	block := make(chan struct{})
+		reconnected := make(chan error, 4)
+		disconnected := make(chan error, 4)
+		var calls atomic.Int32
+		block := make(chan struct{})
 
-	a := dialT(t, srv, fastBackoff(),
-		OnReconnect(func(c *Conn, err error) { reconnected <- err }),
-		OnDisconnect(func(c *Conn, err error) { disconnected <- err }))
-	b := dialT(t, srv, fastBackoff())
+		a := dialPipeT(t, n, fastBackoff(),
+			OnReconnect(func(c *Conn, err error) { reconnected <- err }),
+			OnDisconnect(func(c *Conn, err error) { disconnected <- err }))
+		b := dialPipeT(t, n, fastBackoff())
 
-	// a publishes an object, listens for events and subscribes to b.
-	obj, err := a.AddObject(ctx, "svc.a", []Method{
-		{Name: "ping", Handler: func(ctx context.Context, r *Request) error {
-			return r.Reply(map[string]any{"pong": true})
-		}},
-		{Name: "slow", Handler: func(ctx context.Context, r *Request) error {
-			calls.Add(1)
-			<-block
-			return nil
-		}},
+		// a publishes an object, listens for events and subscribes to b.
+		obj, err := a.AddObject(ctx, "svc.a", []Method{
+			{Name: "ping", Handler: func(ctx context.Context, r *Request) error {
+				return r.Reply(map[string]any{"pong": true})
+			}},
+			{Name: "slow", Handler: func(ctx context.Context, r *Request) error {
+				calls.Add(1)
+				<-block
+				return nil
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldID := obj.ID()
+		events := make(chan string, 16)
+		if _, err := a.Listen(ctx, func(ev Event) { events <- ev.Type }, "ev.*"); err != nil {
+			t.Fatal(err)
+		}
+		bobj, err := b.AddObject(ctx, "svc.b", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		notes := make(chan string, 16)
+		sub, err := a.NewSubscriber(ctx, func(ctx context.Context, r *Request) error { notes <- r.Method; return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sub.Subscribe(ctx, "svc.b"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, bobj.HasSubscribers)
+		if _, err := b.Call(ctx, "svc.a", "ping", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// A call in flight when ubusd dies fails and is not retried.
+		inflight := make(chan error, 1)
+		go func() { _, err := b.Call(ctx, "svc.a", "slow", nil); inflight <- err }()
+		waitFor(t, func() bool { return calls.Load() == 1 })
+
+		srv = n.restart()
+		if err := <-inflight; !errors.Is(err, ErrConnectionLost) {
+			t.Fatalf("in-flight call: %v", err)
+		}
+		close(block)
+		<-disconnected
+		if err := <-reconnected; err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+
+		// Object re-registered under a new id and reachable by path (the
+		// stale cached id in b was dropped).
+		waitFor(t, func() bool { return srv.HasPath("svc.a") && srv.HasPath("svc.b") })
+		if obj.ID() == oldID || obj.ID() == 0 {
+			t.Fatalf("object id not renewed: %d", obj.ID())
+		}
+		r, err := b.Call(ctx, "svc.a", "ping", nil)
+		if p, _ := r.Bool("pong"); err != nil || !p {
+			t.Fatalf("call after reconnect: %v %v", r, err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("slow handler ran %d times", calls.Load())
+		}
+
+		// Event pattern re-registered.
+		if err := b.Send(ctx, "ev.x", nil); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case typ := <-events:
+			if typ != "ev.x" {
+				t.Fatal(typ)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("event not delivered after reconnect")
+		}
+
+		// Path subscription re-established (b's object was re-registered
+		// by b's own reconnect).
+		waitFor(t, bobj.HasSubscribers)
+		if err := bobj.Notify(ctx, "hello", nil); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case m := <-notes:
+			if m != "hello" {
+				t.Fatal(m)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("notification not delivered after reconnect")
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldID := obj.ID()
-	events := make(chan string, 16)
-	if _, err := a.Listen(ctx, func(ev Event) { events <- ev.Type }, "ev.*"); err != nil {
-		t.Fatal(err)
-	}
-	bobj, err := b.AddObject(ctx, "svc.b", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	notes := make(chan string, 16)
-	sub, err := a.NewSubscriber(ctx, func(ctx context.Context, r *Request) error { notes <- r.Method; return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sub.Subscribe(ctx, "svc.b"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, bobj.HasSubscribers)
-	if _, err := b.Call(ctx, "svc.a", "ping", nil); err != nil {
-		t.Fatal(err)
-	}
-
-	// A call in flight when ubusd dies fails and is not retried.
-	inflight := make(chan error, 1)
-	go func() { _, err := b.Call(ctx, "svc.a", "slow", nil); inflight <- err }()
-	waitFor(t, func() bool { return calls.Load() == 1 })
-
-	srv = restart(t, srv)
-	if err := <-inflight; !errors.Is(err, ErrConnectionLost) {
-		t.Fatalf("in-flight call: %v", err)
-	}
-	close(block)
-	<-disconnected
-	if err := <-reconnected; err != nil {
-		t.Fatalf("restore: %v", err)
-	}
-
-	// Object re-registered under a new id and reachable by path (the
-	// stale cached id in b was dropped).
-	waitFor(t, func() bool { return srv.HasPath("svc.a") && srv.HasPath("svc.b") })
-	if obj.ID() == oldID || obj.ID() == 0 {
-		t.Fatalf("object id not renewed: %d", obj.ID())
-	}
-	r, err := b.Call(ctx, "svc.a", "ping", nil)
-	if p, _ := r.Bool("pong"); err != nil || !p {
-		t.Fatalf("call after reconnect: %v %v", r, err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("slow handler ran %d times", calls.Load())
-	}
-
-	// Event pattern re-registered.
-	if err := b.Send(ctx, "ev.x", nil); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case typ := <-events:
-		if typ != "ev.x" {
-			t.Fatal(typ)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("event not delivered after reconnect")
-	}
-
-	// Path subscription re-established (b's object was re-registered
-	// by b's own reconnect).
-	waitFor(t, bobj.HasSubscribers)
-	if err := bobj.Notify(ctx, "hello", nil); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case m := <-notes:
-		if m != "hello" {
-			t.Fatal(m)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("notification not delivered after reconnect")
-	}
 }
 
 func TestRequestsWaitForReconnect(t *testing.T) {
-	srv := startServer(t)
-	path := srv.Path()
-	c := dialT(t, srv, fastBackoff())
-	srv.Close()
-	waitFor(t, func() bool { return c.ID() == 0 })
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		c := dialPipeT(t, n, fastBackoff())
+		n.stopServer()
+		waitFor(t, func() bool { return c.ID() == 0 })
 
-	done := make(chan error, 1)
-	go func() {
-		_, err := c.Objects(ctxT(t), "")
-		done <- err
-	}()
-	time.Sleep(50 * time.Millisecond)
-	n, err := fakeubusd.Listen(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Close()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Objects(ctxT(t), "")
+			done <- err
+		}()
+		time.Sleep(50 * time.Millisecond)
+		n.startServer()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 
-	// Without a server, requests end with their context.
-	n.Close()
-	waitFor(t, func() bool { return c.ID() == 0 })
-	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	if _, err := c.Objects(short, ""); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("got %v", err)
-	}
-	// Close interrupts the reconnect loop promptly.
-	start := time.Now()
-	c.Close()
-	if time.Since(start) > 2*time.Second {
-		t.Fatal("close blocked")
-	}
+		// Without a server, requests end with their context.
+		n.stopServer()
+		waitFor(t, func() bool { return c.ID() == 0 })
+		short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := c.Objects(short, ""); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v", err)
+		}
+		// Close interrupts the reconnect loop promptly.
+		start := time.Now()
+		c.Close()
+		if time.Since(start) > 2*time.Second {
+			t.Fatal("close blocked")
+		}
+	})
 }
 
 func TestLazyConnect(t *testing.T) {
-	srv := startServer(t)
-	path := srv.Path()
-	srv.Close()
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		n.stopServer()
 
-	reconnected := make(chan struct{}, 1)
-	c, err := Dial(ctxT(t), WithSocketPath(path), WithLazyConnect(),
-		OnReconnect(func(*Conn, error) { reconnected <- struct{}{} }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if c.ID() != 0 {
-		t.Fatal("connected too early")
-	}
-	if _, err := c.Objects(ctxT(t), ""); err == nil {
-		t.Fatal("request without server succeeded")
-	}
+		reconnected := make(chan struct{}, 1)
+		c, err := Dial(ctxT(t), withDial(n.dial), WithLazyConnect(),
+			OnReconnect(func(*Conn, error) { reconnected <- struct{}{} }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if c.ID() != 0 {
+			t.Fatal("connected too early")
+		}
+		if _, err := c.Objects(ctxT(t), ""); err == nil {
+			t.Fatal("request without server succeeded")
+		}
 
-	srv1, err := fakeubusd.Listen(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := ctxT(t)
-	obj, err := c.AddObject(ctx, "lazy", []Method{{Name: "m", Handler: func(context.Context, *Request) error { return nil }}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.ID() == 0 || !srv1.HasPath("lazy") {
-		t.Fatal("not connected")
-	}
+		srv1 := n.startServer()
+		ctx := ctxT(t)
+		obj, err := c.AddObject(ctx, "lazy", []Method{{Name: "m", Handler: func(context.Context, *Request) error { return nil }}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ID() == 0 || !srv1.HasPath("lazy") {
+			t.Fatal("not connected")
+		}
 
-	// After a loss the next request reconnects and restores the object.
-	srv2 := restart(t, srv1)
-	waitFor(t, func() bool { return c.ID() == 0 })
-	if srv2.HasPath("lazy") {
-		t.Fatal("restored without a request")
-	}
-	if _, err := c.Objects(ctx, ""); err != nil {
-		t.Fatal(err)
-	}
-	<-reconnected
-	if !srv2.HasPath("lazy") || obj.ID() == 0 {
-		t.Fatal("object not restored")
-	}
+		// After a loss the next request reconnects and restores the object.
+		srv2 := n.restart()
+		waitFor(t, func() bool { return c.ID() == 0 })
+		if srv2.HasPath("lazy") {
+			t.Fatal("restored without a request")
+		}
+		if _, err := c.Objects(ctx, ""); err != nil {
+			t.Fatal(err)
+		}
+		<-reconnected
+		if !srv2.HasPath("lazy") || obj.ID() == 0 {
+			t.Fatal("object not restored")
+		}
+	})
 }
 
 func TestRemoveWhileDisconnected(t *testing.T) {
-	srv := startServer(t)
-	path := srv.Path()
-	c := dialT(t, srv, fastBackoff())
-	ctx := ctxT(t)
-	obj, err := c.AddObject(ctx, "gone", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l, err := c.Listen(ctx, func(Event) {}, "x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.Close()
-	waitFor(t, func() bool { return c.ID() == 0 })
-	if err := obj.Remove(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	n, err := fakeubusd.Listen(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Close()
-	waitFor(t, func() bool { return c.ID() != 0 })
-	if n.HasPath("gone") || n.PatternCount() != 0 {
-		t.Fatal("removed registrations were restored")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		c := dialPipeT(t, n, fastBackoff())
+		ctx := ctxT(t)
+		obj, err := c.AddObject(ctx, "gone", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := c.Listen(ctx, func(Event) {}, "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.stopServer()
+		waitFor(t, func() bool { return c.ID() == 0 })
+		if err := obj.Remove(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		srv := n.startServer()
+		waitFor(t, func() bool { return c.ID() != 0 })
+		if srv.HasPath("gone") || srv.PatternCount() != 0 {
+			t.Fatal("removed registrations were restored")
+		}
+	})
 }
 
 func TestReconnectRestoreConflict(t *testing.T) {
-	srv := startServer(t)
-	errs := make(chan error, 2)
-	a := dialT(t, srv, fastBackoff(), OnReconnect(func(c *Conn, err error) { errs <- err }))
-	ctx := ctxT(t)
-	if _, err := a.AddObject(ctx, "taken", nil); err != nil {
-		t.Fatal(err)
-	}
-	srv = restart(t, srv)
-	// Another client grabs the path before a reconnects... or not; both
-	// outcomes are valid, but a failed restore must be reported.
-	other := dialT(t, srv)
-	_, otherErr := other.AddObject(ctx, "taken", nil)
-	err := <-errs
-	if otherErr == nil && !errors.Is(err, StatusInvalidArgument) {
-		t.Fatalf("conflict not reported: %v", err)
-	}
-	if otherErr != nil && err != nil {
-		t.Fatalf("unexpected restore error: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		errs := make(chan error, 2)
+		a := dialPipeT(t, n, fastBackoff(), OnReconnect(func(c *Conn, err error) { errs <- err }))
+		ctx := ctxT(t)
+		if _, err := a.AddObject(ctx, "taken", nil); err != nil {
+			t.Fatal(err)
+		}
+		n.restart()
+		// Another client grabs the path before a reconnects... or not; both
+		// outcomes are valid, but a failed restore must be reported.
+		other := dialPipeT(t, n)
+		_, otherErr := other.AddObject(ctx, "taken", nil)
+		err := <-errs
+		if otherErr == nil && !errors.Is(err, StatusInvalidArgument) {
+			t.Fatalf("conflict not reported: %v", err)
+		}
+		if otherErr != nil && err != nil {
+			t.Fatalf("unexpected restore error: %v", err)
+		}
+	})
 }
 
 func TestExponentialBackoff(t *testing.T) {
@@ -290,25 +287,21 @@ func TestExponentialBackoff(t *testing.T) {
 }
 
 func TestReconnectLoopSurvivesRepeatedLoss(t *testing.T) {
-	srv := startServer(t)
-	path := srv.Path()
-	c := dialT(t, srv, fastBackoff())
-	ctx := ctxT(t)
-	if _, err := c.AddObject(ctx, "persist", nil); err != nil {
-		t.Fatal(err)
-	}
-	// A pure server makes no requests: only the background loop can
-	// bring it back, every time.
-	for range 5 {
-		srv.Close()
-		var err error
-		if srv, err = fakeubusd.Listen(path); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		c := dialPipeT(t, n, fastBackoff())
+		ctx := ctxT(t)
+		if _, err := c.AddObject(ctx, "persist", nil); err != nil {
 			t.Fatal(err)
 		}
-		cur := srv
-		waitFor(t, func() bool { return cur.HasPath("persist") })
-	}
-	srv.Close()
+		// A pure server makes no requests: only the background loop can
+		// bring it back, every time.
+		for range 5 {
+			n.stopServer()
+			srv := n.startServer()
+			waitFor(t, func() bool { return srv.HasPath("persist") })
+		}
+	})
 }
 
 func TestWithReconnectOptionSharedByConcurrentConns(t *testing.T) {
