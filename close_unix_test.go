@@ -86,40 +86,6 @@ func errChan(c <-chan error) chan error {
 	return out
 }
 
-// Backoff functions are user code: closing from them must not deadlock.
-func TestCloseFromBackoff(t *testing.T) {
-	for _, which := range []string{"reconnect", "restore"} {
-		t.Run(which, func(t *testing.T) {
-			srv := startServer(t)
-			var conn atomic.Pointer[Conn]
-			res := make(chan error, 1)
-			closeIt := func(int) time.Duration {
-				if c := conn.Swap(nil); c != nil {
-					res <- c.Close()
-				}
-				return time.Millisecond
-			}
-			opts := []Option{WithReconnect(closeIt)}
-			if which == "restore" {
-				opts = []Option{quickBackoff(), WithRestoreRetry(3, closeIt)}
-			}
-			c := dialT(t, srv, opts...)
-			if _, err := c.AddObject(ctxT(t), "svc", nil); err != nil {
-				t.Fatal(err)
-			}
-			conn.Store(c)
-			if which == "restore" {
-				restartWithSquatter(t, srv, "svc")
-			} else {
-				srv.DropClients()
-			}
-			if err := recvErr(t, res, "Close"); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
 // After a forced close only the workers still inside user handlers remain,
 // and they end with the handlers.
 func TestNoLibraryGoroutinesAfterForcedClose(t *testing.T) {

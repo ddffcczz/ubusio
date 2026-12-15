@@ -441,3 +441,39 @@ func TestNoHandlerStartsAfterClose(t *testing.T) {
 		}
 	}
 }
+
+// Backoff functions are user code: closing from them must not deadlock.
+func TestCloseFromBackoff(t *testing.T) {
+	for _, which := range []string{"reconnect", "restore"} {
+		t.Run(which, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newPipeNet(t)
+				var conn atomic.Pointer[Conn]
+				res := make(chan error, 1)
+				closeIt := func(int) time.Duration {
+					if c := conn.Swap(nil); c != nil {
+						res <- c.Close()
+					}
+					return time.Millisecond
+				}
+				opts := []Option{WithReconnect(closeIt)}
+				if which == "restore" {
+					opts = []Option{quickBackoff(), WithRestoreRetry(3, closeIt)}
+				}
+				c := dialPipeT(t, n, opts...)
+				if _, err := c.AddObject(ctxT(t), "svc", nil); err != nil {
+					t.Fatal(err)
+				}
+				conn.Store(c)
+				if which == "restore" {
+					n.restartWithSquatter(t, "svc")
+				} else {
+					n.server().DropClients()
+				}
+				if err := recvErr(t, res, "Close"); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}

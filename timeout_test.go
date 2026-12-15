@@ -315,3 +315,57 @@ func TestRegistrationTimeoutWholeCall(t *testing.T) {
 		}
 	})
 }
+
+// Only the context of a handler that is running, or of a deferred request
+// not yet completed, passes while draining.
+func TestHandlerContextExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newPipeNet(t)
+		ctx := ctxT(t)
+		c := dialPipeT(t, n)
+		caller := dialPipeT(t, n)
+		done := make(chan context.Context, 1)
+		deferred := make(chan *Request, 1)
+		dctx := make(chan context.Context, 1)
+		if _, err := c.AddObject(ctx, "svc", []Method{
+			{Name: "quick", Handler: func(h context.Context, _ *Request) error { done <- h; return nil }},
+			{Name: "later", Handler: func(h context.Context, r *Request) error { r.Defer(); dctx <- h; deferred <- r; return nil }},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := caller.Call(ctx, "svc", "quick", nil); err != nil {
+			t.Fatal(err)
+		}
+		stale := <-done
+		res := make(chan error, 1)
+		go func() { _, err := caller.Call(ctx, "svc", "later", nil); res <- err }()
+		r, open := <-deferred, <-dctx
+		_, held, release := heldObject(t, c, "held")
+		heldRes := make(chan error, 1)
+		go func() { _, err := caller.Call(ctx, "held", "m", nil); heldRes <- err }()
+		await(t, held, "handler")
+		sres := shutdownAsync(c, ctx)
+		waitFor(t, func() bool { return draining(c) })
+		if _, err := c.Lookup(stale, "svc"); !errors.Is(err, ErrShuttingDown) {
+			t.Fatalf("call with the context of a returned handler: %v", err)
+		}
+		if _, err := c.Lookup(open, "svc"); err != nil {
+			t.Fatalf("call for an open deferred request: %v", err)
+		}
+		if err := c.Shutdown(open); !errors.Is(err, ErrShutdownInHandler) {
+			t.Fatalf("Shutdown for an open deferred request: %v", err)
+		}
+		staleRes := shutdownAsync(c, stale)
+		pending(t, staleRes, "Shutdown with an old handler context")
+		r.Complete(nil)
+		if _, err := c.Lookup(open, "svc"); !errors.Is(err, ErrShuttingDown) {
+			t.Fatalf("call for a completed deferred request: %v", err)
+		}
+		release()
+		for _, ch := range []chan error{sres, staleRes, res, heldRes} {
+			if err := recvErr(t, ch, "result"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
