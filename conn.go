@@ -266,7 +266,10 @@ func (c *Conn) dial(ctx context.Context) (*session, error) {
 	return s, nil
 }
 
-func (c *Conn) connect(ctx context.Context) (*net.UnixConn, error) {
+func (c *Conn) connect(ctx context.Context) (net.Conn, error) {
+	if dial := c.opts.hooks.dial; dial != nil {
+		return dial(ctx)
+	}
 	var d net.Dialer
 	nc, err := d.DialContext(ctx, "unix", c.opts.socketPath)
 	if err != nil && !c.opts.explicitPath && c.opts.socketPath == DefaultSocketPath && isNotExist(err) {
@@ -275,7 +278,7 @@ func (c *Conn) connect(ctx context.Context) (*net.UnixConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ubusio: connect: %w", err)
 	}
-	return nc.(*net.UnixConn), nil
+	return nc, nil
 }
 
 func isNotExist(err error) bool {
@@ -475,7 +478,7 @@ func replyStatus(m *message) error {
 // session is one socket connection with its reader goroutine.
 type session struct {
 	c  *Conn
-	nc *net.UnixConn
+	nc net.Conn
 	id uint32
 
 	wlock chan struct{}
@@ -505,7 +508,7 @@ type session struct {
 	bigMonitor atomic.Bool
 }
 
-func newSession(c *Conn, nc *net.UnixConn) *session {
+func newSession(c *Conn, nc net.Conn) *session {
 	s := &session{
 		c:          c,
 		nc:         nc,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 )
 
@@ -75,6 +76,9 @@ func (c *Conn) invocationOf(ctx context.Context) *Request {
 
 // testHooks let tests stop the library at precise points.
 type testHooks struct {
+	// dial replaces the connection to ubusd; tests use it to run a session
+	// over an in-memory connection.
+	dial func(ctx context.Context) (net.Conn, error)
 	// dialed runs in Dial after the connection attempt, before the
 	// reconnector's token is returned.
 	dialed func(c *Conn)

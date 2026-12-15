@@ -18,11 +18,12 @@ type tryWriter struct {
 	werr error
 }
 
-func (w *tryWriter) init(nc *net.UnixConn) {
-	if nc == nil {
-		return // tests make sessions without a socket
+func (w *tryWriter) init(nc net.Conn) {
+	uc, isUnix := nc.(*net.UnixConn)
+	if !isUnix {
+		return
 	}
-	if rc, err := nc.SyscallConn(); err == nil {
+	if rc, err := uc.SyscallConn(); err == nil {
 		w.rc = rc
 		w.fn = w.step
 	}

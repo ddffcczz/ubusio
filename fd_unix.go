@@ -122,7 +122,11 @@ func receivedFile(oob []byte) (first *os.File, ok bool) {
 // socket accepts only part of the frame at once, the rest follows
 // without the descriptor, which is how libubus and ubusd do it. A
 // closed f fails with ErrInvalidFD before anything is written.
-func writeWithFD(nc *net.UnixConn, frame []byte, f *os.File) (int, error) {
+func writeWithFD(conn net.Conn, frame []byte, f *os.File) (int, error) {
+	nc, isUnix := conn.(*net.UnixConn)
+	if !isUnix {
+		return 0, ErrFDUnsupported
+	}
 	rc, err := f.SyscallConn()
 	if err != nil {
 		return 0, ErrInvalidFD
