@@ -75,6 +75,17 @@ func newRawPeer(t testing.TB, srv *fakeubusd.Server) *rawPeer {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newRawPeerOn(t, nc)
+}
+
+// newRawPeerPipe is newRawPeer over memory.
+func newRawPeerPipe(t testing.TB, srv *fakeubusd.Server) *rawPeer {
+	t.Helper()
+	return newRawPeerOn(t, srv.Pipe())
+}
+
+func newRawPeerOn(t testing.TB, nc net.Conn) *rawPeer {
+	t.Helper()
 	t.Cleanup(func() { nc.Close() })
 	p := &rawPeer{t: t, nc: nc, msgs: make(chan rawMsg, 1024)}
 	go p.read()
