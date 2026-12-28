@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `blobmsg.Encode`, `Marshal`, `AppendValue` and `Decode` no longer recurse
+  or loop without bound on a value that refers to itself (through struct
+  pointers, recursive map and slice types or a pointer to itself); they
+  return `ErrTooDeep`. `Encode` now applies the nesting limit
+  `DefaultMaxDepth`, which `Marshal` already enforced, and a chain of more
+  than `DefaultMaxDepth` pointers is rejected as too deep.
+
 ## v0.3.0 (2026-12-15)
 
 Raises the minimum Go version to 1.26 and moves the timing-heavy tests to

@@ -206,10 +206,18 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 			dst.Set(reflect.Zero(dst.Type()))
 			return nil
 		}
-		if dst.IsNil() {
-			dst.Set(reflect.New(dst.Type().Elem()))
+		// A chain has its own limit, as in indirect: a self-referential
+		// pointer type would allocate forever.
+		for hops := 0; dst.Kind() == reflect.Pointer; hops++ {
+			if hops == DefaultMaxDepth {
+				return &FieldError{Path: path, Err: ErrTooDeep}
+			}
+			if dst.IsNil() {
+				dst.Set(reflect.New(dst.Type().Elem()))
+			}
+			dst = dst.Elem()
 		}
-		return decodeInto(dst.Elem(), src, opts, path)
+		return decodeInto(dst, src, opts, path)
 	case reflect.String:
 		s, ok := src.(string)
 		if !ok {
@@ -413,32 +421,42 @@ func checkFieldType(t reflect.Type, visited map[reflect.Type]bool) error {
 
 // Encode converts a struct (or pointer to one) to a Table using the same
 // field rules as Decode. Fields tagged ",omitempty" are left out when
-// they hold their zero value.
+// they hold their zero value. Nesting deeper than DefaultMaxDepth, as in
+// a value that refers to itself, is ErrTooDeep.
 func Encode(v any) (Table, error) {
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() {
 		return nil, fmt.Errorf("%w: Encode needs a struct, got nil", ErrTypeMismatch)
 	}
-	for rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			return Table{}, nil
-		}
-		rv = rv.Elem()
+	rv, err := indirect(rv)
+	if err != nil {
+		return nil, err
+	}
+	if rv.Kind() == reflect.Pointer {
+		return Table{}, nil
 	}
 	if rv.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("%w: Encode needs a struct, got %s", ErrTypeMismatch, rv.Type())
 	}
-	out, err := encodeValue(rv, "")
+	out, err := encodeValue(rv, "", 1)
 	if err != nil {
 		return nil, err
 	}
 	return out.(Table), nil
 }
 
-func encodeValue(v reflect.Value, path string) (any, error) {
+// encodeValue converts v; depth is the nesting level v has if it is a
+// struct, slice or map.
+func encodeValue(v reflect.Value, path string, depth int) (any, error) {
 	switch v.Type() {
 	case tableType, arrayType:
 		return v.Interface(), nil
+	}
+	switch v.Kind() {
+	case reflect.Struct, reflect.Slice, reflect.Map:
+		if depth > DefaultMaxDepth {
+			return nil, &FieldError{Path: path, Err: ErrTooDeep}
+		}
 	}
 	switch v.Kind() {
 	case reflect.Pointer, reflect.Interface:
@@ -448,7 +466,14 @@ func encodeValue(v reflect.Value, path string) (any, error) {
 		if v.Kind() == reflect.Interface {
 			return v.Interface(), nil
 		}
-		return encodeValue(v.Elem(), path)
+		elem, err := indirect(v)
+		if err != nil {
+			return nil, &FieldError{Path: path, Err: err}
+		}
+		if elem.Kind() == reflect.Pointer {
+			return nil, nil
+		}
+		return encodeValue(elem, path, depth)
 	case reflect.String:
 		return v.String(), nil
 	case reflect.Bool:
@@ -466,7 +491,7 @@ func encodeValue(v reflect.Value, path string) (any, error) {
 	case reflect.Slice:
 		a := make(Array, v.Len())
 		for i := range a {
-			e, err := encodeValue(v.Index(i), fmt.Sprintf("%s[%d]", path, i))
+			e, err := encodeValue(v.Index(i), fmt.Sprintf("%s[%d]", path, i), depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -485,7 +510,7 @@ func encodeValue(v reflect.Value, path string) (any, error) {
 		slices.Sort(names)
 		t := make(Table, 0, len(names))
 		for _, n := range names {
-			e, err := encodeValue(v.MapIndex(reflect.ValueOf(n).Convert(v.Type().Key())), join(path, n))
+			e, err := encodeValue(v.MapIndex(reflect.ValueOf(n).Convert(v.Type().Key())), join(path, n), depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -503,7 +528,7 @@ func encodeValue(v reflect.Value, path string) (any, error) {
 			if f.omitEmpty && fv.IsZero() {
 				continue
 			}
-			e, err := encodeValue(fv, join(path, f.name))
+			e, err := encodeValue(fv, join(path, f.name), depth+1)
 			if err != nil {
 				return nil, err
 			}

@@ -87,7 +87,11 @@ func appendFields(dst []byte, v any, depth int) ([]byte, error) {
 	case map[string]Table:
 		return appendMap(dst, t, func(k string) any { return t[k] }, depth)
 	}
-	if isStruct(v) {
+	isStructValue, err := isStruct(v)
+	if err != nil {
+		return nil, err
+	}
+	if isStructValue {
 		t, err := Encode(v)
 		if err != nil {
 			return nil, err
@@ -179,12 +183,22 @@ func baseScalar(rv reflect.Value) (base any, ok bool) {
 	return nil, false
 }
 
-func isStruct(v any) bool {
-	rv := reflect.ValueOf(v)
-	for rv.Kind() == reflect.Pointer && !rv.IsNil() {
+func isStruct(v any) (bool, error) {
+	rv, err := indirect(reflect.ValueOf(v))
+	return rv.Kind() == reflect.Struct, err
+}
+
+// indirect follows pointers until a nil pointer or another kind. Pointers
+// add no nesting level, so their chain has its own limit: without it a
+// pointer to itself would never reach the depth limit.
+func indirect(rv reflect.Value) (reflect.Value, error) {
+	for hops := 0; rv.Kind() == reflect.Pointer && !rv.IsNil(); hops++ {
+		if hops == DefaultMaxDepth {
+			return rv, ErrTooDeep
+		}
 		rv = rv.Elem()
 	}
-	return rv.Kind() == reflect.Struct
+	return rv, nil
 }
 
 func appendMap[V any](dst []byte, m map[string]V, get func(string) any, depth int) ([]byte, error) {
@@ -337,8 +351,12 @@ func appendValue(dst []byte, name string, v any, depth int) ([]byte, error) {
 		nested(TypeArray, func(b []byte, d int) ([]byte, error) { return appendElems(b, x, d) })
 	default:
 		rv := reflect.ValueOf(v)
+		isStructValue, err := isStruct(v)
+		if err != nil {
+			return nil, err
+		}
 		switch {
-		case isStruct(v):
+		case isStructValue:
 			t, err := Encode(v)
 			if err != nil {
 				return nil, err
