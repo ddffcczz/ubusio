@@ -589,8 +589,11 @@ func TestSubscribersEndWithSession(t *testing.T) {
 	if next() {
 		t.Fatal("OnSubscribers(true) after the session was lost")
 	}
-	if obj.ID() != 0 || obj.HasSubscribers() {
-		t.Fatalf("after the session was lost: id %d, HasSubscribers %v", obj.ID(), obj.HasSubscribers())
+	// The daemon may drop the subscriber first and report that to the
+	// publisher before closing the publisher's connection.
+	waitFor(t, func() bool { return obj.ID() == 0 })
+	if obj.HasSubscribers() {
+		t.Fatal("HasSubscribers after the session was lost")
 	}
 	srv = restart(t, srv)
 	waitFor(t, func() bool { return srv.Subscribers("svc") == 1 })
