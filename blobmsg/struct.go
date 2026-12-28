@@ -278,8 +278,17 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path *fieldPath) er
 		if !ok {
 			return mismatch(path, src, dst.Type())
 		}
-		s := reflect.MakeSlice(dst.Type(), len(a), len(a))
+		// An element of a few bytes on the wire may be large in Go, so
+		// beyond sliceReserve the slice grows as the elements decode.
+		reserve := len(a)
+		if size := int(dst.Type().Elem().Size()); size > 0 {
+			reserve = min(reserve, max(1, sliceReserve/size))
+		}
+		s := reflect.New(dst.Type()).Elem()
+		s.Set(reflect.MakeSlice(dst.Type(), 0, reserve))
 		for i, e := range a {
+			s.Grow(1)
+			s.SetLen(i + 1)
 			if err := decodeInto(s.Index(i), e, opts, &fieldPath{parent: path, index: i, isElement: true}); err != nil {
 				return err
 			}
@@ -349,6 +358,10 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path *fieldPath) er
 	}
 	return &FieldError{Path: path.String(), Err: fmt.Errorf("%w: unsupported destination type %s", ErrTypeMismatch, dst.Type())}
 }
+
+// sliceReserve is the most memory, in bytes, reserved for a decoded slice
+// before its first element.
+const sliceReserve = 64 << 10
 
 // lastOccurrenceIndexes returns nil unless isLastWins, so strict decoding
 // keeps its duplicate detection.

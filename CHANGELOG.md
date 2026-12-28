@@ -15,6 +15,10 @@
   it for every field, so a message of a few hundred kilobytes with long
   names over many fields made them allocate gigabytes. Error texts are
   unchanged.
+- `blobmsg.Decode` no longer allocates the whole destination slice before
+  decoding its elements: an array whose elements do not fit a large element
+  type fails without that allocation. A decoded slice may now have a
+  capacity above its length.
 
 ## v0.3.0 (2026-12-15)
 
