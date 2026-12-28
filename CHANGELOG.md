@@ -10,6 +10,11 @@
   return `ErrTooDeep`. `Encode` now applies the nesting limit
   `DefaultMaxDepth`, which `Marshal` already enforced, and a chain of more
   than `DefaultMaxDepth` pointers is rejected as too deep.
+- `Table.Map`, `MapLastWins`, `Array.Slice`, `blobmsg.Decode` and
+  `blobmsg.Encode` build a field path only for an error. Before, they built
+  it for every field, so a message of a few hundred kilobytes with long
+  names over many fields made them allocate gigabytes. Error texts are
+  unchanged.
 
 ## v0.3.0 (2026-12-15)
 

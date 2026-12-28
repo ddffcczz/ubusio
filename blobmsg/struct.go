@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -51,23 +52,23 @@ type MapOptions struct {
 // become map[string]any, arrays []any and INT8 values bool. A duplicate
 // field name anywhere is an error (ErrDuplicateKey); see MapLastWins.
 func (t Table) Map() (map[string]any, error) {
-	return t.toMap(false, "")
+	return t.toMap(false, nil)
 }
 
 // MapLastWins is like Map but keeps the last value of duplicate names.
 func (t Table) MapLastWins() map[string]any {
-	m, _ := t.toMap(true, "")
+	m, _ := t.toMap(true, nil)
 	return m
 }
 
-func (t Table) toMap(lastWins bool, path string) (map[string]any, error) {
+func (t Table) toMap(lastWins bool, path *fieldPath) (map[string]any, error) {
 	m := make(map[string]any, len(t))
 	for _, f := range t {
-		p := join(path, f.Name)
+		p := fieldPath{parent: path, name: f.Name}
 		if _, dup := m[f.Name]; dup && !lastWins {
-			return nil, &FieldError{Path: p, Err: ErrDuplicateKey}
+			return nil, &FieldError{Path: p.String(), Err: ErrDuplicateKey}
 		}
-		v, err := plainValue(f.Value, lastWins, p)
+		v, err := plainValue(f.Value, lastWins, &p)
 		if err != nil {
 			return nil, err
 		}
@@ -78,13 +79,13 @@ func (t Table) toMap(lastWins bool, path string) (map[string]any, error) {
 
 // Slice converts the array to []any recursively, like Table.Map.
 func (a Array) Slice() ([]any, error) {
-	return a.toSlice(false, "")
+	return a.toSlice(false, nil)
 }
 
-func (a Array) toSlice(lastWins bool, path string) ([]any, error) {
+func (a Array) toSlice(lastWins bool, path *fieldPath) ([]any, error) {
 	s := make([]any, len(a))
 	for i, v := range a {
-		pv, err := plainValue(v, lastWins, fmt.Sprintf("%s[%d]", path, i))
+		pv, err := plainValue(v, lastWins, &fieldPath{parent: path, index: i, isElement: true})
 		if err != nil {
 			return nil, err
 		}
@@ -93,7 +94,7 @@ func (a Array) toSlice(lastWins bool, path string) ([]any, error) {
 	return s, nil
 }
 
-func plainValue(v any, lastWins bool, path string) (any, error) {
+func plainValue(v any, lastWins bool, path *fieldPath) (any, error) {
 	switch x := v.(type) {
 	case Table:
 		return x.toMap(lastWins, path)
@@ -105,11 +106,34 @@ func plainValue(v any, lastWins bool, path string) (any, error) {
 	return v, nil
 }
 
-func join(path, name string) string {
-	if path == "" {
-		return name
+// fieldPath is the place of a value as a chain of frames on the stack of
+// the walk, nil at the top. Its text is built only for an error: building
+// it for every value would cost the number of values times the length of
+// the names above them.
+type fieldPath struct {
+	parent    *fieldPath
+	name      string
+	index     int
+	isElement bool
+}
+
+// String returns the path in the form of FieldError.Path.
+func (p *fieldPath) String() string { return string(p.appendTo(nil)) }
+
+func (p *fieldPath) appendTo(b []byte) []byte {
+	if p == nil {
+		return b
 	}
-	return path + "." + name
+	b = p.parent.appendTo(b)
+	if p.isElement {
+		b = append(b, '[')
+		b = strconv.AppendInt(b, int64(p.index), 10)
+		return append(b, ']')
+	}
+	if len(b) > 0 {
+		b = append(b, '.')
+	}
+	return append(b, p.name...)
 }
 
 // Decode stores the table t in the struct (or map[string]T) pointed to by
@@ -127,7 +151,7 @@ func Decode(t Table, v any, opts MapOptions) error {
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return fmt.Errorf("%w: Decode needs a non-nil pointer", ErrTypeMismatch)
 	}
-	return decodeInto(rv.Elem(), t, opts, "")
+	return decodeInto(rv.Elem(), t, opts, nil)
 }
 
 // UnmarshalInto decodes the blobmsg table data b (see Unmarshal) and
@@ -143,8 +167,8 @@ func UnmarshalInto(b []byte, v any) error {
 var tableType = reflect.TypeFor[Table]()
 var arrayType = reflect.TypeFor[Array]()
 
-func mismatch(path string, wire any, dst reflect.Type) error {
-	return &FieldError{Path: path, Err: fmt.Errorf("%w: cannot store %s in %s", ErrTypeMismatch, wireName(wire), dst)}
+func mismatch(path *fieldPath, wire any, dst reflect.Type) error {
+	return &FieldError{Path: path.String(), Err: fmt.Errorf("%w: cannot store %s in %s", ErrTypeMismatch, wireName(wire), dst)}
 }
 
 func wireName(v any) string {
@@ -171,7 +195,7 @@ func wireName(v any) string {
 	return fmt.Sprintf("%T", v)
 }
 
-func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error {
+func decodeInto(dst reflect.Value, src any, opts MapOptions, path *fieldPath) error {
 	// Raw destinations.
 	switch dst.Type() {
 	case tableType:
@@ -210,7 +234,7 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 		// pointer type would allocate forever.
 		for hops := 0; dst.Kind() == reflect.Pointer; hops++ {
 			if hops == DefaultMaxDepth {
-				return &FieldError{Path: path, Err: ErrTooDeep}
+				return &FieldError{Path: path.String(), Err: ErrTooDeep}
 			}
 			if dst.IsNil() {
 				dst.Set(reflect.New(dst.Type().Elem()))
@@ -238,7 +262,7 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 			return mismatch(path, src, dst.Type())
 		}
 		if dst.OverflowInt(n) {
-			return &FieldError{Path: path, Err: fmt.Errorf("%w: value does not fit %s", ErrOverflow, dst.Type())}
+			return &FieldError{Path: path.String(), Err: fmt.Errorf("%w: value does not fit %s", ErrOverflow, dst.Type())}
 		}
 		dst.SetInt(n)
 		return nil
@@ -256,7 +280,7 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 		}
 		s := reflect.MakeSlice(dst.Type(), len(a), len(a))
 		for i, e := range a {
-			if err := decodeInto(s.Index(i), e, opts, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			if err := decodeInto(s.Index(i), e, opts, &fieldPath{parent: path, index: i, isElement: true}); err != nil {
 				return err
 			}
 		}
@@ -277,13 +301,13 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 			if lastIndexByName != nil && lastIndexByName[f.Name] != i {
 				continue
 			}
-			p := join(path, f.Name)
+			p := fieldPath{parent: path, name: f.Name}
 			if seen[f.Name] && !opts.LastWins {
-				return &FieldError{Path: p, Err: ErrDuplicateKey}
+				return &FieldError{Path: p.String(), Err: ErrDuplicateKey}
 			}
 			seen[f.Name] = true
 			ev := reflect.New(dst.Type().Elem()).Elem()
-			if err := decodeInto(ev, f.Value, opts, p); err != nil {
+			if err := decodeInto(ev, f.Value, opts, &p); err != nil {
 				return err
 			}
 			m.SetMapIndex(reflect.ValueOf(f.Name).Convert(dst.Type().Key()), ev)
@@ -297,7 +321,7 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 		}
 		info, err := structInfo(dst.Type())
 		if err != nil {
-			return &FieldError{Path: path, Err: err}
+			return &FieldError{Path: path.String(), Err: err}
 		}
 		seen := make(map[string]bool, len(t))
 		lastIndexByName := lastOccurrenceIndexes(t, opts.LastWins)
@@ -305,25 +329,25 @@ func decodeInto(dst reflect.Value, src any, opts MapOptions, path string) error 
 			if lastIndexByName != nil && lastIndexByName[f.Name] != i {
 				continue
 			}
-			p := join(path, f.Name)
+			p := fieldPath{parent: path, name: f.Name}
 			if seen[f.Name] && !opts.LastWins {
-				return &FieldError{Path: p, Err: ErrDuplicateKey}
+				return &FieldError{Path: p.String(), Err: ErrDuplicateKey}
 			}
 			seen[f.Name] = true
 			idx, ok := info.byName[f.Name]
 			if !ok {
 				if opts.DisallowUnknownFields {
-					return &FieldError{Path: p, Err: ErrUnknownField}
+					return &FieldError{Path: p.String(), Err: ErrUnknownField}
 				}
 				continue
 			}
-			if err := decodeInto(dst.FieldByIndex(info.fields[idx].index), f.Value, opts, p); err != nil {
+			if err := decodeInto(dst.FieldByIndex(info.fields[idx].index), f.Value, opts, &p); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return &FieldError{Path: path, Err: fmt.Errorf("%w: unsupported destination type %s", ErrTypeMismatch, dst.Type())}
+	return &FieldError{Path: path.String(), Err: fmt.Errorf("%w: unsupported destination type %s", ErrTypeMismatch, dst.Type())}
 }
 
 // lastOccurrenceIndexes returns nil unless isLastWins, so strict decoding
@@ -438,7 +462,7 @@ func Encode(v any) (Table, error) {
 	if rv.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("%w: Encode needs a struct, got %s", ErrTypeMismatch, rv.Type())
 	}
-	out, err := encodeValue(rv, "", 1)
+	out, err := encodeValue(rv, nil, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -447,7 +471,7 @@ func Encode(v any) (Table, error) {
 
 // encodeValue converts v; depth is the nesting level v has if it is a
 // struct, slice or map.
-func encodeValue(v reflect.Value, path string, depth int) (any, error) {
+func encodeValue(v reflect.Value, path *fieldPath, depth int) (any, error) {
 	switch v.Type() {
 	case tableType, arrayType:
 		return v.Interface(), nil
@@ -455,7 +479,7 @@ func encodeValue(v reflect.Value, path string, depth int) (any, error) {
 	switch v.Kind() {
 	case reflect.Struct, reflect.Slice, reflect.Map:
 		if depth > DefaultMaxDepth {
-			return nil, &FieldError{Path: path, Err: ErrTooDeep}
+			return nil, &FieldError{Path: path.String(), Err: ErrTooDeep}
 		}
 	}
 	switch v.Kind() {
@@ -468,7 +492,7 @@ func encodeValue(v reflect.Value, path string, depth int) (any, error) {
 		}
 		elem, err := indirect(v)
 		if err != nil {
-			return nil, &FieldError{Path: path, Err: err}
+			return nil, &FieldError{Path: path.String(), Err: err}
 		}
 		if elem.Kind() == reflect.Pointer {
 			return nil, nil
@@ -491,7 +515,7 @@ func encodeValue(v reflect.Value, path string, depth int) (any, error) {
 	case reflect.Slice:
 		a := make(Array, v.Len())
 		for i := range a {
-			e, err := encodeValue(v.Index(i), fmt.Sprintf("%s[%d]", path, i), depth+1)
+			e, err := encodeValue(v.Index(i), &fieldPath{parent: path, index: i, isElement: true}, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -510,7 +534,7 @@ func encodeValue(v reflect.Value, path string, depth int) (any, error) {
 		slices.Sort(names)
 		t := make(Table, 0, len(names))
 		for _, n := range names {
-			e, err := encodeValue(v.MapIndex(reflect.ValueOf(n).Convert(v.Type().Key())), join(path, n), depth+1)
+			e, err := encodeValue(v.MapIndex(reflect.ValueOf(n).Convert(v.Type().Key())), &fieldPath{parent: path, name: n}, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -520,7 +544,7 @@ func encodeValue(v reflect.Value, path string, depth int) (any, error) {
 	case reflect.Struct:
 		info, err := structInfo(v.Type())
 		if err != nil {
-			return nil, &FieldError{Path: path, Err: err}
+			return nil, &FieldError{Path: path.String(), Err: err}
 		}
 		t := make(Table, 0, len(info.fields))
 		for _, f := range info.fields {
@@ -528,7 +552,7 @@ func encodeValue(v reflect.Value, path string, depth int) (any, error) {
 			if f.omitEmpty && fv.IsZero() {
 				continue
 			}
-			e, err := encodeValue(fv, join(path, f.name), depth+1)
+			e, err := encodeValue(fv, &fieldPath{parent: path, name: f.name}, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -536,5 +560,5 @@ func encodeValue(v reflect.Value, path string, depth int) (any, error) {
 		}
 		return t, nil
 	}
-	return nil, &FieldError{Path: path, Err: fmt.Errorf("%w: unsupported type %s", ErrTypeMismatch, v.Type())}
+	return nil, &FieldError{Path: path.String(), Err: fmt.Errorf("%w: unsupported type %s", ErrTypeMismatch, v.Type())}
 }
