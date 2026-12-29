@@ -4,8 +4,10 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 )
 
 type inner struct {
@@ -269,5 +271,183 @@ func TestNilArgumentsDoNotPanic(t *testing.T) {
 	}
 	if _, err := AppendValue(nil, "x", nil); err != nil {
 		t.Fatalf("AppendValue(nil): %v", err)
+	}
+}
+
+type cycleNode struct {
+	Next *cycleNode
+}
+
+type cycleFork struct {
+	A, B *cycleFork
+}
+
+type cycleList struct {
+	Items []*cycleList
+}
+
+type cycleAny struct {
+	X any
+}
+
+type cycleMap map[string]cycleMap
+
+type cycleSlice []cycleSlice
+
+type cyclePointer *cyclePointer
+
+// boundRecursion makes unbounded recursion fail the test run quickly,
+// before it can exhaust the memory of the machine, and reports a loop
+// that does not allocate.
+func boundRecursion(t *testing.T, f func() error) error {
+	t.Helper()
+	defer debug.SetMaxStack(debug.SetMaxStack(1 << 20))
+	res := make(chan error, 1)
+	go func() { res <- f() }()
+	select {
+	case err := <-res:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("did not return")
+		return nil
+	}
+}
+
+func TestCyclicValuesAreTooDeep(t *testing.T) {
+	node := &cycleNode{}
+	node.Next = node
+	fork := &cycleFork{}
+	fork.A, fork.B = fork, fork
+	list := &cycleList{}
+	list.Items = []*cycleList{list}
+	self := &cycleAny{}
+	self.X = self
+	m := cycleMap{}
+	m["m"] = m
+	s := cycleSlice{nil}
+	s[0] = s
+	var p cyclePointer
+	p = &p
+	anyMap := map[string]any{}
+	anyMap["m"] = anyMap
+	anySlice := []any{nil}
+	anySlice[0] = anySlice
+
+	values := map[string]any{
+		"struct pointer":  node,
+		"two pointers":    fork,
+		"slice of struct": list,
+		"interface":       self,
+		"map type":        struct{ M cycleMap }{m},
+		"slice type":      struct{ S cycleSlice }{s},
+		"pointer type":    struct{ P cyclePointer }{p},
+		"map[string]any":  struct{ M map[string]any }{anyMap},
+		"[]any":           struct{ S []any }{anySlice},
+	}
+	for name, v := range values {
+		t.Run(name, func(t *testing.T) {
+			err := boundRecursion(t, func() error {
+				_, err := Marshal(map[string]any{"v": v})
+				return err
+			})
+			if !errors.Is(err, ErrTooDeep) {
+				t.Errorf("Marshal: %v", err)
+			}
+			err = boundRecursion(t, func() error {
+				_, err := AppendValue(nil, "v", v)
+				return err
+			})
+			if !errors.Is(err, ErrTooDeep) {
+				t.Errorf("AppendValue: %v", err)
+			}
+		})
+	}
+	// Encode leaves interface values to Marshal, so only typed cycles
+	// are its own to report.
+	for _, name := range []string{"struct pointer", "two pointers", "slice of struct", "map type", "slice type", "pointer type"} {
+		t.Run("Encode "+name, func(t *testing.T) {
+			err := boundRecursion(t, func() error {
+				_, err := Encode(values[name])
+				return err
+			})
+			if !errors.Is(err, ErrTooDeep) {
+				t.Errorf("Encode: %v", err)
+			}
+		})
+	}
+	for name, v := range map[string]any{"Encode": p, "Marshal": p} {
+		t.Run("top-level pointer "+name, func(t *testing.T) {
+			err := boundRecursion(t, func() error {
+				if name == "Encode" {
+					_, err := Encode(v)
+					return err
+				}
+				_, err := Marshal(v)
+				return err
+			})
+			if !errors.Is(err, ErrTooDeep) {
+				t.Errorf("%s: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestEncodeDepthLimitMatchesMarshal(t *testing.T) {
+	// The top-level table is depth 1; every struct, slice or map below it
+	// adds one.
+	chain := func(levels int) any {
+		n := &cycleNode{}
+		for range levels - 1 {
+			n = &cycleNode{Next: n}
+		}
+		return n
+	}
+	lists := func(levels int) any {
+		s := cycleSlice{}
+		for range levels - 2 {
+			s = cycleSlice{s}
+		}
+		return struct{ S cycleSlice }{s}
+	}
+	maps := func(levels int) any {
+		m := cycleMap{}
+		for range levels - 2 {
+			m = cycleMap{"m": m}
+		}
+		return struct{ M cycleMap }{m}
+	}
+	for name, build := range map[string]func(int) any{"struct": chain, "slice": lists, "map": maps} {
+		t.Run(name, func(t *testing.T) {
+			tab, err := Encode(build(DefaultMaxDepth))
+			if err != nil {
+				t.Fatalf("Encode at the limit: %v", err)
+			}
+			b, err := Marshal(tab)
+			if err != nil {
+				t.Fatalf("Marshal at the limit: %v", err)
+			}
+			if _, err := Unmarshal(b); err != nil {
+				t.Fatalf("Unmarshal at the limit: %v", err)
+			}
+			if _, err := Encode(build(DefaultMaxDepth + 1)); !errors.Is(err, ErrTooDeep) {
+				t.Fatalf("Encode above the limit: %v", err)
+			}
+		})
+	}
+}
+
+func TestDecodeSelfReferentialPointer(t *testing.T) {
+	var dst struct{ P cyclePointer }
+	in := Table{{Name: "P", Value: "x"}}
+	err := boundRecursion(t, func() error { return Decode(in, &dst, MapOptions{}) })
+	if !errors.Is(err, ErrTooDeep) {
+		t.Fatalf("nil pointer type: %v", err)
+	}
+	var p cyclePointer
+	p = &p
+	dst.P = p
+	err = boundRecursion(t, func() error { return Decode(in, &dst, MapOptions{}) })
+	if !errors.Is(err, ErrTooDeep) {
+		t.Fatalf("pointer to itself: %v", err)
 	}
 }

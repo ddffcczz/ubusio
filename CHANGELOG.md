@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `blobmsg.Encode`, `Marshal`, `AppendValue` and `Decode` no longer recurse
+  or loop without bound on a value that refers to itself (through struct
+  pointers, recursive map and slice types or a pointer to itself); they
+  return `ErrTooDeep`. `Encode` now applies the nesting limit
+  `DefaultMaxDepth`, which `Marshal` already enforced, and a chain of more
+  than `DefaultMaxDepth` pointers is rejected as too deep.
+- `Table.Map`, `MapLastWins`, `Array.Slice`, `blobmsg.Decode` and
+  `blobmsg.Encode` build a field path only for an error. Before, they built
+  it for every field, so a message of a few hundred kilobytes with long
+  names over many fields made them allocate gigabytes. Error texts are
+  unchanged.
+- `blobmsg.Decode` no longer allocates the whole destination slice before
+  decoding its elements: an array whose elements do not fit a large element
+  type fails without that allocation. A decoded slice may now have a
+  capacity above its length.
+
 ## v0.3.0 (2026-12-15)
 
 Raises the minimum Go version to 1.26 and moves the timing-heavy tests to
